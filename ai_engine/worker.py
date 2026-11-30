@@ -1,0 +1,545 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+import logging
+import multiprocessing
+import os
+from pathlib import Path
+import threading
+import time
+from typing import Any, Callable
+
+import numpy as np
+
+from ai_engine.feature_extraction.color import rgb_to_bgr
+from ai_engine.feature_extraction.pipeline import QualityThresholds, run_face_pipeline
+
+logger = logging.getLogger(__name__)
+
+
+class FaceEngineError(Exception):
+    """Raised when the isolated face inference worker cannot serve a request."""
+
+    def __init__(self, code: str, message: str, *, http_status: int = 503) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.http_status = http_status
+
+
+@dataclass(frozen=True, slots=True)
+class FaceEngineConfig:
+    model_name: str = "buffalo_l"
+    model_dir: str = "./models"
+    device: str = "auto"  # auto | cpu | cuda
+    det_size: int = 640
+    min_det_score: float = 0.70
+    job_timeout_seconds: float = 30.0
+    max_pending_jobs: int = 4
+    preload: bool = False
+
+
+class FakeFaceEngine:
+    """Deterministic test-only face engine. Refuses to initialize unless TESTING=1."""
+
+    def __init__(
+        self,
+        *,
+        handler: Callable[[np.ndarray], dict[str, Any]] | None = None,
+        dimension: int = 512,
+        model_name: str = "buffalo_l/w600k_r50",
+        model_version: str = "buffalo_l-fake00000001",
+        detector_name: str = "buffalo_l/det_10g",
+        detector_version: str = "buffalo_l-fakedet0001",
+        fail_load_message: str | None = None,
+    ) -> None:
+        if os.environ.get("TESTING") != "1":
+            raise RuntimeError("FakeFaceEngine refuses to load unless TESTING=1.")
+        self._handler = handler
+        self.dimension = int(dimension)
+        self.model_name = model_name
+        self.model_version = model_version
+        self.detector_name = detector_name
+        self.detector_version = detector_version
+        self.fail_load_message = fail_load_message
+        self.loaded = False
+
+    def load(self) -> dict[str, Any]:
+        if os.environ.get("TESTING") != "1":
+            raise RuntimeError("FakeFaceEngine refuses to load unless TESTING=1.")
+        if self.fail_load_message:
+            raise FaceEngineError("ENGINE_UNAVAILABLE", self.fail_load_message, http_status=503)
+        self.loaded = True
+        return {
+            "state": "ready",
+            "model_name": self.model_name,
+            "model_version": self.model_version,
+            "dimension": self.dimension,
+            "detector_name": self.detector_name,
+            "detector_version": self.detector_version,
+            "device": "cpu",
+            "providers_in_use": ["CPUExecutionProvider"],
+            "last_error": None,
+        }
+
+    def analyze(self, bgr_image: np.ndarray, thresholds: QualityThresholds) -> dict[str, Any]:
+        if not self.loaded:
+            self.load()
+
+        from ai_engine.face_detection.detector import DetectedFace
+
+        spec = self._handler(bgr_image) if self._handler is not None else {}
+        if "raise_error" in spec:
+            err = spec["raise_error"]
+            raise err
+
+        raw_faces = spec.get("faces")
+        if raw_faces is None:
+            # Default: centered clear face
+            h, w = bgr_image.shape[:2]
+            cx, cy = w / 2.0, h / 2.0
+            raw_faces = [
+                {
+                    "bbox": (cx - 70, cy - 70, cx + 70, cy + 70),
+                    "det_score": 0.92,
+                    "landmarks": [
+                        (cx - 24, cy - 20),
+                        (cx + 24, cy - 20),
+                        (cx, cy + 4),
+                        (cx - 20, cy + 32),
+                        (cx + 20, cy + 32),
+                    ],
+                }
+            ]
+
+        detected: list[DetectedFace] = []
+        for f in raw_faces:
+            x1, y1, x2, y2 = f["bbox"]
+            bw, bh = max(0.0, x2 - x1), max(0.0, y2 - y1)
+            detected.append(
+                DetectedFace(
+                    bbox=(float(x1), float(y1), float(x2), float(y2)),
+                    det_score=float(f["det_score"]),
+                    landmarks=[(float(px), float(py)) for px, py in f["landmarks"]],
+                    face_px=min(bw, bh),
+                    area=bw * bh,
+                )
+            )
+        detected.sort(key=lambda item: item.area, reverse=True)
+
+        class _FakeDet:
+            @staticmethod
+            def detect(_img: np.ndarray) -> list[DetectedFace]:
+                return detected
+
+        forced_vec = spec.get("embedding")
+        forced_crop = spec.get("aligned_bgr")
+        default_dim = self.dimension
+
+        class _FakeRec:
+            @staticmethod
+            def align_only(img: np.ndarray, _landmarks: list[tuple[float, float]]) -> np.ndarray:
+                if forced_crop is not None:
+                    return forced_crop
+                # Preserve pixel sharpness/brightness from center crop
+                import cv2
+
+                return cv2.resize(img, (112, 112), interpolation=cv2.INTER_AREA)
+
+            @staticmethod
+            def align_and_extract(img: np.ndarray, landmarks: list[tuple[float, float]]) -> tuple[np.ndarray, np.ndarray]:
+                crop = _FakeRec.align_only(img, landmarks)
+                if forced_vec is not None:
+                    return crop, np.asarray(forced_vec, dtype=np.float32)
+                vec = np.zeros(default_dim, dtype=np.float32)
+                vec[0] = 0.8
+                vec[1] = 0.6
+                return crop, vec
+
+        meta = {
+            "model_name": spec.get("model_name", self.model_name),
+            "model_version": spec.get("model_version", self.model_version),
+            "dimension": int(spec.get("dimension", self.dimension)),
+            "detector_name": spec.get("detector_name", self.detector_name),
+            "detector_version": spec.get("detector_version", self.detector_version),
+            "device": "cpu",
+            "providers_in_use": ["CPUExecutionProvider"],
+        }
+        return run_face_pipeline(
+            bgr_image=bgr_image,
+            detector=_FakeDet(),
+            recognizer=_FakeRec(),
+            thresholds=thresholds,
+            model_meta=meta,
+        )
+
+
+def _select_providers(device: str, available: list[str]) -> tuple[list[str], str, int]:
+    mode = (device or "auto").lower()
+    has_cuda = "CUDAExecutionProvider" in available
+    if mode == "cpu":
+        return ["CPUExecutionProvider"], "cpu", -1
+    if mode == "cuda":
+        if not has_cuda:
+            raise RuntimeError("FACE_DEVICE=cuda requested, but CUDAExecutionProvider is unavailable in onnxruntime.")
+        return ["CUDAExecutionProvider", "CPUExecutionProvider"], "cuda", 0
+    if has_cuda:
+        return ["CUDAExecutionProvider", "CPUExecutionProvider"], "cuda", 0
+    return ["CPUExecutionProvider"], "cpu", -1
+
+
+def _load_real_models(cfg: FaceEngineConfig) -> tuple[Any, Any, dict[str, Any]]:
+    import onnxruntime as ort
+    from insightface.app import FaceAnalysis
+
+    from ai_engine.cnn_model.recognizer import ArcFaceRecognizerWrapper
+    from ai_engine.face_detection.detector import SCRFDDetectorWrapper
+
+    avail = list(ort.get_available_providers())
+    providers, selected_device, ctx_id = _select_providers(cfg.device, avail)
+
+    model_dir = Path(cfg.model_dir).expanduser()
+    model_dir.mkdir(parents=True, exist_ok=True)
+    direct_dir = model_dir / cfg.model_name
+    load_target = str(direct_dir) if direct_dir.is_dir() else cfg.model_name
+
+    app = FaceAnalysis(
+        name=load_target,
+        root=str(model_dir),
+        allowed_modules=["detection", "recognition"],
+        providers=providers,
+    )
+    det_floor = min(0.40, max(0.15, cfg.min_det_score * 0.5))
+    app.prepare(ctx_id=ctx_id, det_thresh=det_floor, det_size=(cfg.det_size, cfg.det_size))
+
+    det_model = app.models.get("detection")
+    rec_model = app.models.get("recognition")
+    if det_model is None or rec_model is None:
+        raise RuntimeError(
+            f"Loaded pack '{cfg.model_name}' does not provide both detection and recognition ONNX modules."
+        )
+
+    detector = SCRFDDetectorWrapper(det_model, pack_name=cfg.model_name)
+    recognizer = ArcFaceRecognizerWrapper(rec_model, pack_name=cfg.model_name)
+
+    providers_in_use = recognizer.providers_in_use or detector.providers_in_use or providers
+    actual_device = "cuda" if "CUDAExecutionProvider" in providers_in_use else "cpu"
+
+    meta = {
+        "state": "ready",
+        "model_name": recognizer.model_name,
+        "model_version": recognizer.model_version,
+        "dimension": recognizer.dimension,
+        "detector_name": detector.detector_name,
+        "detector_version": detector.detector_version,
+        "device": actual_device,
+        "providers_in_use": providers_in_use,
+        "last_error": None,
+    }
+    return detector, recognizer, meta
+
+
+def _worker_main(conn: Any, cfg_dict: dict[str, Any]) -> None:
+    """Subprocess entrypoint for spawned InsightFace/ONNX Runtime inference worker."""
+    cfg = FaceEngineConfig(**cfg_dict)
+    detector = None
+    recognizer = None
+    meta: dict[str, Any] | None = None
+
+    def _ensure_loaded() -> dict[str, Any]:
+        nonlocal detector, recognizer, meta
+        if detector is not None and recognizer is not None and meta is not None:
+            return meta
+        t0 = time.perf_counter()
+        detector, recognizer, meta = _load_real_models(cfg)
+        meta["load_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+        return meta
+
+    try:
+        while True:
+            try:
+                req = conn.recv()
+            except EOFError:
+                break
+            cmd = req.get("cmd")
+            if cmd == "shutdown":
+                break
+            try:
+                if cmd == "warmup":
+                    status_meta = _ensure_loaded()
+                    conn.send({"ok": True, "status": status_meta})
+                elif cmd == "analyze":
+                    status_meta = _ensure_loaded()
+                    bgr = np.frombuffer(req["bgr_bytes"], dtype=np.uint8).reshape(req["shape"])
+                    thresholds = QualityThresholds(**req["thresholds"])
+                    result = run_face_pipeline(
+                        bgr_image=bgr,
+                        detector=detector,
+                        recognizer=recognizer,
+                        thresholds=thresholds,
+                        model_meta={k: v for k, v in status_meta.items() if k != "last_error" and k != "state"},
+                    )
+                    conn.send({"ok": True, "status": status_meta, "result": result})
+                else:
+                    conn.send({"ok": False, "code": "ENGINE_ERROR", "message": f"Unknown worker command: {cmd}"})
+            except Exception as exc:
+                err_msg = str(exc)[:300] or "Face engine error"
+                if "not available" in err_msg.lower() or "no such file" in err_msg.lower() or detector is None:
+                    code = "ENGINE_UNAVAILABLE"
+                else:
+                    code = "ENGINE_UNAVAILABLE"
+                conn.send({"ok": False, "code": code, "message": err_msg})
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+class FaceEngineClient:
+    """Manages a single spawned face inference worker process cleanly from the web server."""
+
+    def __init__(
+        self,
+        config: FaceEngineConfig | None = None,
+        *,
+        testing_fake: FakeFaceEngine | None = None,
+        worker_target: Callable[[Any, dict[str, Any]], None] | None = None,
+    ) -> None:
+        if testing_fake is not None and os.environ.get("TESTING") != "1":
+            raise RuntimeError("FakeFaceEngine cannot be attached unless TESTING=1.")
+
+        self.config = config or FaceEngineConfig()
+        self._testing_fake = testing_fake
+        self._worker_target = worker_target or _worker_main
+        self._ctx = multiprocessing.get_context("spawn")
+
+        self._proc: Any = None
+        self._conn: Any = None
+        self._counter_lock = threading.Lock()
+        self._exec_lock = threading.Lock()
+        self._pending_jobs = 0
+
+        self._state = "not_loaded"
+        self._last_error: str | None = None
+        self._meta: dict[str, Any] = {
+            "model_name": self.config.model_name,
+            "model_version": None,
+            "dimension": None,
+            "detector_name": None,
+            "detector_version": None,
+            "device": self.config.device,
+            "providers_in_use": [],
+        }
+
+    def status(self) -> dict[str, Any]:
+        return {
+            "state": self._state,
+            "model_name": self._meta.get("model_name"),
+            "model_version": self._meta.get("model_version"),
+            "dimension": self._meta.get("dimension"),
+            "detector": self._meta.get("detector_name"),
+            "detector_version": self._meta.get("detector_version"),
+            "device": self._meta.get("device"),
+            "providers_in_use": list(self._meta.get("providers_in_use") or []),
+            "preload": self.config.preload,
+            "last_error": self._last_error,
+        }
+
+    def start(self, *, preload: bool | None = None) -> None:
+        do_preload = self.config.preload if preload is None else preload
+        if do_preload:
+            self.warmup()
+
+    def close(self) -> None:
+        with self._exec_lock:
+            self._terminate_worker()
+
+    def _spawn_worker(self) -> None:
+        parent_conn, child_conn = self._ctx.Pipe(duplex=True)
+        cfg_dict = {
+            "model_name": self.config.model_name,
+            "model_dir": str(Path(self.config.model_dir)),
+            "device": self.config.device,
+            "det_size": self.config.det_size,
+            "min_det_score": self.config.min_det_score,
+            "job_timeout_seconds": self.config.job_timeout_seconds,
+            "max_pending_jobs": self.config.max_pending_jobs,
+            "preload": self.config.preload,
+        }
+        proc = self._ctx.Process(target=self._worker_target, args=(child_conn, cfg_dict), daemon=True)
+        proc.start()
+        child_conn.close()
+        self._proc = proc
+        self._conn = parent_conn
+
+    def _terminate_worker(self, *, force: bool = False) -> None:
+        conn, proc = self._conn, self._proc
+        self._conn = None
+        self._proc = None
+
+        if conn is not None:
+            if not force and proc is not None and proc.is_alive():
+                try:
+                    conn.send({"cmd": "shutdown"})
+                except Exception:
+                    pass
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+        if proc is not None:
+            try:
+                if force:
+                    proc.kill()
+                else:
+                    proc.join(timeout=2.0)
+                    if proc.is_alive():
+                        proc.kill()
+                proc.join(timeout=2.0)
+            except Exception:
+                pass
+
+    def _run_with_limits(self, runner: Callable[[], dict[str, Any]]) -> dict[str, Any]:
+        with self._counter_lock:
+            if self._pending_jobs >= self.config.max_pending_jobs:
+                raise FaceEngineError(
+                    "ENGINE_BUSY",
+                    f"Face engine busy ({self.config.max_pending_jobs} pending jobs limit reached). Try again shortly.",
+                    http_status=503,
+                )
+            self._pending_jobs += 1
+
+        try:
+            with self._exec_lock:
+                return runner()
+        finally:
+            with self._counter_lock:
+                self._pending_jobs -= 1
+
+    def _send_ipc(self, payload: dict[str, Any]) -> dict[str, Any]:
+        for attempt in range(2):
+            if self._proc is None or not self._proc.is_alive() or self._conn is None:
+                self._terminate_worker(force=True)
+                self._spawn_worker()
+
+            if self._state in {"not_loaded", "error"}:
+                self._state = "loading"
+
+            try:
+                self._conn.send(payload)
+                if not self._conn.poll(self.config.job_timeout_seconds):
+                    self._terminate_worker(force=True)
+                    self._state = "error"
+                    self._last_error = f"Face engine job timed out after {self.config.job_timeout_seconds:.0f}s."
+                    raise FaceEngineError("ENGINE_TIMEOUT", self._last_error, http_status=504)
+                resp = self._conn.recv()
+            except FaceEngineError:
+                raise
+            except (EOFError, BrokenPipeError, OSError) as exc:
+                self._terminate_worker(force=True)
+                if attempt == 0:
+                    logger.warning("Face engine worker crashed (%s); recreating once and retrying.", type(exc).__name__)
+                    continue
+                self._state = "error"
+                self._last_error = "Face inference worker process crashed repeatedly."
+                raise FaceEngineError("ENGINE_UNAVAILABLE", self._last_error, http_status=503) from exc
+
+            if not resp.get("ok"):
+                msg = resp.get("message") or "Face recognition engine unavailable."
+                self._state = "error"
+                self._last_error = msg
+                raise FaceEngineError(
+                    resp.get("code") or "ENGINE_UNAVAILABLE",
+                    f"Face engine unavailable: {msg}. Verify model pack '{self.config.model_name}' in FACE_MODEL_DIR.",
+                    http_status=503,
+                )
+
+            status_meta = resp.get("status") or {}
+            self._state = "ready"
+            self._last_error = None
+            self._meta.update(
+                {
+                    "model_name": status_meta.get("model_name"),
+                    "model_version": status_meta.get("model_version"),
+                    "dimension": status_meta.get("dimension"),
+                    "detector_name": status_meta.get("detector_name"),
+                    "detector_version": status_meta.get("detector_version"),
+                    "device": status_meta.get("device"),
+                    "providers_in_use": status_meta.get("providers_in_use") or [],
+                }
+            )
+            return resp
+
+        raise FaceEngineError("ENGINE_UNAVAILABLE", "Face inference worker failed.", http_status=503)
+
+    def warmup(self) -> dict[str, Any]:
+        if self._testing_fake is not None:
+            def _fake_warm() -> dict[str, Any]:
+                if os.environ.get("TESTING") != "1":
+                    raise RuntimeError("FakeFaceEngine disabled outside TESTING=1.")
+                self._state = "loading"
+                try:
+                    meta = self._testing_fake.load()
+                except FaceEngineError as exc:
+                    self._state = "error"
+                    self._last_error = exc.message
+                    raise
+                except Exception as exc:
+                    self._state = "error"
+                    self._last_error = str(exc)
+                    raise FaceEngineError("ENGINE_UNAVAILABLE", str(exc), http_status=503) from exc
+                self._state = "ready"
+                self._last_error = None
+                self._meta.update(meta)
+                return self.status()
+
+            return self._run_with_limits(_fake_warm)
+
+        self._run_with_limits(lambda: self._send_ipc({"cmd": "warmup"}))
+        return self.status()
+
+    def analyze_rgb(self, rgb_image: np.ndarray, thresholds: QualityThresholds) -> dict[str, Any]:
+        bgr_image = rgb_to_bgr(rgb_image)
+
+        if self._testing_fake is not None:
+            def _fake_run() -> dict[str, Any]:
+                if os.environ.get("TESTING") != "1":
+                    raise RuntimeError("FakeFaceEngine disabled outside TESTING=1.")
+                if not self._testing_fake.loaded:
+                    self._state = "loading"
+                    try:
+                        meta = self._testing_fake.load()
+                    except FaceEngineError as exc:
+                        self._state = "error"
+                        self._last_error = exc.message
+                        raise
+                    self._meta.update(meta)
+                result = self._testing_fake.analyze(bgr_image, thresholds)
+                self._state = "ready"
+                self._last_error = None
+                self._meta.update(result["engine"])
+                return result
+
+            return self._run_with_limits(_fake_run)
+
+        resp = self._run_with_limits(
+            lambda: self._send_ipc(
+                {
+                    "cmd": "analyze",
+                    "bgr_bytes": bgr_image.tobytes(),
+                    "shape": tuple(bgr_image.shape),
+                    "thresholds": {
+                        "min_det_score": thresholds.min_det_score,
+                        "min_face_px": thresholds.min_face_px,
+                        "multi_face_ratio": thresholds.multi_face_ratio,
+                        "blur_warn_laplacian": thresholds.blur_warn_laplacian,
+                        "brightness_min": thresholds.brightness_min,
+                        "brightness_max": thresholds.brightness_max,
+                        "max_yaw_ratio": thresholds.max_yaw_ratio,
+                    },
+                }
+            )
+        )
+        return resp["result"]

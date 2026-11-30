@@ -1,0 +1,193 @@
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from typing import Any, Awaitable, Callable
+
+from camera_engine.frame_bus import FrameBus
+from camera_engine.frame_packet import FramePacket
+from camera_engine.frame_processor import av_frame_to_bgr, normalize_bgr_frame, utc_now
+from camera_engine.mobile.gateway import MobileStreamManager
+
+logger = logging.getLogger(__name__)
+
+
+class MobileSlotSampler:
+    """In-process sampler reading Phase 3 LatestFrameSlot for MOBILE+LIVE cameras.
+
+    Runs in the parent FastAPI process (deliberate Phase 5 exception vs child worker) because
+    aiortc holds active peer-connection frames in parent memory; converts/resizes frames in
+    asyncio.to_thread and pushes normalized FramePackets into the shared FrameBus.
+    """
+
+    def __init__(
+        self,
+        *,
+        camera_id: int,
+        camera_code: str,
+        session_id: str,
+        sample_fps: float,
+        max_frame_side: int,
+        gateway: MobileStreamManager,
+        frame_bus: FrameBus,
+        on_status: Callable[[dict[str, Any]], Awaitable[None]],
+    ) -> None:
+        self.camera_id = camera_id
+        self.camera_code = camera_code
+        self.session_id = session_id
+        self.sample_fps = float(sample_fps)
+        self.max_frame_side = int(max_frame_side)
+        self._gateway = gateway
+        self._frame_bus = frame_bus
+        self._on_status = on_status
+
+        self._stop_event = asyncio.Event()
+        self._task: asyncio.Task[Any] | None = None
+        self.frames_decoded: int = 0
+        self.frames_sampled: int = 0
+        self._end_reason: str = "user_stopped"
+
+    def start(self) -> None:
+        if self._task is None or self._task.done():
+            self._task = asyncio.create_task(self._run_loop())
+
+    async def stop(self, *, reason: str = "user_stopped") -> None:
+        self._end_reason = reason
+        self._stop_event.set()
+        if self._task is not None:
+            try:
+                await asyncio.wait_for(self._task, timeout=3.0)
+            except asyncio.TimeoutError:
+                self._task.cancel()
+                try:
+                    await self._task
+                except asyncio.CancelledError:
+                    pass
+            except asyncio.CancelledError:
+                pass
+            self._task = None
+
+    async def _run_loop(self) -> None:
+        interval = 1.0 / max(0.2, self.sample_fps)
+        last_slot_seq = 0
+        last_state: str | None = None
+
+        await self._on_status(
+            {
+                "event": "status",
+                "camera_id": self.camera_id,
+                "session_id": self.session_id,
+                "status": "running",
+                "message": "Mobile live slot sampler started",
+            }
+        )
+
+        try:
+            while not self._stop_event.is_set():
+                loop_start = time.monotonic()
+                sess_info = self._gateway.get_session_info(self.camera_id)
+                slot = self._gateway.get_frame_slot(self.camera_id)
+
+                if sess_info is None or slot is None:
+                    self._end_reason = "mobile_stream_ended"
+                    await self._on_status(
+                        {
+                            "event": "stopped",
+                            "camera_id": self.camera_id,
+                            "session_id": self.session_id,
+                            "reason": "mobile_stream_ended",
+                            "frames_decoded": self.frames_decoded,
+                            "frames_sampled": self.frames_sampled,
+                            "timestamp_anomalies": 0,
+                        }
+                    )
+                    return
+
+                gw_state = sess_info.get("state")
+                self.frames_decoded = int(sess_info.get("frames_received") or self.frames_decoded)
+
+                if gw_state != last_state:
+                    last_state = gw_state
+                    if gw_state == "reconnecting":
+                        await self._on_status(
+                            {
+                                "event": "status",
+                                "camera_id": self.camera_id,
+                                "session_id": self.session_id,
+                                "status": "reconnecting",
+                                "message": "Mobile publisher reconnecting...",
+                            }
+                        )
+                    elif gw_state == "connected":
+                        await self._on_status(
+                            {
+                                "event": "status",
+                                "camera_id": self.camera_id,
+                                "session_id": self.session_id,
+                                "status": "running",
+                                "message": "Mobile live stream active",
+                            }
+                        )
+
+                snap = slot.get_latest()
+                if snap is not None and snap.sequence > last_slot_seq and gw_state == "connected":
+                    last_slot_seq = snap.sequence
+                    bgr_raw = await asyncio.to_thread(av_frame_to_bgr, snap.frame)
+                    norm_bgr, w, h, orig_w, orig_h = await asyncio.to_thread(
+                        normalize_bgr_frame, bgr_raw, max_side=self.max_frame_side
+                    )
+                    self.frames_sampled += 1
+                    pkt = FramePacket(
+                        camera_id=self.camera_id,
+                        camera_code=self.camera_code,
+                        source_type="MOBILE",
+                        source_mode="LIVE",
+                        session_id=self.session_id,
+                        seq=self.frames_sampled,
+                        captured_at=snap.captured_at_utc,
+                        video_pts_ms=None,
+                        frame_bgr=norm_bgr,
+                        width=w,
+                        height=h,
+                        original_width=orig_w,
+                        original_height=orig_h,
+                        timestamp_known=True,
+                        timestamp_source="server_receive",
+                        read_at=snap.captured_at_utc,
+                        received_at=utc_now(),
+                    )
+                    await self._frame_bus.publish(pkt)
+
+                elapsed = time.monotonic() - loop_start
+                sleep_time = max(0.02, interval - elapsed)
+                try:
+                    await asyncio.wait_for(self._stop_event.wait(), timeout=sleep_time)
+                except asyncio.TimeoutError:
+                    pass
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.exception("MobileSlotSampler error camera_id=%s", self.camera_id)
+            await self._on_status(
+                {
+                    "event": "error",
+                    "camera_id": self.camera_id,
+                    "session_id": self.session_id,
+                    "code": "MOBILE_SAMPLER_ERROR",
+                    "message": str(exc)[:300] or "Mobile stream sampler failed.",
+                }
+            )
+            return
+
+        await self._on_status(
+            {
+                "event": "stopped",
+                "camera_id": self.camera_id,
+                "session_id": self.session_id,
+                "reason": self._end_reason,
+                "frames_decoded": self.frames_decoded,
+                "frames_sampled": self.frames_sampled,
+                "timestamp_anomalies": 0,
+            }
+        )

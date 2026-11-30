@@ -1,0 +1,206 @@
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass
+import hashlib
+import io
+import os
+import tempfile
+import time
+
+import cv2
+from fastapi import UploadFile
+import numpy as np
+from PIL import Image, ImageOps, UnidentifiedImageError
+
+from app.config import Settings
+from app.errors import AppError
+
+UPLOAD_CHUNK_BYTES = 64 * 1024
+ALLOWED_IMAGE_FORMATS = {"JPEG", "PNG"}
+
+
+@dataclass(frozen=True, slots=True)
+class ProcessedFaceImage:
+    rgb_array: np.ndarray
+    jpeg_bytes: bytes
+    width: int
+    height: int
+    sha256: str
+    decode_ms: float
+
+
+async def stream_image_upload_bytes(upload_file: UploadFile, max_mb: int) -> bytes:
+    """Stream upload into a spooled temp file enforcing byte cap without trusting Content-Length."""
+    max_bytes = int(max_mb) * 1024 * 1024
+    fd, tmp_name = tempfile.mkstemp(prefix="pvx_img_", suffix=".upload")
+    total = 0
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            while True:
+                chunk = await upload_file.read(UPLOAD_CHUNK_BYTES)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise AppError(
+                        413,
+                        "IMAGE_TOO_LARGE",
+                        f"Uploaded image exceeds maximum {max_mb} MB limit.",
+                        {"photo": f"File size exceeds {max_mb} MB limit."},
+                    )
+                handle.write(chunk)
+
+        if total == 0:
+            raise AppError(
+                422,
+                "INVALID_IMAGE",
+                "Uploaded photo is empty.",
+                {"photo": "Uploaded photo is empty."},
+            )
+
+        with open(tmp_name, "rb") as reader:
+            return reader.read()
+    finally:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+
+
+def normalize_and_reencode_image(raw_bytes: bytes, settings: Settings) -> ProcessedFaceImage:
+    """Verify real JPEG/PNG, block pixel bombs/animations, EXIF-orient, strip metadata, and re-encode JPEG 95."""
+    t0 = time.perf_counter()
+    if not raw_bytes:
+        raise AppError(422, "INVALID_IMAGE", "Uploaded image is empty.", {"photo": "Uploaded image is empty."})
+
+    max_pixels = int(settings.FACE_MAX_PIXELS)
+    max_side = int(settings.FACE_STORE_MAX_SIDE)
+
+    # Temporarily raise Pillow's global limit slightly above max_pixels only to catch our own bound cleanly
+    prev_max_pixels = Image.MAX_IMAGE_PIXELS
+    Image.MAX_IMAGE_PIXELS = max(max_pixels, 1)
+    try:
+        try:
+            img = Image.open(io.BytesIO(raw_bytes))
+        except Image.DecompressionBombError as exc:
+            raise AppError(
+                422,
+                "IMAGE_DIMENSIONS_TOO_LARGE",
+                f"Image pixel count exceeds safe limit ({max_pixels} pixels).",
+                {"photo": "Image dimensions exceed maximum allowed pixel limit."},
+            ) from exc
+        except (UnidentifiedImageError, OSError, SyntaxError) as exc:
+            raise AppError(
+                422,
+                "INVALID_IMAGE",
+                "Uploaded file could not be decoded as a valid image.",
+                {"photo": "Upload a valid JPEG or PNG image."},
+            ) from exc
+
+        if img.format not in ALLOWED_IMAGE_FORMATS:
+            raise AppError(
+                422,
+                "UNSUPPORTED_IMAGE_TYPE",
+                "Unsupported image format. Only JPEG and PNG files are accepted.",
+                {"photo": "Only JPEG and PNG images are accepted."},
+            )
+
+        if getattr(img, "is_animated", False) or getattr(img, "n_frames", 1) > 1:
+            raise AppError(
+                422,
+                "UNSUPPORTED_IMAGE_TYPE",
+                "Animated images are not supported.",
+                {"photo": "Animated images are not supported."},
+            )
+
+        raw_w, raw_h = img.size
+        if raw_w <= 0 or raw_h <= 0:
+            raise AppError(422, "INVALID_IMAGE", "Invalid image dimensions.", {"photo": "Invalid image dimensions."})
+        if raw_w * raw_h > max_pixels:
+            raise AppError(
+                422,
+                "IMAGE_DIMENSIONS_TOO_LARGE",
+                f"Image resolution ({raw_w}x{raw_h}) exceeds maximum {max_pixels} pixels.",
+                {"photo": f"Image exceeds {max_pixels} maximum pixels."},
+            )
+
+        try:
+            img.load()
+            oriented = ImageOps.exif_transpose(img)
+            oriented.load()
+        except Image.DecompressionBombError as exc:
+            raise AppError(
+                422,
+                "IMAGE_DIMENSIONS_TOO_LARGE",
+                f"Image exceeds safe pixel limit ({max_pixels} pixels).",
+                {"photo": "Image dimensions exceed maximum allowed pixel limit."},
+            ) from exc
+        except (OSError, SyntaxError, ValueError) as exc:
+            raise AppError(
+                422,
+                "INVALID_IMAGE",
+                "Image data appears truncated or corrupted.",
+                {"photo": "Image data appears truncated or corrupted."},
+            ) from exc
+
+        # Composite alpha onto pure white or normalize non-RGB modes (grayscale/CMYK/palette)
+        has_alpha = oriented.mode in {"RGBA", "LA"} or (
+            oriented.mode == "P" and "transparency" in oriented.info
+        )
+        if has_alpha:
+            rgba = oriented.convert("RGBA")
+            canvas = Image.new("RGB", rgba.size, (255, 255, 255))
+            canvas.paste(rgba, mask=rgba.split()[3])
+            rgb_img = canvas
+        elif oriented.mode != "RGB":
+            rgb_img = oriented.convert("RGB")
+        else:
+            rgb_img = oriented
+
+        w, h = rgb_img.size
+        if w * h > max_pixels:
+            raise AppError(
+                422,
+                "IMAGE_DIMENSIONS_TOO_LARGE",
+                f"Oriented image ({w}x{h}) exceeds maximum {max_pixels} pixels.",
+                {"photo": f"Image exceeds {max_pixels} maximum pixels."},
+            )
+
+        rgb_arr = np.asarray(rgb_img, dtype=np.uint8)
+        long_side = max(w, h)
+        if long_side > max_side:
+            scale = max_side / float(long_side)
+            new_w = max(1, int(round(w * scale)))
+            new_h = max(1, int(round(h * scale)))
+            rgb_arr = cv2.resize(rgb_arr, (new_w, new_h), interpolation=cv2.INTER_AREA)
+
+        # Strip all EXIF/GPS/ICC metadata and re-encode JPEG quality 95
+        clean_pil = Image.fromarray(rgb_arr, mode="RGB")
+        out_buf = io.BytesIO()
+        clean_pil.save(out_buf, format="JPEG", quality=95)
+        jpeg_bytes = out_buf.getvalue()
+
+        # Re-open stored JPEG bytes so analyzed pixels are 100% identical to stored pixels
+        stored_pil = Image.open(io.BytesIO(jpeg_bytes))
+        stored_pil.load()
+        final_rgb = np.ascontiguousarray(np.asarray(stored_pil.convert("RGB"), dtype=np.uint8))
+        final_h, final_w = int(final_rgb.shape[0]), int(final_rgb.shape[1])
+        checksum = hashlib.sha256(jpeg_bytes).hexdigest()
+        decode_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+
+        return ProcessedFaceImage(
+            rgb_array=final_rgb,
+            jpeg_bytes=jpeg_bytes,
+            width=final_w,
+            height=final_h,
+            sha256=checksum,
+            decode_ms=decode_ms,
+        )
+    finally:
+        Image.MAX_IMAGE_PIXELS = prev_max_pixels
+
+
+async def intake_uploaded_face_image(upload_file: UploadFile, settings: Settings) -> ProcessedFaceImage:
+    raw_bytes = await stream_image_upload_bytes(upload_file, settings.FACE_MAX_UPLOAD_MB)
+    return await asyncio.to_thread(normalize_and_reencode_image, raw_bytes, settings)

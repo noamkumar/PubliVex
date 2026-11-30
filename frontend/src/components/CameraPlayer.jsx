@@ -1,0 +1,610 @@
+import { useEffect, useRef, useState } from 'react'
+import { Link } from 'react-router-dom'
+import {
+  Activity,
+  AlertTriangle,
+  Film,
+  Loader2,
+  Maximize2,
+  Minimize2,
+  Pause,
+  Play,
+  Radio,
+  Smartphone,
+  Square,
+  Upload,
+  VideoOff,
+  X,
+} from 'lucide-react'
+import { StatusBadge } from './StatusBadge'
+import { useFramePreview } from '../hooks/useFramePreview'
+import { useToast } from '../hooks/useToast'
+import { startCameraProcessing, stopCameraProcessing } from '../services/api'
+import { MonitorViewerSession } from '../services/monitorStream'
+import { formatCameraLocation, formatDateTime, formatRelativeTime } from '../utils/formatters'
+import { validateLocalVideoFile } from '../utils/validators'
+
+export function CameraPlayer({
+  panelNumber,
+  enabledCameras = [],
+  selectedCameraId = '',
+  onSelectCamera,
+  localFile = null,
+  onSelectLocalFile,
+  onClearLocalFile,
+  onRefreshCameras = null,
+}) {
+  const { addToast } = useToast()
+  const containerRef = useRef(null)
+  const videoRef = useRef(null)
+  const liveVideoRef = useRef(null)
+  const fileInputRef = useRef(null)
+  const viewerSessionRef = useRef(null)
+
+  const selectedCamera = enabledCameras.find((c) => c.camera_id === selectedCameraId) || null
+  const selectedCamDbId = selectedCamera?.id || null
+  const isMobileLive = Boolean(
+    selectedCamera && selectedCamera.source_type === 'MOBILE' && selectedCamera.source_mode === 'LIVE',
+  )
+  const serverStreamState = selectedCamera?.stream?.state || 'idle'
+  const activeSessionId = selectedCamera?.stream?.session_id || null
+  const serverProc = selectedCamera?.processing || null
+  const serverProcState = serverProc?.state || 'idle'
+  const isProcessingActive = Boolean(
+    selectedCamera && !isMobileLive && ['starting', 'running', 'reconnecting'].includes(serverProcState),
+  )
+
+  const preview = useFramePreview(selectedCamDbId, isProcessingActive)
+  const [procBusy, setProcBusy] = useState(false)
+
+  // Hard Rule 1: Never show a local sample video under a mobile camera or active ingestion preview.
+  const activeVideoSrc = isMobileLive || isProcessingActive ? '' : localFile?.url || ''
+
+  const [playbackEntry, setPlaybackEntry] = useState({ src: '', state: 'idle' })
+  const [errorEntry, setErrorEntry] = useState({ src: '', message: '' })
+  const [fileErrorEntry, setFileErrorEntry] = useState({ src: '', message: '' })
+  const [isExpanded, setIsExpanded] = useState(false)
+  const [viewerStatus, setViewerStatus] = useState({
+    connecting: false,
+    live: false,
+    framesAdvancing: false,
+    error: '',
+  })
+
+  const playbackState = playbackEntry.src === activeVideoSrc ? playbackEntry.state : 'idle'
+  const videoError = errorEntry.src === activeVideoSrc ? errorEntry.message : ''
+  const fileValidationError = fileErrorEntry.src === activeVideoSrc ? fileErrorEntry.message : ''
+
+  useEffect(() => {
+    if (!isMobileLive || !selectedCamDbId) {
+      return undefined
+    }
+    const shouldAttach =
+      serverStreamState === 'connected' || (serverStreamState === 'reconnecting' && Boolean(viewerSessionRef.current))
+    if (!shouldAttach) {
+      return undefined
+    }
+
+    let cancelled = false
+    const session = new MonitorViewerSession({
+      cameraId: selectedCamDbId,
+      videoEl: liveVideoRef.current,
+      onStatusChange: (patch) => {
+        if (cancelled) return
+        setViewerStatus((prev) => ({
+          ...prev,
+          ...patch,
+          error: patch.error !== undefined ? patch.error : prev.error,
+        }))
+      },
+    })
+    viewerSessionRef.current = session
+
+    session.start().catch((err) => {
+      if (!cancelled) {
+        setViewerStatus({
+          connecting: false,
+          live: false,
+          framesAdvancing: false,
+          error: err?.message || 'Unable to attach WebRTC viewer.',
+        })
+      }
+    })
+
+    const onPageHide = () => {
+      session.stop({ keepalive: true })
+    }
+    window.addEventListener('pagehide', onPageHide)
+
+    return () => {
+      cancelled = true
+      window.removeEventListener('pagehide', onPageHide)
+      viewerSessionRef.current = null
+      session.stop()
+      setViewerStatus({ connecting: false, live: false, framesAdvancing: false, error: '' })
+    }
+  }, [isMobileLive, selectedCamDbId, serverStreamState, activeSessionId])
+
+  const isLiveVerified =
+    isMobileLive && serverStreamState === 'connected' && Boolean(viewerStatus.live && viewerStatus.framesAdvancing)
+
+  const handleStartLiveIngest = async () => {
+    if (!selectedCamera || selectedCamera.source_mode !== 'LIVE' || isMobileLive) return
+    setProcBusy(true)
+    try {
+      await startCameraProcessing(selectedCamera.id, {})
+      addToast(`Started frame ingestion for ${selectedCamera.camera_id}.`, 'success')
+      if (onRefreshCameras) onRefreshCameras()
+    } catch (err) {
+      addToast(err?.message || `Unable to start ingestion for ${selectedCamera.camera_id}.`, 'error')
+    } finally {
+      setProcBusy(false)
+    }
+  }
+
+  const handleStopIngest = async () => {
+    if (!selectedCamera) return
+    setProcBusy(true)
+    try {
+      await stopCameraProcessing(selectedCamera.id)
+      addToast(`Stopped frame ingestion for ${selectedCamera.camera_id}.`, 'info')
+      if (onRefreshCameras) onRefreshCameras()
+    } catch (err) {
+      addToast(err?.message || `Unable to stop ingestion for ${selectedCamera.camera_id}.`, 'error')
+    } finally {
+      setProcBusy(false)
+    }
+  }
+
+  const handlePlay = () => {
+    if (!activeVideoSrc || videoError) return
+    setPlaybackEntry({ src: activeVideoSrc, state: 'playing' })
+    if (videoRef.current && typeof videoRef.current.play === 'function') {
+      try {
+        const p = videoRef.current.play()
+        if (p && typeof p.catch === 'function') p.catch(() => {})
+      } catch {
+        // Ignore jsdom media errors
+      }
+    }
+  }
+
+  const handlePause = () => {
+    if (!activeVideoSrc || videoError) return
+    setPlaybackEntry({ src: activeVideoSrc, state: 'paused' })
+    if (videoRef.current && typeof videoRef.current.pause === 'function') {
+      try {
+        videoRef.current.pause()
+      } catch {
+        // Ignore
+      }
+    }
+  }
+
+  const handleStop = () => {
+    if (!activeVideoSrc || videoError) return
+    setPlaybackEntry({ src: activeVideoSrc, state: 'stopped' })
+    if (videoRef.current) {
+      try {
+        if (typeof videoRef.current.pause === 'function') {
+          videoRef.current.pause()
+        }
+        videoRef.current.currentTime = 0
+      } catch {
+        // Ignore
+      }
+    }
+  }
+
+  const handleToggleFullscreen = async () => {
+    if (containerRef.current && typeof containerRef.current.requestFullscreen === 'function') {
+      try {
+        if (document.fullscreenElement) {
+          await document.exitFullscreen()
+          setIsExpanded(false)
+        } else {
+          await containerRef.current.requestFullscreen()
+          setIsExpanded(true)
+        }
+        return
+      } catch {
+        // Fallback to CSS state
+      }
+    }
+    setIsExpanded((prev) => !prev)
+  }
+
+  const handleFilePicked = (e) => {
+    const file = e.target.files?.[0]
+    e.target.value = ''
+    if (!file) return
+    const err = validateLocalVideoFile(file)
+    if (err) {
+      setFileErrorEntry({ src: activeVideoSrc, message: err })
+      return
+    }
+    setFileErrorEntry({ src: '', message: '' })
+    setErrorEntry({ src: '', message: '' })
+    onSelectLocalFile(file)
+  }
+
+  return (
+    <section
+      ref={containerRef}
+      aria-label={`Monitoring panel ${panelNumber}`}
+      className={`rounded-xl border border-slate-200 bg-white shadow-sm overflow-hidden flex flex-col ${
+        isExpanded ? 'ring-2 ring-sky-500' : ''
+      }`}
+    >
+      {/* Panel Header */}
+      <div className="border-b border-slate-200 bg-slate-50 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2 min-w-0">
+          <span className="inline-flex h-6 w-6 items-center justify-center rounded bg-slate-900 text-xs font-bold text-white shrink-0">
+            {panelNumber}
+          </span>
+          <div className="min-w-0">
+            <p className="text-sm font-semibold text-slate-900 truncate">
+              {selectedCamera ? `${selectedCamera.camera_id} • ${selectedCamera.name}` : 'Unassigned Panel'}
+            </p>
+            <p className="text-xs text-slate-500 truncate">
+              {selectedCamera ? formatCameraLocation(selectedCamera) : 'Select a registered enabled camera or local MP4'}
+            </p>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1.5">
+          {selectedCamera && (
+            <div className="flex items-center gap-1" title="Registry status (from last connectivity test)">
+              <span className="text-[10px] text-slate-500">Registry status (from last connectivity test):</span>
+              <StatusBadge status={selectedCamera.status} />
+            </div>
+          )}
+
+          {isMobileLive ? (
+            isLiveVerified ? (
+              <span
+                data-testid={`panel-live-badge-${panelNumber}`}
+                className="inline-flex items-center gap-1 rounded bg-emerald-600 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-white"
+              >
+                <span className="h-1.5 w-1.5 rounded-full bg-white animate-pulse" />
+                LIVE
+              </span>
+            ) : (
+              <span className="inline-flex items-center gap-1 rounded bg-slate-200 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-slate-700">
+                <Smartphone className="h-3 w-3" />
+                {serverStreamState === 'connected'
+                  ? 'Waiting for frames...'
+                  : serverStreamState === 'reconnecting'
+                    ? 'Reconnecting'
+                    : serverStreamState === 'connecting'
+                      ? 'Connecting'
+                      : 'Mobile Offline'}
+              </span>
+            )
+          ) : isProcessingActive ? (
+            selectedCamera.source_mode === 'LIVE' && serverProcState === 'running' && preview.latestFrame ? (
+              <span
+                data-testid={`panel-ingest-badge-${panelNumber}`}
+                className="inline-flex items-center gap-1 rounded bg-emerald-600 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-white"
+              >
+                <span className="h-1.5 w-1.5 rounded-full bg-white animate-pulse" />
+                LIVE INGEST (NO OVERLAYS)
+              </span>
+            ) : (
+              <span
+                data-testid={`panel-ingest-badge-${panelNumber}`}
+                className="inline-flex items-center gap-1 rounded bg-sky-100 border border-sky-300 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-sky-900"
+              >
+                <Activity className="h-3 w-3" />
+                {serverProcState === 'reconnecting'
+                  ? 'RECONNECTING'
+                  : selectedCamera.source_mode === 'RECORDED'
+                    ? 'RECORDED FRAMES (NO OVERLAYS)'
+                    : 'STARTING INGEST'}
+              </span>
+            )
+          ) : (
+            <span className="inline-flex items-center gap-1 rounded bg-amber-100 border border-amber-300 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-amber-900">
+              SAMPLE VIDEO - NOT A LIVE CCTV FEED
+            </span>
+          )}
+        </div>
+      </div>
+
+      {/* Camera Selector & Local Sample Controls (hidden for MOBILE+LIVE) */}
+      <div className="border-b border-slate-100 bg-white px-3.5 py-2 flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2 flex-1 min-w-[180px]">
+          <label htmlFor={`panel-select-${panelNumber}`} className="text-xs font-medium text-slate-600 shrink-0">
+            Registered Camera:
+          </label>
+          <select
+            id={`panel-select-${panelNumber}`}
+            value={selectedCameraId}
+            onChange={(e) => onSelectCamera(e.target.value)}
+            className="w-full rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-800 focus:border-sky-500 focus:outline-none"
+          >
+            <option value="">-- No camera selected --</option>
+            {enabledCameras.map((cam) => (
+              <option key={cam.camera_id} value={cam.camera_id}>
+                {cam.camera_id} — {cam.name} ({cam.location?.path || 'Unknown'}) [{cam.status}]
+              </option>
+            ))}
+          </select>
+        </div>
+
+        {!isMobileLive && !isProcessingActive && (
+          <div className="flex items-center gap-1.5">
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept=".mp4,video/mp4"
+              onChange={handleFilePicked}
+              className="hidden"
+              aria-label={`Choose local MP4 file for panel ${panelNumber}`}
+            />
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-slate-50 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100"
+            >
+              <Upload className="h-3.5 w-3.5" />
+              Use local video file
+            </button>
+            {localFile && (
+              <button
+                type="button"
+                onClick={onClearLocalFile}
+                aria-label={`Clear local video file on panel ${panelNumber}`}
+                className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2 py-1 text-xs text-slate-600 hover:bg-slate-100"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            )}
+          </div>
+        )}
+      </div>
+
+      {fileValidationError && !isMobileLive && (
+        <div role="alert" className="bg-red-50 border-b border-red-200 px-3.5 py-1.5 text-xs font-medium text-red-700">
+          {fileValidationError}
+        </div>
+      )}
+
+      {localFile && !isMobileLive && (
+        <div className="bg-sky-50 border-b border-sky-200 px-3.5 py-1.5 flex items-center justify-between text-xs text-sky-900">
+          <span className="font-medium truncate">File: {localFile.name}</span>
+          <span className="rounded bg-sky-100 border border-sky-300 px-2 py-0.5 text-[10px] font-semibold uppercase">
+            Local sample - not stored
+          </span>
+        </div>
+      )}
+
+      {/* Viewport */}
+      <div className="relative aspect-video bg-slate-950 flex items-center justify-center text-center">
+        {isMobileLive ? (
+          <>
+            <video
+              ref={(el) => {
+                liveVideoRef.current = el
+                if (el && viewerSessionRef.current) {
+                  viewerSessionRef.current.setVideoElement(el)
+                }
+              }}
+              playsInline
+              muted
+              autoPlay
+              className={`h-full w-full object-contain bg-black ${
+                serverStreamState === 'connected' || serverStreamState === 'reconnecting' ? 'block' : 'hidden'
+              }`}
+            />
+            {serverStreamState !== 'connected' && serverStreamState !== 'reconnecting' && (
+              <div className="flex flex-col items-center gap-2 px-4 text-slate-400">
+                <Smartphone className="h-8 w-8 text-slate-500" />
+                <p className="text-sm font-medium text-slate-200">
+                  {serverStreamState === 'connecting'
+                    ? `${selectedCamera.camera_id} connecting...`
+                    : `${selectedCamera.camera_id} offline`}
+                </p>
+                <p className="text-xs text-slate-400">
+                  {serverStreamState === 'connecting'
+                    ? 'Waiting for phone camera frames to reach the server.'
+                    : 'Waiting for an assigned operator to start streaming from Mobile Camera.'}
+                </p>
+              </div>
+            )}
+            {viewerStatus.error && (
+              <div className="absolute inset-x-3 bottom-2 rounded bg-red-950/90 px-2.5 py-1 text-xs text-red-100">
+                {viewerStatus.error}
+              </div>
+            )}
+            {serverStreamState === 'reconnecting' && (
+              <div className="absolute inset-0 flex flex-col items-center justify-center bg-slate-950/75 text-amber-200 gap-2">
+                <Loader2 className="h-7 w-7 animate-spin" />
+                <p className="text-xs font-semibold">Mobile publisher reconnecting...</p>
+              </div>
+            )}
+            {selectedCamera.stream && ['connected', 'reconnecting'].includes(serverStreamState) && (
+              <div className="absolute bottom-2 left-2 rounded bg-slate-900/85 px-2 py-0.5 text-[11px] font-medium text-slate-200 flex items-center gap-1.5">
+                <Radio className={`h-3 w-3 ${isLiveVerified ? 'text-emerald-400' : 'text-amber-400'}`} />
+                <span>
+                  @{selectedCamera.stream.operator_username || 'operator'} •{' '}
+                  {Number(selectedCamera.stream.fps || 0).toFixed(1)} fps
+                  {selectedCamera.stream.width && selectedCamera.stream.height
+                    ? ` • ${selectedCamera.stream.width}x${selectedCamera.stream.height}`
+                    : ''}
+                </span>
+              </div>
+            )}
+          </>
+        ) : isProcessingActive ? (
+          preview.latestFrame?.dataUrl ? (
+            <>
+              <img
+                src={preview.latestFrame.dataUrl}
+                alt={`Ingested frame ${preview.latestFrame.seq} from ${selectedCamera.camera_id}`}
+                className="h-full w-full object-contain bg-black"
+              />
+              <div className="absolute bottom-2 left-2 rounded bg-slate-900/85 px-2.5 py-0.5 text-[11px] font-mono text-slate-100">
+                {preview.latestFrame.camera_code} • seq #{preview.latestFrame.seq} •{' '}
+                {preview.latestFrame.width}x{preview.latestFrame.height} •{' '}
+                {formatDateTime(preview.latestFrame.captured_at)}
+                {!preview.latestFrame.timestamp_known ? ' (unknown clock)' : ''}
+              </div>
+              {serverProcState === 'reconnecting' && (
+                <div className="absolute inset-x-0 top-2 mx-auto w-fit rounded bg-amber-950/90 px-3 py-1 text-xs font-semibold text-amber-200 flex items-center gap-1.5">
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  <span>{serverProc?.error_message || 'Reconnecting camera...'}</span>
+                </div>
+              )}
+            </>
+          ) : (
+            <div className="flex flex-col items-center gap-2 px-4 text-slate-300">
+              <Loader2 className="h-7 w-7 animate-spin text-sky-400" />
+              <p className="text-sm font-medium text-white">
+                {serverProcState === 'reconnecting'
+                  ? `${selectedCamera.camera_id} reconnecting...`
+                  : `${selectedCamera.camera_id} ingestion ${serverProcState}...`}
+              </p>
+              <p className="text-xs text-slate-400">
+                {serverProc?.error_message || 'Waiting for sampled normalized frames over /ws/frames.'}
+              </p>
+            </div>
+          )
+        ) : !activeVideoSrc ? (
+          <div className="flex flex-col items-center gap-2 px-4 text-slate-400">
+            <VideoOff className="h-8 w-8 text-slate-500" />
+            <p className="text-sm font-medium text-slate-200">
+              {selectedCamera ? `${selectedCamera.camera_id} ready for ingestion` : 'No local sample loaded'}
+            </p>
+            <p className="text-xs text-sky-300 font-medium">
+              {selectedCamera
+                ? selectedCamera.source_mode === 'RECORDED'
+                  ? 'Start recorded ingestion on the Video Processing page (with recording start timestamp).'
+                  : 'Click "Start Ingest" below to stream sampled frames, or load a local MP4 sample.'
+                : 'Select a registered camera or click "Use local video file" to play a local MP4 sample.'}
+            </p>
+            {selectedCamera && (
+              <p className="text-[11px] text-slate-400">
+                Registry status (from last connectivity test): {selectedCamera.status} (
+                {selectedCamera.last_tested_at ? formatRelativeTime(selectedCamera.last_tested_at) : 'never tested'})
+              </p>
+            )}
+            {selectedCamera && selectedCamera.source_mode === 'LIVE' && (
+              <button
+                type="button"
+                disabled={procBusy}
+                onClick={handleStartLiveIngest}
+                className="mt-1 inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-sky-700 disabled:opacity-50"
+              >
+                {procBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Play className="h-3.5 w-3.5" />}
+                Start Ingest
+              </button>
+            )}
+            {selectedCamera && selectedCamera.source_mode === 'RECORDED' && (
+              <Link
+                to="/processing"
+                className="mt-1 inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-sky-700"
+              >
+                <Activity className="h-3.5 w-3.5" />
+                Open Video Processing
+              </Link>
+            )}
+          </div>
+        ) : videoError ? (
+          <div role="alert" className="flex flex-col items-center gap-2 px-4 text-amber-200">
+            <AlertTriangle className="h-8 w-8 text-amber-400" />
+            <p className="text-sm font-semibold text-white">{videoError}</p>
+          </div>
+        ) : (
+          <video
+            ref={videoRef}
+            src={activeVideoSrc}
+            playsInline
+            muted
+            onError={() => setErrorEntry({ src: activeVideoSrc, message: 'Sample video not found' })}
+            className="h-full w-full object-contain bg-black"
+          />
+        )}
+
+        {activeVideoSrc && !videoError && !isMobileLive && (
+          <div className="absolute bottom-2 left-2 rounded bg-slate-900/80 px-2 py-0.5 text-[11px] font-medium text-slate-200 flex items-center gap-1.5">
+            <Film className="h-3 w-3 text-amber-400" />
+            <span className="capitalize">{playbackState}</span>
+          </div>
+        )}
+      </div>
+
+      {/* Transport Controls */}
+      <div className="bg-slate-50 px-3.5 py-2 border-t border-slate-200 flex items-center justify-between gap-2">
+        {isMobileLive ? (
+          <div className="text-xs text-slate-600 font-medium">
+            {selectedCamera.stream?.session_id
+              ? `Live session (${selectedCamera.stream.viewer_count || 0} viewer${
+                  selectedCamera.stream.viewer_count === 1 ? '' : 's'
+                })`
+              : 'Live WebRTC mobile channel (idle)'}
+          </div>
+        ) : isProcessingActive ? (
+          <div className="flex items-center gap-2 text-xs text-slate-700 font-medium">
+            <button
+              type="button"
+              disabled={procBusy}
+              onClick={handleStopIngest}
+              aria-label={`Stop processing panel ${panelNumber}`}
+              className="inline-flex items-center gap-1 rounded-md border border-red-300 bg-red-50 px-2.5 py-1 text-xs font-semibold text-red-800 hover:bg-red-100 disabled:opacity-50"
+            >
+              {procBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Square className="h-3.5 w-3.5" />}
+              Stop Processing
+            </button>
+            <span>
+              Sampled: {serverProc?.frames_sampled ?? 0} • {Number(serverProc?.actual_fps || 0).toFixed(1)} fps
+            </span>
+          </div>
+        ) : (
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={handlePlay}
+              disabled={!activeVideoSrc || Boolean(videoError)}
+              aria-label={`Play panel ${panelNumber}`}
+              className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-40"
+            >
+              <Play className="h-3.5 w-3.5" />
+              Play
+            </button>
+            <button
+              type="button"
+              onClick={handlePause}
+              disabled={!activeVideoSrc || Boolean(videoError)}
+              aria-label={`Pause panel ${panelNumber}`}
+              className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-40"
+            >
+              <Pause className="h-3.5 w-3.5" />
+              Pause
+            </button>
+            <button
+              type="button"
+              onClick={handleStop}
+              disabled={!activeVideoSrc || Boolean(videoError)}
+              aria-label={`Stop panel ${panelNumber}`}
+              className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-40"
+            >
+              <Square className="h-3.5 w-3.5" />
+              Stop
+            </button>
+          </div>
+        )}
+
+        <button
+          type="button"
+          onClick={handleToggleFullscreen}
+          aria-label={`Toggle fullscreen panel ${panelNumber}`}
+          className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100"
+        >
+          {isExpanded ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
+          {isExpanded ? 'Exit' : 'Fullscreen'}
+        </button>
+      </div>
+    </section>
+  )
+}

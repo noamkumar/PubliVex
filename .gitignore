@@ -1,0 +1,62 @@
+# Environment & secrets
+.env
+*.env
+!.env.example
+backend/.env
+
+# Virtual environments & dependencies
+.venv/
+venv/
+node_modules/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Databases & local uploaded media
+*.db
+*.db-journal
+*.sqlite
+*.sqlite3
+storage/
+backend/storage/
+/backend/models/
+/backend/tests/fixtures/faces/*
+!/backend/tests/fixtures/faces/README.md
+/backend/tests/fixtures/video/*
+!/backend/tests/fixtures/video/README.md
+
+# Build artifacts
+frontend/dist/
+dist/
+
+# Local HTTPS development certificates
+certs/
+frontend/certs/
+*.pem
+*.key
+
+.env
+.env.*
+!.env.example
+
+backend/.venv/
+backend/venv/
+backend/storage/
+backend/models/
+
+*.db
+*.sqlite
+*.sqlite3
+
+backend/tests/fixtures/faces/*
+backend/tests/fixtures/video/phone_portrait.mp4
+
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+frontend/node_modules/
+frontend/dist/
+
+.vscode/
+.idea/
