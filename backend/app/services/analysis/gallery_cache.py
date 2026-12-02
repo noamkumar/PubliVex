@@ -1,0 +1,242 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+import logging
+import threading
+import time
+from typing import Any, Callable
+
+import numpy as np
+from sqlalchemy import select
+from sqlalchemy.orm import Session, joinedload, sessionmaker
+
+from ai_engine.face_matching.similarity import (
+    are_compatible,
+    validate_normalized_vector,
+)
+from app.config import Settings
+from app.models.biometric import FaceEmbedding, Person
+from app.services.biometric_crypto import decrypt_embedding_vector
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True, slots=True)
+class GallerySnapshot:
+    version: int
+    model_meta: dict[str, Any]
+    dimension: int
+    matrix: np.ndarray  # float32 shape (N, D)
+    person_ids: tuple[int, ...]
+    case_refs: tuple[str, ...]
+    size: int  # unique enrolled active compatible persons count
+    excluded_incompatible: int
+    excluded_inactive: int
+    fingerprint: tuple[tuple[int, str, str, int, str, str], ...]
+
+
+class GalleryCache:
+    """In-memory normalized gallery matrix synchronized cleanly with authorized reference templates."""
+
+    def __init__(
+        self,
+        settings: Settings,
+        *,
+        reconcile_interval_seconds: float = 30.0,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._settings = settings
+        self._reconcile_interval = float(reconcile_interval_seconds)
+        self._clock = clock
+        self._state_lock = threading.Lock()
+        self._rebuild_lock = threading.Lock()
+        self._version = 0
+        self._invalidation_seq = 0
+        self._loaded_invalidation = -1
+        self._last_reconcile_mono = 0.0
+        self._snapshot: GallerySnapshot | None = None
+
+    def invalidate(self) -> int:
+        with self._state_lock:
+            self._invalidation_seq += 1
+            return self._invalidation_seq
+
+    def current_metrics(self) -> dict[str, Any]:
+        with self._state_lock:
+            snap = self._snapshot
+            if snap is None:
+                return {
+                    "gallery_version": self._version,
+                    "gallery_size": 0,
+                    "gallery_excluded_incompatible": 0,
+                    "gallery_excluded_inactive": 0,
+                }
+            return {
+                "gallery_version": snap.version,
+                "gallery_size": snap.size,
+                "gallery_excluded_incompatible": snap.excluded_incompatible,
+                "gallery_excluded_inactive": snap.excluded_inactive,
+            }
+
+    def get_snapshot(
+        self,
+        session_factory: sessionmaker[Session],
+        *,
+        engine_meta: dict[str, Any],
+        force: bool = False,
+    ) -> GallerySnapshot:
+        now = self._clock()
+        with self._state_lock:
+            snap = self._snapshot
+            inv_seq = self._invalidation_seq
+            need_rebuild = (
+                force
+                or snap is None
+                or self._loaded_invalidation != inv_seq
+                or not self._meta_matches_engine(snap.model_meta, engine_meta)
+                or (now - self._last_reconcile_mono) >= self._reconcile_interval
+            )
+            if not need_rebuild and snap is not None:
+                return snap
+
+        with self._rebuild_lock:
+            now = self._clock()
+            with self._state_lock:
+                snap = self._snapshot
+                inv_seq = self._invalidation_seq
+                still_needed = (
+                    force
+                    or snap is None
+                    or self._loaded_invalidation != inv_seq
+                    or not self._meta_matches_engine(snap.model_meta, engine_meta)
+                    or (now - self._last_reconcile_mono) >= self._reconcile_interval
+                )
+                if not still_needed and snap is not None:
+                    return snap
+
+            built = self._rebuild_from_db(session_factory, engine_meta=engine_meta, current_snap=snap)
+            with self._state_lock:
+                self._snapshot = built
+                self._loaded_invalidation = inv_seq
+                self._last_reconcile_mono = self._clock()
+                return built
+
+    @staticmethod
+    def _meta_matches_engine(snap_meta: dict[str, Any], engine_meta: dict[str, Any]) -> bool:
+        if not engine_meta.get("model_version"):
+            return True
+        return (
+            snap_meta.get("model_name") == engine_meta.get("model_name")
+            and snap_meta.get("model_version") == engine_meta.get("model_version")
+            and snap_meta.get("dimension") == engine_meta.get("dimension")
+        )
+
+    def _rebuild_from_db(
+        self,
+        session_factory: sessionmaker[Session],
+        *,
+        engine_meta: dict[str, Any],
+        current_snap: GallerySnapshot | None,
+    ) -> GallerySnapshot:
+        target_dim = int(engine_meta.get("dimension") or 512)
+        target_meta = {
+            "model_name": engine_meta.get("model_name") or self._settings.FACE_MODEL_NAME,
+            "model_version": engine_meta.get("model_version") or "",
+            "dimension": target_dim,
+            "alignment_spec": engine_meta.get("alignment_spec") or "arcface_112_5pt_similarity",
+            "embedding_normalization": engine_meta.get("embedding_normalization") or "l2",
+        }
+
+        with session_factory() as db:
+            rows = list(
+                db.scalars(
+                    select(FaceEmbedding)
+                    .options(joinedload(FaceEmbedding.person))
+                    .where(
+                        FaceEmbedding.is_active.is_(True),
+                        FaceEmbedding.authorization_confirmed.is_(True),
+                    )
+                    .order_by(FaceEmbedding.person_id.asc(), FaceEmbedding.id.asc())
+                ).all()
+            )
+
+        fingerprint_items: list[tuple[int, str, str, int, str, str]] = []
+        vecs: list[np.ndarray] = []
+        person_ids: list[int] = []
+        case_refs: list[str] = []
+        included_persons: set[int] = set()
+        excluded_incompatible = 0
+        excluded_inactive = 0
+
+        for emb in rows:
+            person: Person | None = emb.person
+            if person is None or person.status != "active":
+                excluded_inactive += 1
+                if person is not None:
+                    fingerprint_items.append(
+                        (person.id, person.status, person.case_ref, emb.id, emb.model_version, "inactive")
+                    )
+                continue
+
+            if target_meta["model_version"]:
+                ok_compat, _ = are_compatible(emb, target_meta)
+                if not ok_compat:
+                    excluded_incompatible += 1
+                    fingerprint_items.append(
+                        (person.id, person.status, person.case_ref, emb.id, emb.model_version, "incompatible")
+                    )
+                    continue
+
+            try:
+                vec = decrypt_embedding_vector(emb.vector_data, emb.dimension, self._settings)
+                clean_vec = validate_normalized_vector(vec, expected_dim=target_dim, name="gallery_embedding")
+            except Exception as exc:
+                logger.warning(
+                    "Excluding incompatible/corrupted active embedding id=%s person_id=%s: %s",
+                    emb.id,
+                    person.id,
+                    type(exc).__name__,
+                )
+                excluded_incompatible += 1
+                fingerprint_items.append(
+                    (person.id, person.status, person.case_ref, emb.id, emb.model_version, "invalid")
+                )
+                continue
+
+            vecs.append(clean_vec.astype(np.float32, copy=False))
+            person_ids.append(person.id)
+            case_refs.append(person.case_ref)
+            included_persons.add(person.id)
+            fingerprint_items.append(
+                (person.id, person.status, person.case_ref, emb.id, emb.model_version, "active")
+            )
+
+        fp = tuple(fingerprint_items)
+        if current_snap is not None and current_snap.fingerprint == fp and self._meta_matches_engine(
+            current_snap.model_meta, target_meta
+        ):
+            # Also reflect manual invalidation version bump if requested, or preserve version cleanly
+            if self._loaded_invalidation != self._invalidation_seq:
+                self._version += 1
+            else:
+                return current_snap
+        else:
+            self._version += 1
+
+        if vecs:
+            matrix = np.ascontiguousarray(np.vstack(vecs), dtype=np.float32)
+        else:
+            matrix = np.zeros((0, target_dim), dtype=np.float32)
+
+        return GallerySnapshot(
+            version=self._version,
+            model_meta=target_meta,
+            dimension=target_dim,
+            matrix=matrix,
+            person_ids=tuple(person_ids),
+            case_refs=tuple(case_refs),
+            size=len(included_persons),
+            excluded_incompatible=excluded_incompatible,
+            excluded_inactive=excluded_inactive,
+            fingerprint=fp,
+        )

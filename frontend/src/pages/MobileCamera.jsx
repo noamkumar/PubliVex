@@ -17,7 +17,7 @@ import { LoadingSpinner } from '../components/LoadingSpinner'
 import { StatusBadge } from '../components/StatusBadge'
 import { useAsyncData } from '../hooks/useAsyncData'
 import { useToast } from '../hooks/useToast'
-import { getMyMobileCameras } from '../services/api'
+import { getMyMobileCameras, getSystemHealth } from '../services/api'
 import { MobilePublisherController, stopMediaStreamTracks } from '../services/mobileStream'
 
 export function MobileCameraPage() {
@@ -32,6 +32,8 @@ export function MobileCameraPage() {
   const [streamError, setStreamError] = useState('')
   const [telemetry, setTelemetry] = useState(null)
   const [sessionId, setSessionId] = useState(null)
+  const [webrtcUnavailable, setWebrtcUnavailable] = useState(false)
+  const [webrtcUnavailableDetail, setWebrtcUnavailableDetail] = useState('')
 
   const videoRef = useRef(null)
   const controllerRef = useRef(null)
@@ -87,6 +89,26 @@ export function MobileCameraPage() {
     }
   }, [stopController])
 
+  useEffect(() => {
+    let cancelled = false
+    Promise.resolve()
+      .then(() => getSystemHealth())
+      .then((health) => {
+        if (cancelled) return
+        if (health?.mobile_gateway?.aiortc_importable === false) {
+          setWebrtcUnavailable(true)
+          setWebrtcUnavailableDetail(health.mobile_gateway.error || '')
+        } else if (health?.mobile_gateway?.aiortc_importable === true) {
+          setWebrtcUnavailable(false)
+          setWebrtcUnavailableDetail('')
+        }
+      })
+      .catch(() => {})
+    return () => {
+      cancelled = true
+    }
+  }, [])
+
   const handleStartStreaming = async () => {
     if (!selectedCamera) return
     setStreamError('')
@@ -122,8 +144,16 @@ export function MobileCameraPage() {
     } catch (err) {
       await stopController({ notifyServer: Boolean(ctrl.sessionId) })
       setStreamState('idle')
-      setStreamError(err?.message || 'Unable to start mobile camera stream.')
-      addToast(err?.message || 'Unable to start mobile camera stream.', 'error')
+      const isUnavailable = err?.code === 'WEBRTC_UNAVAILABLE' || err?.status === 503
+      if (isUnavailable) {
+        setWebrtcUnavailable(true)
+        setWebrtcUnavailableDetail(err?.message || '')
+      }
+      const msg = isUnavailable
+        ? 'Mobile streaming is unavailable on this server'
+        : err?.message || 'Unable to start mobile camera stream.'
+      setStreamError(msg)
+      addToast(msg, 'error')
       reload()
     }
   }
@@ -158,6 +188,23 @@ export function MobileCameraPage() {
 
   return (
     <div className="mx-auto max-w-xl space-y-4">
+      {webrtcUnavailable && (
+        <div
+          role="alert"
+          data-testid="mobile-webrtc-unavailable-banner"
+          className="rounded-xl border border-red-300 bg-red-50 p-4 text-xs sm:text-sm text-red-900 flex items-start gap-3"
+        >
+          <ShieldAlert className="h-5 w-5 text-red-700 shrink-0 mt-0.5" />
+          <div className="space-y-1">
+            <p className="font-bold">Mobile streaming is unavailable on this server</p>
+            <p className="text-xs text-red-800">
+              {webrtcUnavailableDetail ||
+                'WebRTC media dependencies failed to load on this server. CCTV and recorded video remain active.'}
+            </p>
+          </div>
+        </div>
+      )}
+
       {!secureMediaAvailable && (
         <div
           role="alert"
@@ -338,7 +385,7 @@ export function MobileCameraPage() {
                 <button
                   type="button"
                   onClick={handleStartStreaming}
-                  disabled={!selectedCamera || !secureMediaAvailable || Boolean(inUseByAnother)}
+                  disabled={!selectedCamera || !secureMediaAvailable || webrtcUnavailable || Boolean(inUseByAnother)}
                   className="inline-flex min-h-[48px] items-center justify-center gap-2 rounded-xl bg-sky-600 px-4 py-2.5 text-sm font-bold text-white hover:bg-sky-700 disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   <Video className="h-5 w-5" />

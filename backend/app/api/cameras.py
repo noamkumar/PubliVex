@@ -7,10 +7,17 @@ from sqlalchemy.orm import Session
 
 from app.auth.security import get_current_user, require_admin
 from app.config import Settings, get_settings
+from app.database.backend import write_with_retry as run_with_sqlite_retry
 from app.database.session import get_db
 from app.errors import AppError
 from app.models.user import User
-from app.schemas.camera import CameraCreate, CameraOut, CameraTestResponse, CameraUpdate
+from app.schemas.camera import (
+    CameraClockUpdate,
+    CameraCreate,
+    CameraOut,
+    CameraTestResponse,
+    CameraUpdate,
+)
 from app.schemas.mobile import (
     CameraOperatorsResponse,
     CameraOperatorsUpdateRequest,
@@ -19,6 +26,7 @@ from app.schemas.mobile import (
 from app.services import camera_service, mobile_service, processing_service
 from app.services.audit_service import record_audit_log
 from app.services.runtime import MobileRuntime, get_mobile_runtime
+from app.storage import build_media_store
 from camera_engine.recorded.validate import validate_recorded_video
 
 router = APIRouter(prefix="/api/cameras", tags=["cameras"])
@@ -90,6 +98,8 @@ async def update_camera(
         db, camera_id, payload, admin, settings, gateway=runtime.gateway, stream_manager=runtime.stream_manager
     )
     if payload.is_enabled is False:
+        if db.in_transaction():
+            db.commit()
         await runtime.stream_manager.stop_session(camera_id, reason="camera_disabled")
         await runtime.gateway.end_session(
             camera_id,
@@ -100,6 +110,24 @@ async def update_camera(
             db, camera_id, current_user=admin, gateway=runtime.gateway, stream_manager=runtime.stream_manager
         )
     return updated
+
+
+@router.patch("/{camera_id}/clock", response_model=CameraOut)
+def update_camera_clock(
+    camera_id: int,
+    payload: CameraClockUpdate,
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+    runtime: MobileRuntime = Depends(get_mobile_runtime),
+) -> CameraOut:
+    return camera_service.update_camera_clock(
+        db,
+        camera_id,
+        payload,
+        admin,
+        gateway=runtime.gateway,
+        stream_manager=runtime.stream_manager,
+    )
 
 
 @router.post("/{camera_id}/enable", response_model=CameraOut)
@@ -126,6 +154,8 @@ async def disable_camera(
     disabled = camera_service.set_camera_enabled(
         db, camera_id, False, admin, settings, gateway=runtime.gateway, stream_manager=runtime.stream_manager
     )
+    if db.in_transaction():
+        db.commit()
     stopped_proc = await runtime.stream_manager.stop_session(camera_id, reason="camera_disabled")
     ended = await runtime.gateway.end_session(
         camera_id,
@@ -177,8 +207,9 @@ async def upload_camera_source(
     runtime: MobileRuntime = Depends(get_mobile_runtime),
 ) -> CameraOut:
     _camera, ext = camera_service.validate_upload_preconditions(db, camera_id, file.filename)
+    store = runtime.media_store or build_media_store(settings)
     temp_path, size_bytes, checksum = await camera_service.stream_upload_to_temp(
-        file, settings.storage_videos_dir, settings.MAX_UPLOAD_MB
+        file, store, settings.MAX_UPLOAD_MB
     )
 
     try:
@@ -270,26 +301,39 @@ async def release_camera_stream(
             "Stream release is only supported for MOBILE + LIVE cameras.",
         )
 
+    cam_id = cam.id
+    cam_code = cam.camera_code
+    is_enabled = cam.is_enabled
+    admin_id = admin.id
+    # Close read-only DEFERRED snapshot BEFORE gateway end_session writes on a worker session
+    if db.in_transaction():
+        db.commit()
+
     ended_id = await runtime.gateway.end_session(
-        camera_id,
+        cam_id,
         reason="admin_release",
-        final_camera_status="offline" if cam.is_enabled else "disabled",
+        final_camera_status="offline" if is_enabled else "disabled",
     )
-    record_audit_log(
-        db,
-        user_id=admin.id,
-        action="CAMERA_STREAM_RELEASED",
-        entity_type="camera",
-        entity_id=cam.camera_code,
-        details={"camera_id": cam.id, "ended_session_id": ended_id},
-    )
-    db.commit()
-    db.refresh(cam)
+
+    def _audit_and_read(session: Session) -> str:
+        record_audit_log(
+            session,
+            user_id=admin_id,
+            action="CAMERA_STREAM_RELEASED",
+            entity_type="camera",
+            entity_id=cam_code,
+            details={"camera_id": cam_id, "ended_session_id": ended_id},
+        )
+        session.flush()
+        fresh_cam = mobile_service.get_camera_or_404(session, cam_id)
+        return fresh_cam.status
+
+    final_status = run_with_sqlite_retry(db, _audit_and_read, immediate=True)
 
     return StreamReleaseResponse(
-        camera_id=cam.id,
+        camera_id=cam_id,
         released=ended_id is not None,
         ended_session_id=ended_id,
-        status=cam.status,
+        status=final_status,
         message="Active mobile stream released." if ended_id else "No active mobile stream to release.",
     )

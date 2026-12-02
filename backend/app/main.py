@@ -15,7 +15,7 @@ from sqlalchemy import inspect, text
 from sqlalchemy.orm import Session, sessionmaker
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from app.api import auth, cameras, facilities, mobile, monitor, persons, processing, users, ws
+from app.api import admin_storage, auth, cameras, detections, facilities, mobile, monitor, persons, processing, settings as settings_api, timeline, users, ws
 from app.config import Settings, get_settings, validate_security_settings
 from app.database.session import build_engine, get_db, get_engine, get_session_factory
 from app.errors import AppError
@@ -64,7 +64,7 @@ def create_app(
     active_settings = custom_settings or get_settings()
 
     if custom_settings is not None:
-        owned_engine = build_engine(active_settings.DATABASE_URL)
+        owned_engine = build_engine(active_settings.DATABASE_URL, settings=active_settings)
         runtime_session_factory = sessionmaker(
             bind=owned_engine, autoflush=False, autocommit=False, expire_on_commit=False
         )
@@ -85,8 +85,8 @@ def create_app(
     async def lifespan(_app: FastAPI):
         warn_if_multiple_workers()
         validate_security_settings(active_settings)
-        active_settings.storage_videos_dir.mkdir(parents=True, exist_ok=True)
-        active_settings.storage_reference_faces_dir.mkdir(parents=True, exist_ok=True)
+        if runtime.media_store is not None:
+            runtime.media_store.ensure_dirs()
 
         inspector = inspect(runtime_engine)
         if inspector.has_table("users"):
@@ -96,6 +96,14 @@ def create_app(
                     mobile_service.reconcile_stale_streams_sync(session, reason="server_restart")
                 if inspector.has_table("processing_sessions"):
                     processing_service.reconcile_stale_processing_sync(session, reason="server_restart")
+                if inspector.has_table("system_settings") and getattr(runtime, "settings_manager", None) is not None:
+                    runtime.settings_manager.load_from_db(session)
+            if (
+                inspector.has_table("media_objects")
+                and any(c["name"] == "delete_state" for c in inspector.get_columns("media_objects"))
+                and getattr(runtime, "retention_worker", None) is not None
+            ):
+                await asyncio.to_thread(runtime.retention_worker.reconcile_on_startup)
 
         if active_settings.FACE_PRELOAD:
             try:
@@ -104,12 +112,20 @@ def create_app(
                 logger.warning("Face engine preload failed: %s", exc)
 
         await runtime.gateway.start()
+        if getattr(runtime, "analysis_scheduler", None) is not None:
+            runtime.analysis_scheduler.start()
+        if getattr(runtime, "retention_worker", None) is not None and inspector.has_table("media_objects"):
+            runtime.retention_worker.start()
         runtime.session_guard.start()
         try:
             yield
         finally:
             await runtime.session_guard.stop()
+            if getattr(runtime, "retention_worker", None) is not None:
+                await runtime.retention_worker.stop()
             await runtime.stream_manager.stop_all(reason="server_shutdown")
+            if getattr(runtime, "analysis_scheduler", None) is not None:
+                await runtime.analysis_scheduler.stop()
             await runtime.frame_hub.close_all()
             await runtime.gateway.stop(reason="server_shutdown")
             await runtime.status_hub.close_all()
@@ -181,22 +197,64 @@ def create_app(
     app.include_router(ws.router)
     app.include_router(persons.router)
     app.include_router(processing.router)
+    app.include_router(detections.router)
+    app.include_router(timeline.router)
+    app.include_router(settings_api.router)
+    app.include_router(admin_storage.router)
 
     @app.get("/api/system/health")
     def system_health(request: Request, db: Session = Depends(get_db)) -> dict[str, Any]:
         db.execute(text("SELECT 1"))
         rt = request.app.state.mobile_runtime
+        eng_status = rt.face_engine.status()
+        storage_metrics = admin_storage.compute_sqlite_and_storage_metrics(
+            db, settings=rt.settings, runtime=rt
+        )
+        analysis_block: dict[str, Any] = {
+            "engine_state": eng_status.get("state", "not_loaded"),
+            "gallery_size": 0,
+            "gallery_excluded_incompatible": 0,
+            "gallery_excluded_inactive": 0,
+            "active_analysis_sessions": 0,
+            "scheduler_queue_depths": {"sessions": {}, "writer_queue_depth": 0},
+            "coverage_warn": rt.settings.COVERAGE_WARN,
+            "tracking_enabled": active_settings.TRACKING_ENABLED,
+            "ort_intra_op_threads": active_settings.FACE_ORT_INTRA_OP_THREADS,
+            "ort_inter_op_threads": active_settings.FACE_ORT_INTER_OP_THREADS,
+        }
+        if getattr(rt, "gallery_cache", None) is not None:
+            if eng_status.get("model_version"):
+                snap = rt.gallery_cache.get_snapshot(rt.session_factory, engine_meta=eng_status)
+                analysis_block["gallery_size"] = snap.size
+                analysis_block["gallery_excluded_incompatible"] = snap.excluded_incompatible
+                analysis_block["gallery_excluded_inactive"] = snap.excluded_inactive
+            else:
+                gm = rt.gallery_cache.current_metrics()
+                analysis_block["gallery_size"] = gm["gallery_size"]
+                analysis_block["gallery_excluded_incompatible"] = gm["gallery_excluded_incompatible"]
+                analysis_block["gallery_excluded_inactive"] = gm["gallery_excluded_inactive"]
+        if getattr(rt, "analysis_scheduler", None) is not None:
+            analysis_block["active_analysis_sessions"] = rt.analysis_scheduler.active_analysis_session_count()
+            analysis_block["scheduler_queue_depths"] = rt.analysis_scheduler.scheduler_queue_depths()
+
         return {
             "status": "ok",
-            "database": "ok",
-            "phase": "5",
+            "database": storage_metrics["database"],
+            "storage": storage_metrics["storage"],
+            "last_retention_run": storage_metrics["last_retention_run"],
+            "last_integrity_run": storage_metrics["last_integrity_run"],
+            "last_backup_at": storage_metrics["last_backup_at"],
+            "backup_stale": storage_metrics["backup_stale"],
+            "warnings": storage_metrics["warnings"],
+            "phase": "8",
             "workers": 1,
             "mobile_gateway": rt.gateway.health_snapshot(),
             "processing": rt.stream_manager.health_snapshot(),
             "face_engine": {
-                **rt.face_engine.status(),
+                **eng_status,
                 "license_note_url": "/docs/face-model-license.md",
             },
+            "analysis": analysis_block,
         }
 
     return app

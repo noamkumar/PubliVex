@@ -2,10 +2,10 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import BigInteger, DateTime, ForeignKey, Index, Integer, String, UniqueConstraint
+from sqlalchemy import BigInteger, CheckConstraint, ForeignKey, Index, Integer, String, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from app.database.base import Base, utc_now
+from app.database.base import Base, UTCTimestamp, utc_now
 
 
 class CameraAssignment(Base):
@@ -25,7 +25,7 @@ class CameraAssignment(Base):
         ForeignKey("users.id", ondelete="SET NULL"), nullable=True
     )
     assigned_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), nullable=False, default=utc_now
+        UTCTimestamp(), nullable=False, default=utc_now
     )
 
     camera = relationship("Camera", back_populates="assignments")
@@ -36,6 +36,10 @@ class CameraAssignment(Base):
 class StreamSession(Base):
     __tablename__ = "stream_sessions"
     __table_args__ = (
+        CheckConstraint(
+            "status IN ('connecting', 'connected', 'reconnecting', 'ended')",
+            name="ck_stream_sessions_status",
+        ),
         Index("ix_stream_sessions_camera_status", "camera_id", "status"),
         Index("ix_stream_sessions_started_at", "started_at"),
     )
@@ -49,12 +53,12 @@ class StreamSession(Base):
     )
     status: Mapped[str] = mapped_column(String(24), nullable=False, index=True)
     started_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), nullable=False, default=utc_now
+        UTCTimestamp(), nullable=False, default=utc_now
     )
-    connected_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    connected_at: Mapped[datetime | None] = mapped_column(UTCTimestamp(), nullable=True)
+    ended_at: Mapped[datetime | None] = mapped_column(UTCTimestamp(), nullable=True)
     end_reason: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    last_frame_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_frame_at: Mapped[datetime | None] = mapped_column(UTCTimestamp(), nullable=True)
     frames_received: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     reconnect_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     facing_mode: Mapped[str | None] = mapped_column(String(16), nullable=True)

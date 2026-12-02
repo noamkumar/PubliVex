@@ -74,23 +74,48 @@ def ingest_worker_main(conn: Connection) -> None:
     source_type = str(req["source_type"])
     source_mode = str(req["source_mode"])
     session_id = str(req["session_id"])
+    parent_pid = os.getppid()
+    parent_dead = False
+
+    def _check_parent_alive() -> bool:
+        nonlocal parent_dead
+        if parent_dead:
+            return False
+        if parent_pid and parent_pid > 1:
+            try:
+                import psutil
+
+                if not psutil.pid_exists(parent_pid):
+                    parent_dead = True
+                    return False
+            except Exception:
+                pass
+        return True
 
     def poll_control(timeout_seconds: float) -> list[dict[str, Any]]:
+        nonlocal parent_dead
         msgs: list[dict[str, Any]] = []
+        if parent_dead or not _check_parent_alive():
+            msgs.append({"cmd": "stop"})
+            return msgs
         try:
             if conn.poll(max(0.0, float(timeout_seconds))):
                 msgs.append(conn.recv())
                 while conn.poll(0.0):
                     msgs.append(conn.recv())
         except (EOFError, OSError, BrokenPipeError):
+            parent_dead = True
             msgs.append({"cmd": "stop"})
         return msgs
 
     def emit(payload: dict[str, Any]) -> None:
+        nonlocal parent_dead
+        if parent_dead:
+            return
         try:
             conn.send(payload)
         except (EOFError, OSError, BrokenPipeError):
-            pass
+            parent_dead = True
 
     try:
         if source_type == "CCTV" and source_mode == "LIVE":

@@ -51,7 +51,7 @@ def _mobile_snapshot_sync(runtime: MobileRuntime) -> list[dict]:
                 elif summary["state"] == "connecting":
                     effective_status = "connecting"
                 elif summary["state"] == "reconnecting":
-                    effective_status = "reconnecting"
+                    effective_status = "offline"
             items.append(
                 {
                     "camera_id": cam.id,
@@ -80,6 +80,12 @@ def issue_ws_ticket(
                 {"camera_id": "camera_id is required when purpose='frames'."},
             )
         cam = mobile_service.get_camera_or_404(db, payload.camera_id)
+        if runtime.frame_hub.total_subscribers() >= runtime.settings.MAX_VIEWER_CONNECTIONS:
+            raise AppError(
+                429,
+                "TOO_MANY_VIEWERS",
+                f"Maximum concurrent frame preview viewers ({runtime.settings.MAX_VIEWER_CONNECTIONS}) reached.",
+            )
         ticket, ttl = runtime.frame_hub.issue_ticket(
             user_id=current_user.id,
             username=current_user.username,
@@ -143,7 +149,11 @@ async def websocket_status(websocket: WebSocket) -> None:
     try:
         cameras_snapshot = await asyncio.to_thread(_mobile_snapshot_sync, runtime)
         for item in cameras_snapshot:
-            item["processing"] = runtime.stream_manager.get_camera_processing_summary(item["camera_id"])
+            proc_sum = dict(runtime.stream_manager.get_camera_processing_summary(item["camera_id"]))
+            if runtime.analysis_scheduler is not None:
+                proc_sum["analysis"] = runtime.analysis_scheduler.get_camera_analysis_summary(item["camera_id"])
+            item["processing"] = proc_sum
+            item["analysis"] = proc_sum.get("analysis")
         await websocket.send_json({"type": "snapshot", "cameras": cameras_snapshot})
 
         while True:
@@ -185,14 +195,22 @@ async def websocket_frames(websocket: WebSocket, camera_id: int) -> None:
         await websocket.close(code=1008)
         return
 
+    if runtime.frame_hub.total_subscribers() >= runtime.settings.MAX_VIEWER_CONNECTIONS:
+        await websocket.close(code=1008)
+        return
+
     await websocket.accept()
     sub = runtime.frame_hub.register_subscriber(camera_id, websocket, user_id=record.user_id)
     try:
+        proc_sum = dict(runtime.stream_manager.get_camera_processing_summary(camera_id))
+        if runtime.analysis_scheduler is not None:
+            proc_sum["analysis"] = runtime.analysis_scheduler.get_camera_analysis_summary(camera_id)
         await websocket.send_json(
             {
                 "type": "processing_status",
                 "camera_id": camera_id,
-                "processing": runtime.stream_manager.get_camera_processing_summary(camera_id),
+                "processing": proc_sum,
+                "analysis": proc_sum.get("analysis"),
             }
         )
         while True:

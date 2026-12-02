@@ -13,6 +13,29 @@ export function formatDateTime(isoString) {
   })
 }
 
+export function formatDateTimeWithTz(isoString) {
+  if (!isoString) return '—'
+  const date = new Date(isoString)
+  if (Number.isNaN(date.getTime())) return '—'
+  return date.toLocaleString('en-GB', {
+    year: 'numeric',
+    month: 'short',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+    timeZoneName: 'short',
+  })
+}
+
+export function formatUtcIsoDisplay(isoString) {
+  if (!isoString) return '—'
+  const date = new Date(isoString)
+  if (Number.isNaN(date.getTime())) return '—'
+  return `${date.toISOString().slice(0, 19).replace('T', ' ')} UTC`
+}
+
 export function formatRelativeTime(isoString) {
   if (!isoString) return 'Never tested'
   const date = new Date(isoString)
@@ -111,4 +134,38 @@ export function buildDemoReportCsv(rows) {
     )
   }
   return lines.join('\r\n')
+}
+
+export function formatVideoClock(ptsMs) {
+  if (ptsMs === null || ptsMs === undefined || Number.isNaN(Number(ptsMs))) {
+    return 'time unknown'
+  }
+  const totalSeconds = Math.max(0, Math.floor(Number(ptsMs) / 1000))
+  const mm = String(Math.floor(totalSeconds / 60)).padStart(2, '0')
+  const ss = String(totalSeconds % 60).padStart(2, '0')
+  return `time unknown (video ${mm}:${ss})`
+}
+
+export function formatEventTimestampDisplay(row) {
+  if (row?.adjusted_event_time) {
+    return {
+      primary: formatDateTimeWithTz(row.adjusted_event_time),
+      utcPrimary: formatUtcIsoDisplay(row.adjusted_event_time),
+      secondary: row.clock_adjusted
+        ? `raw ${formatDateTimeWithTz(row.event_time)} (${row.clock_offset_seconds > 0 ? '+' : ''}${row.clock_offset_seconds}s)`
+        : row.timestamp_source || 'event_time',
+    }
+  }
+  if (row?.event_time) {
+    return {
+      primary: formatDateTimeWithTz(row.event_time),
+      utcPrimary: formatUtcIsoDisplay(row.event_time),
+      secondary: row.timestamp_source || 'event_time',
+    }
+  }
+  return {
+    primary: formatVideoClock(row?.video_pts_ms_first),
+    utcPrimary: 'UTC unknown',
+    secondary: row?.timestamp_source || 'recording_clock_unknown',
+  }
 }

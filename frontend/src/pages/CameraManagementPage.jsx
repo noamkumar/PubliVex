@@ -4,6 +4,7 @@ import {
   Building2,
   Camera,
   CheckCircle2,
+  Clock,
   Copy,
   Eye,
   Loader2,
@@ -13,6 +14,7 @@ import {
   StopCircle,
   Upload,
   Users,
+  X,
 } from 'lucide-react'
 import { DataTable } from '../components/DataTable'
 import { ErrorState } from '../components/ErrorState'
@@ -32,6 +34,7 @@ import {
   saveCamera,
   setCameraEnabled,
   testCamera,
+  updateCameraClock,
   uploadCameraSource,
 } from '../services/api'
 import { formatBytes, formatDateTime, formatRelativeTime } from '../utils/formatters'
@@ -126,6 +129,8 @@ function createInitialForm(facilities, cameras) {
     password: '',
     sample_fps: '',
     max_frame_side: '',
+    clock_offset_seconds: '0',
+    clock_note: '',
     uploadFile: null,
   }
 }
@@ -161,6 +166,11 @@ export function CameraManagementPage() {
   const [testResult, setTestResult] = useState(null)
   const [operatorsCamera, setOperatorsCamera] = useState(null)
   const [releasingCameraId, setReleasingCameraId] = useState(null)
+  const [clockCamera, setClockCamera] = useState(null)
+  const [clockOffsetDraft, setClockOffsetDraft] = useState('0')
+  const [clockNoteDraft, setClockNoteDraft] = useState('')
+  const [clockError, setClockError] = useState('')
+  const [clockSaving, setClockSaving] = useState(false)
 
   const { streamStates } = useStreamStatus(true)
   const cameraList = useMemo(() => {
@@ -251,6 +261,8 @@ export function CameraManagementPage() {
       password: '',
       sample_fps: cam.source?.sample_fps ?? '',
       max_frame_side: cam.source?.max_frame_side ?? '',
+      clock_offset_seconds: String(cam.clock_offset_seconds ?? 0),
+      clock_note: cam.clock_note || '',
       uploadFile: null,
     })
   }
@@ -291,6 +303,9 @@ export function CameraManagementPage() {
     base.sample_fps = form.sample_fps === '' || form.sample_fps === null ? null : Number(form.sample_fps)
     base.max_frame_side =
       form.max_frame_side === '' || form.max_frame_side === null ? null : Number(form.max_frame_side)
+    base.clock_offset_seconds =
+      form.clock_offset_seconds === '' || form.clock_offset_seconds === null ? 0 : Number(form.clock_offset_seconds)
+    base.clock_note = (form.clock_note || '').trim() || null
     return base
   }
 
@@ -358,6 +373,41 @@ export function CameraManagementPage() {
       addToast(err?.message || 'Unable to release active stream.', 'error')
     } finally {
       setReleasingCameraId(null)
+    }
+  }
+
+  const openClockModal = (cam) => {
+    setClockCamera(cam)
+    setClockOffsetDraft(String(cam.clock_offset_seconds ?? 0))
+    setClockNoteDraft(cam.clock_note || '')
+    setClockError('')
+  }
+
+  const handleSaveClock = async (e) => {
+    e.preventDefault()
+    if (!clockCamera) return
+    const offsetNum = Number(clockOffsetDraft)
+    if (!Number.isInteger(offsetNum) || offsetNum < -86400 || offsetNum > 86400) {
+      setClockError('Clock offset must be a whole number of seconds between -86400 and 86400.')
+      return
+    }
+    setClockError('')
+    setClockSaving(true)
+    try {
+      const updated = await updateCameraClock(clockCamera.id, {
+        clock_offset_seconds: offsetNum,
+        clock_note: clockNoteDraft.trim() || null,
+      })
+      addToast(
+        `Updated clock offset for ${updated.camera_id} (${updated.clock_offset_seconds >= 0 ? '+' : ''}${updated.clock_offset_seconds}s).`,
+        'success',
+      )
+      setClockCamera(null)
+      reload()
+    } catch (err) {
+      setClockError(err?.message || 'Unable to update camera clock offset.')
+    } finally {
+      setClockSaving(false)
     }
   }
 
@@ -454,12 +504,20 @@ export function CameraManagementPage() {
       key: 'sampling',
       header: 'Processing Defaults',
       render: (row) => (
-        <span className="text-xs text-slate-600">
-          {row.source?.sample_fps ?? 2.0} fps / {row.source?.max_frame_side ?? 960}px
-          {row.processing && ['starting', 'running', 'reconnecting'].includes(row.processing.state)
-            ? ` • ${row.processing.state}`
-            : ''}
-        </span>
+        <div className="space-y-0.5 text-xs text-slate-600">
+          <span>
+            {row.source?.sample_fps ?? 2.0} fps / {row.source?.max_frame_side ?? 960}px
+            {row.processing && ['starting', 'running', 'reconnecting', 'waiting_for_source'].includes(row.processing.state)
+              ? ` • ${row.processing.state}`
+              : ''}
+          </span>
+          {Number(row.clock_offset_seconds || 0) !== 0 && (
+            <p className="font-mono text-[11px] text-amber-800">
+              clock {row.clock_offset_seconds > 0 ? '+' : ''}
+              {row.clock_offset_seconds}s
+            </p>
+          )}
+        </div>
       ),
     },
     {
@@ -558,6 +616,16 @@ export function CameraManagementPage() {
             )}
             <button
               type="button"
+              onClick={() => openClockModal(row)}
+              aria-label={`Clock ${row.camera_id}`}
+              title="Set recorded/camera clock offset (adjusted = raw + offset)"
+              className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
+            >
+              <Clock className="h-3.5 w-3.5" />
+              Clock
+            </button>
+            <button
+              type="button"
               onClick={() => handleToggleEnabled(row)}
               aria-label={`${row.is_enabled ? 'Disable' : 'Enable'} ${row.camera_id}`}
               className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-xs font-medium ${
@@ -641,7 +709,6 @@ export function CameraManagementPage() {
                   { value: 'configured', label: 'configured' },
                   { value: 'online', label: 'online' },
                   { value: 'connecting', label: 'connecting' },
-                  { value: 'reconnecting', label: 'reconnecting' },
                   { value: 'offline', label: 'offline' },
                   { value: 'error', label: 'error' },
                   { value: 'disabled', label: 'disabled' },
@@ -1058,7 +1125,9 @@ export function CameraManagementPage() {
               <div className="rounded-lg border border-slate-200 bg-slate-50 p-4 grid grid-cols-1 gap-4 sm:grid-cols-2">
                 {Boolean(
                   editingCamera?.processing &&
-                    ['starting', 'running', 'reconnecting', 'stopping'].includes(editingCamera.processing.state),
+                    ['starting', 'running', 'reconnecting', 'waiting_for_source', 'stopping'].includes(
+                      editingCamera.processing.state,
+                    ),
                 ) && (
                   <p className="sm:col-span-2 text-xs font-medium text-amber-800 bg-amber-50 border border-amber-200 rounded px-2.5 py-1.5">
                     Processing settings are disabled while an ingestion session is active on this camera.
@@ -1078,7 +1147,7 @@ export function CameraManagementPage() {
                     max={15}
                     disabled={Boolean(
                       editingCamera?.processing &&
-                        ['starting', 'running', 'reconnecting', 'stopping'].includes(
+                        ['starting', 'running', 'reconnecting', 'waiting_for_source', 'stopping'].includes(
                           editingCamera.processing.state,
                         ),
                     )}
@@ -1111,7 +1180,7 @@ export function CameraManagementPage() {
                     max={1920}
                     disabled={Boolean(
                       editingCamera?.processing &&
-                        ['starting', 'running', 'reconnecting', 'stopping'].includes(
+                        ['starting', 'running', 'reconnecting', 'waiting_for_source', 'stopping'].includes(
                           editingCamera.processing.state,
                         ),
                     )}
@@ -1123,6 +1192,46 @@ export function CameraManagementPage() {
                     }}
                     placeholder="960"
                     className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus:border-sky-500 focus:outline-none disabled:bg-slate-100"
+                  />
+                </FormField>
+              </div>
+
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 rounded-lg border border-slate-200 bg-slate-50/70 p-3">
+                <FormField
+                  id="cam-clock-offset"
+                  label="Clock Offset Seconds (adjusted = raw + offset)"
+                  error={
+                    touched.clock_offset_seconds || serverFieldErrors.clock_offset_seconds
+                      ? combinedErrors.clock_offset_seconds
+                      : ''
+                  }
+                  helpText="Integer -86400 to +86400s. Compensates NVR/file clock skew when ordering timeline sightings."
+                >
+                  <input
+                    id="cam-clock-offset"
+                    type="number"
+                    step="1"
+                    min={-86400}
+                    max={86400}
+                    value={form.clock_offset_seconds}
+                    onChange={(e) => {
+                      setTouched((p) => ({ ...p, clock_offset_seconds: true }))
+                      setServerFieldErrors((p) => ({ ...p, clock_offset_seconds: '' }))
+                      updateForm({ clock_offset_seconds: e.target.value })
+                    }}
+                    className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus:border-sky-500 focus:outline-none"
+                  />
+                </FormField>
+
+                <FormField id="cam-clock-note" label="Clock Skew Note (optional)" helpText="Reason or reference calibration note">
+                  <input
+                    id="cam-clock-note"
+                    type="text"
+                    maxLength={255}
+                    value={form.clock_note}
+                    onChange={(e) => updateForm({ clock_note: e.target.value })}
+                    placeholder="e.g., DVR runs 120s behind NTP"
+                    className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus:border-sky-500 focus:outline-none"
                   />
                 </FormField>
               </div>
@@ -1267,6 +1376,103 @@ export function CameraManagementPage() {
             reload()
           }}
         />
+      )}
+
+      {clockCamera && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={`Adjust clock offset for ${clockCamera.camera_id}`}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4"
+        >
+          <form
+            noValidate
+            onSubmit={handleSaveClock}
+            className="w-full max-w-md rounded-xl border border-slate-200 bg-white p-5 shadow-xl space-y-4"
+          >
+            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900">
+                  Camera Clock Offset — {clockCamera.camera_id}
+                </h3>
+                <p className="text-xs text-slate-500">
+                  {clockCamera.name} ({clockCamera.source_type} / {clockCamera.source_mode})
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setClockCamera(null)}
+                aria-label="Close clock offset dialog"
+                className="rounded p-1 text-slate-400 hover:bg-slate-100"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs text-slate-700">
+              Timeline displays <span className="font-mono font-semibold">adjusted = raw + offset</span> seconds and
+              preserves raw event timestamps untouched. Range: <span className="font-mono">-86400</span> to{' '}
+              <span className="font-mono">+86400</span>s.
+            </div>
+
+            <div>
+              <label htmlFor="modal-clock-offset" className="block text-xs font-medium text-slate-700 mb-1">
+                Clock Offset (seconds)
+              </label>
+              <input
+                id="modal-clock-offset"
+                type="number"
+                step="1"
+                min={-86400}
+                max={86400}
+                value={clockOffsetDraft}
+                onChange={(e) => {
+                  setClockOffsetDraft(e.target.value)
+                  setClockError('')
+                }}
+                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-sky-500 focus:outline-none"
+              />
+            </div>
+
+            <div>
+              <label htmlFor="modal-clock-note" className="block text-xs font-medium text-slate-700 mb-1">
+                Clock Note (optional)
+              </label>
+              <input
+                id="modal-clock-note"
+                type="text"
+                maxLength={255}
+                value={clockNoteDraft}
+                onChange={(e) => setClockNoteDraft(e.target.value)}
+                placeholder="Reason for clock offset adjustment"
+                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-sky-500 focus:outline-none"
+              />
+            </div>
+
+            {clockError && (
+              <p role="alert" className="text-xs font-medium text-red-600">
+                {clockError}
+              </p>
+            )}
+
+            <div className="flex justify-end gap-2 border-t border-slate-100 pt-3">
+              <button
+                type="button"
+                onClick={() => setClockCamera(null)}
+                className="rounded-lg border border-slate-300 px-3.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={clockSaving}
+                className="rounded-lg bg-sky-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-sky-700 disabled:opacity-50"
+              >
+                {clockSaving ? 'Saving...' : 'Save Clock Offset'}
+              </button>
+            </div>
+          </form>
+        </div>
       )}
     </div>
   )

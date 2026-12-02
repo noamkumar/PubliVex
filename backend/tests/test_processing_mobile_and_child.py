@@ -34,6 +34,98 @@ def _crashing_worker(conn: Connection) -> None:
     sys.exit(9)
 
 
+def _silent_hanging_worker(conn: Connection) -> None:
+    try:
+        conn.recv()
+    except Exception:
+        return
+    # Deliberately go silent without sending heartbeats or frames until watchdog kills PID
+    time.sleep(30.0)
+
+
+def _healthy_fake_live_worker(conn: Connection) -> None:
+    from datetime import datetime, timezone
+
+    try:
+        req = conn.recv()
+    except Exception:
+        return
+    cid = int(req["camera_id"])
+    ccode = str(req["camera_code"])
+    sid = str(req["session_id"])
+    conn.send(
+        {
+            "event": "status",
+            "camera_id": cid,
+            "session_id": sid,
+            "status": "running",
+            "camera_status": "online",
+            "reconnect_count": 0,
+            "message": "Fake live active",
+        }
+    )
+    frame_bytes = np.full((120, 160, 3), 80, dtype=np.uint8).tobytes()
+    seq = 0
+    while True:
+        if conn.poll(0.05):
+            try:
+                cmd = conn.recv()
+                if isinstance(cmd, dict) and cmd.get("cmd") == "stop":
+                    break
+            except Exception:
+                break
+        seq += 1
+        now_iso = datetime.now(timezone.utc).isoformat()
+        try:
+            conn.send(
+                {
+                    "event": "frame",
+                    "camera_id": cid,
+                    "camera_code": ccode,
+                    "source_type": "CCTV",
+                    "source_mode": "LIVE",
+                    "session_id": sid,
+                    "seq": seq,
+                    "captured_at_iso": now_iso,
+                    "read_at_iso": now_iso,
+                    "timestamp_source": "server_receive",
+                    "video_pts_ms": None,
+                    "width": 160,
+                    "height": 120,
+                    "original_width": 160,
+                    "original_height": 120,
+                    "timestamp_known": True,
+                    "bgr_bytes": frame_bytes,
+                    "shape": (120, 160, 3),
+                    "frames_decoded": seq,
+                    "frames_sampled": seq,
+                    "timestamp_anomalies": 0,
+                }
+            )
+        except Exception:
+            break
+    try:
+        conn.send({"event": "stopped", "camera_id": cid, "session_id": sid, "reason": "user_stopped"})
+    except Exception:
+        pass
+
+
+def _slow_closing_recorded_worker(conn: Connection) -> None:
+    try:
+        conn.recv()
+    except Exception:
+        return
+    while True:
+        if conn.poll(0.1):
+            try:
+                cmd = conn.recv()
+                if isinstance(cmd, dict) and cmd.get("cmd") == "stop":
+                    break
+            except Exception:
+                break
+        time.sleep(0.05)
+
+
 def test_ingest_worker_module_has_no_ai_or_db_imports() -> None:
     proc = subprocess.run(
         [
@@ -67,7 +159,7 @@ def test_child_worker_crash_marks_error_and_leaves_zero_zombies() -> None:
                 done.set()
 
         sm = StreamManager(
-            config=IngestConfig(child_stop_timeout_seconds=1.0),
+            config=IngestConfig(child_stop_timeout_seconds=1.0, live_reconnect_max_seconds=0.6),
             frame_bus=bus,
             stats_consumer=stats,
             on_event=on_evt,
@@ -91,6 +183,8 @@ def test_child_worker_crash_marks_error_and_leaves_zero_zombies() -> None:
         )
         await asyncio.wait_for(done.wait(), timeout=5.0)
         assert terminal[0]["event"] == "error"
+        assert terminal[0]["status"] == "failed"
+        assert terminal[0]["reason"] == "child_crashed"
         assert sm.active_count() == 0
         await sm.stop_all()
 
@@ -173,16 +267,21 @@ def test_mobile_slot_sampler_dedupes_resizes_and_handles_stream_end() -> None:
         await asyncio.sleep(0.2)
         assert [p.seq for p in col.packets] == [1, 2]
 
-        # Reconnecting then stream ended -> emits reconnecting status then ends cleanly
+        # Reconnecting then publisher stops -> waiting_for_source, resumes with new slot without duplicating old sequence, explicit stop ends cleanly
         gw.info["state"] = "reconnecting"
         await asyncio.sleep(0.15)
         gw.info = None
-        await asyncio.wait_for(done.wait(), timeout=2.0)
-
+        await asyncio.sleep(0.25)
         ev_states = [e.get("status") for e in status_events if e.get("event") == "status"]
         assert "running" in ev_states
         assert "reconnecting" in ev_states
-        assert status_events[-1]["reason"] == "mobile_stream_ended"
+        assert "waiting_for_source" in ev_states
+        assert not done.is_set()
+
+        await sampler.stop(reason="user_stopped")
+        await asyncio.wait_for(done.wait(), timeout=2.0)
+        assert status_events[-1]["event"] == "stopped"
+        assert status_events[-1]["reason"] == "user_stopped"
         await bus.stop()
 
     asyncio.run(_run())
@@ -316,4 +415,274 @@ def test_process_model_child_pids_for_cctv_and_recorded_and_in_process_for_mobil
         await sm.stop_all(reason="test_done")
 
     asyncio.run(_run())
+
+
+def test_watchdog_kills_silent_live_child_and_reconnects() -> None:
+    async def _run() -> None:
+        bus = FrameBus()
+        stats = StatsConsumer()
+        bus.register_consumer(stats)
+        await bus.start()
+
+        events: list[dict] = []
+        recovered = asyncio.Event()
+
+        async def on_evt(ev) -> None:
+            events.append(
+                {
+                    "event": ev.event,
+                    "status": ev.status,
+                    "camera_status": ev.camera_status,
+                    "reconnect_count": ev.reconnect_count,
+                    "pid": ev.worker_pid,
+                }
+            )
+            if ev.status == "running" and ev.reconnect_count >= 1:
+                recovered.set()
+
+        sm = StreamManager(
+            config=IngestConfig(
+                live_reconnect_max_seconds=4.0,
+                child_silence_timeout_seconds=0.6,
+                child_stop_timeout_seconds=1.5,
+            ),
+            frame_bus=bus,
+            stats_consumer=stats,
+            on_event=on_evt,
+            worker_target=_silent_hanging_worker,
+        )
+        summary0 = await sm.start_session(
+            camera_id=301,
+            camera_code="CAM-WD-1",
+            source_type="CCTV",
+            source_mode="LIVE",
+            session_id="wd-1",
+            started_by=1,
+            started_at_utc=datetime.now(timezone.utc),
+            sample_fps=4.0,
+            max_frame_side=320,
+            protocol="RTSP",
+            url="rtsp://127.0.0.1:8554/wd",
+        )
+        first_pid = summary0["worker_pid"]
+        assert first_pid is not None
+        # After silent child starts, respawned child uses _healthy_fake_live_worker
+        sm._worker_target = _healthy_fake_live_worker  # noqa: SLF001
+
+        await asyncio.wait_for(recovered.wait(), timeout=6.0)
+        summary_after = sm.get_camera_processing_summary(301)
+        assert summary_after["state"] == "running"
+        assert summary_after["reconnect_count"] >= 1
+        assert summary_after["worker_pid"] is not None
+        assert summary_after["worker_pid"] != first_pid
+        assert not psutil.pid_exists(first_pid)
+        assert any(e["status"] == "reconnecting" and e["camera_status"] == "offline" for e in events)
+
+        await sm.stop_all()
+
+    asyncio.run(_run())
+
+
+def test_killing_child_respawns_live_and_fails_recorded_with_child_crashed(tmp_path: Path) -> None:
+    async def _run() -> None:
+        bus = FrameBus()
+        stats = StatsConsumer()
+        bus.register_consumer(stats)
+        await bus.start()
+
+        rec_terminal: list[dict] = []
+        rec_done = asyncio.Event()
+        live_recovered = asyncio.Event()
+
+        async def on_evt(ev) -> None:
+            if ev.camera_id == 302 and ev.event in {"error", "completed", "stopped"}:
+                rec_terminal.append({"event": ev.event, "status": ev.status, "reason": ev.reason})
+                rec_done.set()
+            if ev.camera_id == 303 and ev.status == "running" and ev.reconnect_count >= 1:
+                live_recovered.set()
+
+        sm = StreamManager(
+            config=IngestConfig(live_reconnect_max_seconds=4.0, child_stop_timeout_seconds=1.5),
+            frame_bus=bus,
+            stats_consumer=stats,
+            on_event=on_evt,
+            worker_target=_slow_closing_recorded_worker,
+        )
+
+        # 1) RECORDED child killed -> immediately fails with child_crashed
+        rec_sum = await sm.start_session(
+            camera_id=302,
+            camera_code="CAM-KREC",
+            source_type="CCTV",
+            source_mode="RECORDED",
+            session_id="kill-rec-1",
+            started_by=1,
+            started_at_utc=datetime.now(timezone.utc),
+            sample_fps=2.0,
+            max_frame_side=320,
+            recording_time_unknown=True,
+            file_path=str(tmp_path / "dummy.mp4"),
+        )
+        rec_pid = int(rec_sum["worker_pid"])
+        psutil.Process(rec_pid).kill()
+        await asyncio.wait_for(rec_done.wait(), timeout=5.0)
+        assert rec_terminal[0]["status"] == "failed"
+        assert rec_terminal[0]["reason"] == "child_crashed"
+
+        # 2) LIVE child killed -> respawns new worker PID and recovers running
+        sm._worker_target = _healthy_fake_live_worker  # noqa: SLF001
+        live_sum = await sm.start_session(
+            camera_id=303,
+            camera_code="CAM-KLIVE",
+            source_type="CCTV",
+            source_mode="LIVE",
+            session_id="kill-live-1",
+            started_by=1,
+            started_at_utc=datetime.now(timezone.utc),
+            sample_fps=4.0,
+            max_frame_side=320,
+            protocol="RTSP",
+            url="rtsp://127.0.0.1:8554/klive",
+        )
+        first_live_pid = int(live_sum["worker_pid"])
+        await asyncio.sleep(0.3)
+        psutil.Process(first_live_pid).kill()
+        await asyncio.wait_for(live_recovered.wait(), timeout=6.0)
+        new_live_sum = sm.get_camera_processing_summary(303)
+        assert new_live_sum["worker_pid"] is not None
+        assert int(new_live_sum["worker_pid"]) != first_live_pid
+        assert new_live_sum["reconnect_count"] >= 1
+
+        await sm.stop_all()
+
+    asyncio.run(_run())
+
+
+def test_closing_parent_pipe_makes_child_exit_quickly() -> None:
+    from camera_engine.ingest_worker import ingest_worker_main
+
+    ctx = multiprocessing.get_context("spawn")
+    p_conn, c_conn = ctx.Pipe(duplex=True)
+    proc = ctx.Process(target=ingest_worker_main, args=(c_conn,), daemon=True)
+    proc.start()
+    c_conn.close()
+
+    # Send start against unreachable RTSP port so worker enters retry backoff loop
+    p_conn.send(
+        {
+            "cmd": "start",
+            "camera_id": 304,
+            "camera_code": "CAM-PIPE",
+            "source_type": "CCTV",
+            "source_mode": "LIVE",
+            "session_id": "pipe-exit-1",
+            "sample_fps": 2.0,
+            "max_frame_side": 320,
+            "protocol": "RTSP",
+            "url": "rtsp://127.0.0.1:19993/pipe",
+            "open_timeout_ms": 500,
+            "read_timeout_ms": 500,
+            "rtsp_transport": "tcp",
+            "live_reconnect_max_seconds": 30.0,
+        }
+    )
+    time.sleep(0.4)
+    # Close parent pipe end -> child detects EOF and exits within a couple seconds
+    t0 = time.monotonic()
+    p_conn.close()
+    proc.join(timeout=4.0)
+    elapsed = time.monotonic() - t0
+    assert not proc.is_alive()
+    assert elapsed < 4.0
+
+
+def test_four_parallel_recorded_sessions_complete_without_orphans(tmp_path: Path) -> None:
+    from camera_engine.common import find_executable
+
+    ff = find_executable("ffmpeg")
+    if not ff:
+        return
+
+    clip = tmp_path / "parallel4.mp4"
+    subprocess.run(
+        [
+            ff,
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=320x180:rate=10",
+            "-t",
+            "2.0",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            str(clip),
+        ],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+    async def _run() -> None:
+        bus = FrameBus()
+        stats = StatsConsumer()
+        bus.register_consumer(stats)
+        await bus.start()
+        completed: dict[int, dict] = {}
+        all_done = asyncio.Event()
+
+        async def on_evt(ev) -> None:
+            if ev.event in {"completed", "completed_with_errors", "error", "stopped"}:
+                completed[ev.camera_id] = {
+                    "event": ev.event,
+                    "status": ev.status,
+                    "sampled": ev.frames_sampled,
+                    "dropped": ev.frames_dropped,
+                }
+                if len(completed) == 4:
+                    all_done.set()
+
+        sm = StreamManager(
+            config=IngestConfig(max_concurrent=4, recorded_credits=6, child_stop_timeout_seconds=3.0),
+            frame_bus=bus,
+            stats_consumer=stats,
+            on_event=on_evt,
+        )
+        parent = psutil.Process()
+        before_pids = {c.pid for c in parent.children(recursive=True)}
+
+        for idx in range(4):
+            await sm.start_session(
+                camera_id=400 + idx,
+                camera_code=f"CAM-PAR-{idx}",
+                source_type="MOBILE" if idx == 3 else "CCTV",
+                source_mode="RECORDED",
+                session_id=f"par-{idx}",
+                started_by=1,
+                started_at_utc=datetime.now(timezone.utc),
+                sample_fps=2.0,
+                max_frame_side=320,
+                playback_speed=0.0,
+                recording_time_unknown=True,
+                file_path=str(clip),
+            )
+
+        await asyncio.wait_for(all_done.wait(), timeout=20.0)
+        await sm.stop_all()
+        await asyncio.sleep(0.3)
+
+        assert len(completed) == 4
+        for idx in range(4):
+            res = completed[400 + idx]
+            assert res["status"] == "completed"
+            assert res["sampled"] >= 3
+            assert res["dropped"] == 0
+
+        after_pids = {c.pid for c in parent.children(recursive=True) if c.is_running()}
+        assert after_pids.issubset(before_pids)
+
+    asyncio.run(_run())
+
 

@@ -58,7 +58,7 @@ def run_recorded_ingestion(
                 "event": "error",
                 "camera_id": camera_id,
                 "session_id": session_id,
-                "code": "MEDIA_FILE_MISSING",
+                "code": "VIDEO_FILE_MISSING",
                 "message": "Recorded video file could not be found on disk.",
             }
         )
@@ -81,15 +81,31 @@ def run_recorded_ingestion(
 
     cap = cv2.VideoCapture()
     if not cap.open(str(path_obj), cv2.CAP_FFMPEG):
-        emit(
-            {
-                "event": "error",
-                "camera_id": camera_id,
-                "session_id": session_id,
-                "code": "VIDEO_OPEN_FAILED",
-                "message": "Unable to open recorded video stream.",
-            }
-        )
+        probe = validate_recorded_video(path_obj, timeout_seconds=5)
+        codec = (probe.details or {}).get("codec") if probe.details else None
+        if probe.status == "online" and codec:
+            emit(
+                {
+                    "event": "error",
+                    "camera_id": camera_id,
+                    "session_id": session_id,
+                    "code": "UNSUPPORTED_CODEC",
+                    "message": (
+                        f"Unsupported video codec '{codec}'. Re-encode to H.264 MP4 "
+                        "(e.g. ffmpeg -i input -c:v libx264 -pix_fmt yuv420p output.mp4)."
+                    ),
+                }
+            )
+        else:
+            emit(
+                {
+                    "event": "error",
+                    "camera_id": camera_id,
+                    "session_id": session_id,
+                    "code": "CORRUPT_VIDEO",
+                    "message": "Corrupt or unreadable video file; upload a valid MP4/MOV/AVI/MKV clip.",
+                }
+            )
         return
 
     try:
@@ -98,26 +114,34 @@ def run_recorded_ingestion(
         except Exception:
             pass
 
+        probe_cache: Any = None
         cap_fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
         if not math.isfinite(cap_fps) or cap_fps <= 0.1 or cap_fps > 240.0:
-            probe = validate_recorded_video(path_obj, timeout_seconds=5)
-            probe_fps = (probe.details or {}).get("fps") if probe.details else None
+            probe_cache = validate_recorded_video(path_obj, timeout_seconds=5)
+            probe_fps = (probe_cache.details or {}).get("fps") if probe_cache.details else None
             cap_fps = float(probe_fps) if probe_fps and 0.1 < float(probe_fps) <= 240.0 else 30.0
 
+        cap_frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
         nominal_step_ms = 1000.0 / cap_fps
         sample_interval_ms = 1000.0 / float(sample_fps)
 
         frames_decoded = 0
         frames_sampled = 0
         timestamp_anomalies = 0
+        consec_decode_errors = 0
+        max_consec_decode_errors = 30
         prev_pts_ms: float | None = None
+        last_pts_ms = 0.0
         next_sample_ms = 0.0
         credits = max(1, int(initial_credits))
         stop_requested = False
+        corrupt_abort = False
+        truncated_warning = False
 
         base_utc = parsed_rec_start if (not recording_time_unknown and parsed_rec_start is not None) else parsed_sess_start
         timestamp_known = (not recording_time_unknown) and (parsed_rec_start is not None)
         wall_start = time.monotonic()
+        last_hb_mono = wall_start
 
         emit(
             {
@@ -129,6 +153,13 @@ def run_recorded_ingestion(
             }
         )
 
+        def _maybe_heartbeat() -> None:
+            nonlocal last_hb_mono
+            now_m = time.monotonic()
+            if (now_m - last_hb_mono) >= 1.0:
+                last_hb_mono = now_m
+                emit({"event": "heartbeat", "camera_id": camera_id, "session_id": session_id})
+
         def _drain_control(wait_seconds: float = 0.0) -> None:
             nonlocal credits, stop_requested
             for cmd_msg in poll_control(wait_seconds):
@@ -137,16 +168,51 @@ def run_recorded_ingestion(
                     stop_requested = True
                 elif cmd == "credit":
                     credits += max(0, int(cmd_msg.get("n", 1)))
+            _maybe_heartbeat()
 
         while not stop_requested:
             _drain_control(0.0)
             if stop_requested:
                 break
 
-            ok, frame = cap.read()
-            if not ok or frame is None:
-                break
+            pos_before = float(cap.get(cv2.CAP_PROP_POS_FRAMES) or 0.0)
+            try:
+                ok, frame = cap.read()
+                read_exc = False
+            except Exception:
+                ok, frame = False, None
+                read_exc = True
 
+            if not ok or frame is None or getattr(frame, "size", 1) == 0:
+                pos_after = float(cap.get(cv2.CAP_PROP_POS_FRAMES) or 0.0)
+                explicit_corrupt = read_exc or (ok and (frame is None or getattr(frame, "size", 1) == 0))
+                pos_advanced = pos_after > pos_before
+
+                # Real EOF on container when read() returns False without advancing and not an explicit corrupt frame
+                if not explicit_corrupt and not pos_advanced and consec_decode_errors >= 1:
+                    if frames_decoded == 0:
+                        corrupt_abort = True
+                    elif cap_frame_count > 5 and frames_decoded < int(cap_frame_count * 0.85):
+                        truncated_warning = True
+                    else:
+                        if probe_cache is None and path_obj.is_file() and path_obj.stat().st_size > 128:
+                            probe_cache = validate_recorded_video(path_obj, timeout_seconds=5)
+                        expected_dur_ms = (
+                            float(probe_cache.duration_seconds) * 1000.0
+                            if probe_cache is not None and probe_cache.duration_seconds
+                            else 0.0
+                        )
+                        if expected_dur_ms > 1500.0 and last_pts_ms < (expected_dur_ms * 0.85):
+                            truncated_warning = True
+                    break
+
+                consec_decode_errors += 1
+                if consec_decode_errors >= max_consec_decode_errors:
+                    corrupt_abort = True
+                    break
+                continue
+
+            consec_decode_errors = 0
             frame_index = frames_decoded
             frames_decoded += 1
 
@@ -161,6 +227,7 @@ def run_recorded_ingestion(
                 timestamp_anomalies += 1
                 pts_ms = prev_pts_ms + nominal_step_ms
             prev_pts_ms = pts_ms
+            last_pts_ms = pts_ms
 
             if pts_ms + 1e-6 < next_sample_ms:
                 continue
@@ -228,6 +295,53 @@ def run_recorded_ingestion(
                     "frames_decoded": frames_decoded,
                     "frames_sampled": frames_sampled,
                     "timestamp_anomalies": timestamp_anomalies,
+                }
+            )
+        elif corrupt_abort:
+            if probe_cache is None:
+                probe_cache = validate_recorded_video(path_obj, timeout_seconds=5)
+            codec = (probe_cache.details or {}).get("codec") if probe_cache and probe_cache.details else None
+            if frames_decoded == 0 and probe_cache is not None and probe_cache.status == "online" and codec:
+                emit(
+                    {
+                        "event": "error",
+                        "camera_id": camera_id,
+                        "session_id": session_id,
+                        "code": "UNSUPPORTED_CODEC",
+                        "frames_decoded": frames_decoded,
+                        "frames_sampled": frames_sampled,
+                        "timestamp_anomalies": timestamp_anomalies,
+                        "message": (
+                            f"Codec '{codec}' produced 0 decoded frames; re-encode to H.264 MP4 "
+                            "(e.g. ffmpeg -i input -c:v libx264 -pix_fmt yuv420p output.mp4)."
+                        ),
+                    }
+                )
+            else:
+                emit(
+                    {
+                        "event": "error",
+                        "camera_id": camera_id,
+                        "session_id": session_id,
+                        "code": "CORRUPT_VIDEO",
+                        "frames_decoded": frames_decoded,
+                        "frames_sampled": frames_sampled,
+                        "timestamp_anomalies": timestamp_anomalies,
+                        "message": "Recorded video failed decoding (corrupt stream or 30 consecutive decode errors).",
+                    }
+                )
+        elif truncated_warning:
+            emit(
+                {
+                    "event": "completed_with_errors",
+                    "camera_id": camera_id,
+                    "session_id": session_id,
+                    "warning": "TRUNCATED_OR_CORRUPT",
+                    "reason": "TRUNCATED_OR_CORRUPT",
+                    "frames_decoded": frames_decoded,
+                    "frames_sampled": frames_sampled,
+                    "timestamp_anomalies": timestamp_anomalies,
+                    "message": "Video stream ended early before declared container duration (TRUNCATED_OR_CORRUPT).",
                 }
             )
         else:

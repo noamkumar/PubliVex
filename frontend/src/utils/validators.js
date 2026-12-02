@@ -153,6 +153,17 @@ export function validateCameraForm(form, isEditing = false) {
     }
   }
 
+  if (
+    form.clock_offset_seconds !== '' &&
+    form.clock_offset_seconds !== null &&
+    form.clock_offset_seconds !== undefined
+  ) {
+    const offsetNum = Number(form.clock_offset_seconds)
+    if (!Number.isInteger(offsetNum) || offsetNum < -86400 || offsetNum > 86400) {
+      errors.clock_offset_seconds = 'Clock offset must be a whole number of seconds between -86400 and 86400.'
+    }
+  }
+
   return errors
 }
 

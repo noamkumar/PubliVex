@@ -20,16 +20,17 @@ import { StatusBadge } from '../components/StatusBadge'
 import { StreamStatusBadge } from '../components/StreamStatusBadge'
 import { useAsyncData } from '../hooks/useAsyncData'
 import { useStreamStatus } from '../hooks/useStreamStatus'
-import { getCameras, getDashboardSummary, getPersons } from '../services/api'
+import { getCameras, getDashboardSummary, getDetectionsSummary, getPersons } from '../services/api'
 import { formatDateTime, formatRelativeTime } from '../utils/formatters'
 
 export function DashboardPage() {
   const { streamStates } = useStreamStatus(true)
   const fetcher = useCallback(async () => {
-    const [demoSummary, realCameras, realEnrolledRes] = await Promise.all([
+    const [demoSummary, realCameras, realEnrolledRes, realDetSummary] = await Promise.all([
       getDashboardSummary(),
       getCameras(),
       getPersons({ status: 'active', enrollment_status: 'enrolled', page_size: 1 }),
+      getDetectionsSummary().catch(() => null),
     ])
     const enabledCameras = realCameras.filter((c) => c.is_enabled).length
     const realRegisteredFaces = Number(realEnrolledRes?.total ?? 0)
@@ -53,6 +54,13 @@ export function DashboardPage() {
         registeredFaces: realRegisteredFaces,
         enabledCameras,
         totalRegisteredCameras: realCameras.length,
+        detectionsLast15Min:
+          realDetSummary != null ? Number(realDetSummary.detections_last_15m ?? 0) : demoSummary.cards.detectionsLast15Min,
+        totalDetections:
+          realDetSummary != null ? Number(realDetSummary.total_detections ?? 0) : demoSummary.cards.totalDetections,
+        pendingReviews:
+          realDetSummary != null ? Number(realDetSummary.pending_reviews ?? 0) : demoSummary.cards.pendingReviews,
+        detectionsAreReal: realDetSummary != null,
       },
       cameraStatusList,
     }
@@ -75,7 +83,9 @@ export function DashboardPage() {
     }
   })
   const activeProcessingCount = mergedCameraStatusList.filter(
-    (cam) => cam.processing && ['starting', 'running', 'reconnecting'].includes(cam.processing.state),
+    (cam) =>
+      cam.processing &&
+      ['starting', 'running', 'reconnecting', 'waiting_for_source'].includes(cam.processing.state),
   ).length
 
   return (
@@ -99,16 +109,18 @@ export function DashboardPage() {
           accent="emerald"
         />
         <StatCard
-          title="Detections (15 min)"
+          title="Candidate events (last 15 min)"
           value={cards.detectionsLast15Min}
-          subtitle="Demo events in last 15m"
+          subtitle={cards.detectionsAreReal ? 'Real events in last 15m' : 'Demo events in last 15m'}
+          showDemoBadge={!cards.detectionsAreReal}
           icon={Clock}
           accent="amber"
         />
         <StatCard
           title="Total Detection Events"
           value={cards.totalDetections}
-          subtitle="Seeded sample dataset"
+          subtitle={cards.detectionsAreReal ? 'Stored candidate events' : 'Seeded sample dataset'}
+          showDemoBadge={!cards.detectionsAreReal}
           icon={Activity}
           accent="slate"
         />
@@ -116,6 +128,7 @@ export function DashboardPage() {
           title="Pending Reviews"
           value={cards.pendingReviews}
           subtitle="Human verification required"
+          showDemoBadge={!cards.detectionsAreReal}
           icon={Bell}
           accent="rose"
         />

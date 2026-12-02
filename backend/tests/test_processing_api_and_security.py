@@ -282,9 +282,9 @@ def test_end_to_end_recorded_processing_frames_ws_and_status_ws(app_ctx, tmp_pat
     files_after = {p.name for p in storage_dir.rglob("*") if p.is_file()}
     assert files_before == files_after
 
-    # /api/system/health reflects phase 5
+    # /api/system/health reflects phase 8
     h = client.get("/api/system/health")
-    assert h.status_code == 200 and h.json()["phase"] == "5"
+    assert h.status_code == 200 and h.json()["phase"] == "8"
 
 
 def test_concurrency_limit_of_four_and_stop_disable_revocation_and_reconcile(
@@ -523,7 +523,7 @@ def test_rtsp_secret_never_leaks_and_startup_reconcile(tmp_path: Path, caplog) -
         final_status = None
         while time.monotonic() < deadline:
             st = client.get(f"/api/cameras/{rtsp_cam['id']}/processing/status", headers=ah).json()
-            if st["latest_session"]["status"] == "error":
+            if st["latest_session"]["status"] == "failed":
                 final_status = st
                 break
             time.sleep(0.25)
@@ -733,7 +733,7 @@ def test_rtsp_credential_isolation_across_cmdline_env_logs_stdio_db_and_api(tmp_
         deadline = time.monotonic() + 8.0
         while time.monotonic() < deadline:
             cur = client.get(f"/api/processing/sessions/{sess_id}", headers=ah).json()
-            if cur["status"] in {"error", "stopped"}:
+            if cur["status"] in {"failed", "stopped"}:
                 break
             time.sleep(0.2)
 
@@ -787,4 +787,172 @@ def test_rtsp_credential_isolation_across_cmdline_env_logs_stdio_db_and_api(tmp_
         assert fake_usr not in haystack, f"Username leaked in {haystack_name}"
 
     engine.dispose()
+
+
+def test_recording_start_timestamp_validation_future_pre1990_and_timezone_utc(app_ctx, tmp_path: Path) -> None:
+    from datetime import timedelta
+
+    client: TestClient = app_ctx["client"]
+    settings = app_ctx["settings"]
+    admin_hdr = auth_header(client, "admin", "admin123")
+    fac_id, loc_id = _create_facility_and_location(client, admin_hdr, "TS Validation Hub")
+
+    cam = client.post(
+        "/api/cameras",
+        headers=admin_hdr,
+        json={
+            "camera_code": "CAM-TS-VAL",
+            "name": "TS Validation Cam",
+            "source_type": "CCTV",
+            "source_mode": "RECORDED",
+            "facility_id": fac_id,
+            "location_id": loc_id,
+        },
+    ).json()
+    cid = cam["id"]
+
+    clip = _make_sample_mp4(tmp_path / "ts_val.mp4", duration=2.0, fps=5, width=320, height=180)
+    with clip.open("rb") as fh:
+        assert (
+            client.post(
+                f"/api/cameras/{cid}/source-upload",
+                headers=admin_hdr,
+                files={"file": ("ts_val.mp4", fh, "video/mp4")},
+            ).status_code
+            == 200
+        )
+
+    # 1) Pre-1990 rejected (422)
+    r_pre = client.post(
+        f"/api/cameras/{cid}/processing/start",
+        headers=admin_hdr,
+        json={"recording_started_at": "1989-12-31T23:59:59Z"},
+    )
+    assert r_pre.status_code == 422
+
+    # 2) More than RECORDING_START_MAX_FUTURE_MINUTES in future rejected (422 RECORDING_TIME_FUTURE)
+    too_future = (datetime.now(timezone.utc) + timedelta(minutes=settings.RECORDING_START_MAX_FUTURE_MINUTES + 10)).isoformat()
+    r_fut = client.post(
+        f"/api/cameras/{cid}/processing/start",
+        headers=admin_hdr,
+        json={"recording_started_at": too_future},
+    )
+    assert r_fut.status_code == 422
+    assert r_fut.json()["error"]["code"] == "RECORDING_TIME_FUTURE"
+
+    # 3) Timezone offset (+05:30) converted to UTC cleanly
+    r_tz = client.post(
+        f"/api/cameras/{cid}/processing/start",
+        headers=admin_hdr,
+        json={"recording_started_at": "2026-11-30T10:00:00+05:30", "playback_speed": 4.0},
+    )
+    assert r_tz.status_code == 200, r_tz.text
+    assert r_tz.json()["recording_started_at"] == "2026-11-30T04:30:00Z"
+    client.post(f"/api/cameras/{cid}/processing/stop", headers=admin_hdr)
+
+    # 4) Missing file on disk (deleted after upload) -> 409 VIDEO_FILE_MISSING
+    for p in app_ctx["storage_dir"].glob("*"):
+        if p.is_file():
+            p.unlink()
+    r_missing_disk = client.post(
+        f"/api/cameras/{cid}/processing/start",
+        headers=admin_hdr,
+        json={"recording_time_unknown": True},
+    )
+    assert r_missing_disk.status_code == 409
+    assert r_missing_disk.json()["error"]["code"] == "VIDEO_FILE_MISSING"
+
+
+def test_ws_frames_ticket_errors_wrong_purpose_wrong_camera_expired_and_viewer_cap_429(app_ctx) -> None:
+    client: TestClient = app_ctx["client"]
+    runtime = app_ctx["app"].state.mobile_runtime
+    admin_hdr = auth_header(client, "admin", "admin123")
+    op_hdr = auth_header(client, "operator", "operator123")
+    fac_id, loc_id = _create_facility_and_location(client, admin_hdr, "WS Security Hub")
+
+    cam1 = client.post(
+        "/api/cameras",
+        headers=admin_hdr,
+        json={
+            "camera_code": "CAM-WS-1",
+            "name": "WS Cam 1",
+            "source_type": "CCTV",
+            "source_mode": "LIVE",
+            "facility_id": fac_id,
+            "location_id": loc_id,
+            "protocol": "RTSP",
+            "stream_url": "rtsp://127.0.0.1:8554/ws1",
+        },
+    ).json()["id"]
+    cam2 = client.post(
+        "/api/cameras",
+        headers=admin_hdr,
+        json={
+            "camera_code": "CAM-WS-2",
+            "name": "WS Cam 2",
+            "source_type": "CCTV",
+            "source_mode": "LIVE",
+            "facility_id": fac_id,
+            "location_id": loc_id,
+            "protocol": "RTSP",
+            "stream_url": "rtsp://127.0.0.1:8554/ws2",
+        },
+    ).json()["id"]
+
+    # Wrong purpose: status ticket on /ws/frames -> rejected; frames ticket on /ws/status -> rejected
+    st_tk = client.post("/api/auth/ws-ticket", headers=op_hdr, json={"purpose": "status"}).json()["ticket"]
+    with pytest.raises(WebSocketDisconnect):
+        with client.websocket_connect(f"/ws/frames/{cam1}?ticket={st_tk}"):
+            pass
+
+    fr_tk = client.post("/api/auth/ws-ticket", headers=op_hdr, json={"purpose": "frames", "camera_id": cam1}).json()[
+        "ticket"
+    ]
+    with pytest.raises(WebSocketDisconnect):
+        with client.websocket_connect(f"/ws/status?ticket={fr_tk}"):
+            pass
+
+    # Wrong camera_id on /ws/frames -> rejected
+    fr_tk2 = client.post("/api/auth/ws-ticket", headers=op_hdr, json={"purpose": "frames", "camera_id": cam1}).json()[
+        "ticket"
+    ]
+    with pytest.raises(WebSocketDisconnect):
+        with client.websocket_connect(f"/ws/frames/{cam2}?ticket={fr_tk2}"):
+            pass
+
+    # Expired frames ticket -> rejected
+    now_clock = {"t": 100.0}
+    orig_clock = runtime.frame_hub._clock  # noqa: SLF001
+    runtime.frame_hub._clock = lambda: now_clock["t"]  # noqa: SLF001
+    try:
+        exp_tk = client.post(
+            "/api/auth/ws-ticket",
+            headers=op_hdr,
+            json={"purpose": "frames", "camera_id": cam1},
+        ).json()["ticket"]
+        now_clock["t"] = 100.0 + runtime.settings.WS_TICKET_TTL_SECONDS + 5.0
+        with pytest.raises(WebSocketDisconnect):
+            with client.websocket_connect(f"/ws/frames/{cam1}?ticket={exp_tk}"):
+                pass
+    finally:
+        runtime.frame_hub._clock = orig_clock  # noqa: SLF001
+
+    # Viewer cap reached -> /api/auth/ws-ticket returns 429 TOO_MANY_VIEWERS
+    orig_max = runtime.settings.MAX_VIEWER_CONNECTIONS
+    runtime.settings.MAX_VIEWER_CONNECTIONS = 2
+    try:
+        tk_a = client.post("/api/auth/ws-ticket", headers=op_hdr, json={"purpose": "frames", "camera_id": cam1}).json()["ticket"]
+        tk_b = client.post("/api/auth/ws-ticket", headers=op_hdr, json={"purpose": "frames", "camera_id": cam1}).json()["ticket"]
+        with client.websocket_connect(f"/ws/frames/{cam1}?ticket={tk_a}"):
+            with client.websocket_connect(f"/ws/frames/{cam1}?ticket={tk_b}"):
+                over = client.post(
+                    "/api/auth/ws-ticket",
+                    headers=op_hdr,
+                    json={"purpose": "frames", "camera_id": cam1},
+                )
+                assert over.status_code == 429
+                assert over.json()["error"]["code"] == "TOO_MANY_VIEWERS"
+    finally:
+        runtime.settings.MAX_VIEWER_CONNECTIONS = orig_max
+
 

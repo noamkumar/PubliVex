@@ -1,94 +1,212 @@
-import { useCallback, useState } from 'react'
-import { CheckCircle2, Info, X, XCircle } from 'lucide-react'
+import { useCallback, useEffect, useState } from 'react'
+import { useSearchParams } from 'react-router-dom'
+import { ChevronLeft, ChevronRight, Info } from 'lucide-react'
 import { DataTable } from '../components/DataTable'
-import { DemoBadge } from '../components/DemoBadge'
+import { DetectionDetailModal, EvidenceThumbnail } from '../components/DetectionDetailModal'
 import { ErrorState } from '../components/ErrorState'
 import { FilterBar } from '../components/FilterBar'
 import { LoadingSpinner } from '../components/LoadingSpinner'
 import { StatusBadge } from '../components/StatusBadge'
 import { useAsyncData } from '../hooks/useAsyncData'
-import { useAuth } from '../hooks/useAuth'
 import { useToast } from '../hooks/useToast'
-import { getDemoCameras, getDemoPersons, getDetections, reviewDetection } from '../services/api'
-import { formatCameraLocation, formatDateTime } from '../utils/formatters'
+import {
+  getCameras,
+  getDetectionDetail,
+  getPersons,
+  getRealDetections,
+  reviewRealDetection,
+} from '../services/api'
+import { formatDateTime, formatEventTimestampDisplay } from '../utils/formatters'
+
+function toUtcRangeIso(dateStr, boundary) {
+  if (!dateStr) return ''
+  const suffix = boundary === 'end' ? 'T23:59:59.999' : 'T00:00:00.000'
+  const dt = new Date(`${dateStr}${suffix}`)
+  if (Number.isNaN(dt.getTime())) return ''
+  return dt.toISOString()
+}
+
+const INITIAL_FILTERS = {
+  q: '',
+  person: 'all',
+  cameraId: 'all',
+  reviewStatus: 'all',
+  ambiguous: 'all',
+  uncertain: 'all',
+  dateFrom: '',
+  dateTo: '',
+  minScore: '',
+  maxScore: '',
+  sort: 'newest',
+}
 
 export function DetectionHistoryPage() {
-  const { user } = useAuth()
   const { addToast } = useToast()
+  const [searchParams, setSearchParams] = useSearchParams()
 
-  const [filters, setFilters] = useState({
-    personId: 'all',
-    cameraId: 'all',
-    dateFrom: '',
-    dateTo: '',
-    minScore: '',
-    maxScore: '',
-    reviewStatus: 'all',
-  })
+  const [filters, setFilters] = useState(INITIAL_FILTERS)
+  const [page, setPage] = useState(1)
+  const pageSize = 20
 
-  const [selectedDetection, setSelectedDetection] = useState(null)
-  const [rejectReason, setRejectReason] = useState('')
+  const [detail, setDetail] = useState(null)
+  const [detailLoading, setDetailLoading] = useState(false)
+  const [reviewReason, setReviewReason] = useState('')
   const [reasonError, setReasonError] = useState('')
+  const [conflictNotice, setConflictNotice] = useState('')
   const [reviewing, setReviewing] = useState(false)
 
   const fetcher = useCallback(async () => {
-    const [detResult, persons, cameras] = await Promise.all([
-      getDetections(filters),
-      getDemoPersons(),
-      getDemoCameras(),
+    const [detResult, personsRes, cameras] = await Promise.all([
+      getRealDetections({
+        q: filters.q ? filters.q.trim() : '',
+        person: filters.person !== 'all' ? filters.person : '',
+        camera_id: filters.cameraId !== 'all' ? filters.cameraId : '',
+        review_status: filters.reviewStatus !== 'all' ? filters.reviewStatus : '',
+        ambiguous: filters.ambiguous === 'only' ? true : undefined,
+        uncertain: filters.uncertain === 'only' ? true : undefined,
+        date_from: toUtcRangeIso(filters.dateFrom, 'start'),
+        date_to: toUtcRangeIso(filters.dateTo, 'end'),
+        min_score: filters.minScore,
+        max_score: filters.maxScore,
+        sort: filters.sort,
+        page,
+        page_size: pageSize,
+      }),
+      getPersons({ page_size: 200 }),
+      getCameras(),
     ])
-    return { ...detResult, persons, cameras }
-  }, [filters])
+    return {
+      items: detResult?.items || [],
+      total: Number(detResult?.total ?? 0),
+      page: Number(detResult?.page ?? page),
+      pageSize: Number(detResult?.page_size ?? pageSize),
+      persons: personsRes?.items || [],
+      cameras: cameras || [],
+    }
+  }, [filters, page])
 
   const { data, loading, error, reload } = useAsyncData(fetcher)
 
-  const personsById = Object.fromEntries((data?.persons || []).map((p) => [p.id, p]))
+  const openDetailModal = useCallback(
+    async (detectionId) => {
+      if (!detectionId) return
+      setDetailLoading(true)
+      setConflictNotice('')
+      setReasonError('')
+      try {
+        const loaded = await getDetectionDetail(detectionId)
+        setDetail(loaded)
+        setReviewReason(loaded?.review_reason || '')
+      } catch (err) {
+        addToast(err?.message || 'Unable to load candidate detail.', 'error')
+      } finally {
+        setDetailLoading(false)
+      }
+    },
+    [addToast],
+  )
+
+  const queryDetectionId = searchParams.get('detection')
+  useEffect(() => {
+    if (!queryDetectionId) return undefined
+    const parsedId = Number(queryDetectionId)
+    if (!Number.isInteger(parsedId) || parsedId <= 0) return undefined
+    let cancelled = false
+    getDetectionDetail(parsedId)
+      .then((loaded) => {
+        if (cancelled) return
+        setDetail(loaded)
+        setReviewReason(loaded?.review_reason || '')
+        setConflictNotice('')
+        setReasonError('')
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          addToast(err?.message || 'Unable to load candidate detail.', 'error')
+        }
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [queryDetectionId, addToast])
+
+  const closeDetailModal = () => {
+    setDetail(null)
+    setConflictNotice('')
+    setReasonError('')
+    setReviewReason('')
+    if (searchParams.has('detection')) {
+      const next = new URLSearchParams(searchParams)
+      next.delete('detection')
+      setSearchParams(next, { replace: true })
+    }
+  }
 
   const handleReview = async (decision) => {
-    if (!selectedDetection) return
-    if (decision === 'rejected' && !rejectReason.trim()) {
-      setReasonError('Please enter a brief reason when rejecting a detection.')
+    if (!detail) return
+    const trimmed = String(reviewReason || '').trim()
+    if (trimmed.length < 3) {
+      setReasonError('Please enter a review reason (at least 3 characters).')
       return
     }
     setReasonError('')
+    setConflictNotice('')
     setReviewing(true)
     try {
-      const updated = await reviewDetection(
-        selectedDetection.id,
+      const updated = await reviewRealDetection(detail.id, {
         decision,
-        decision === 'rejected' ? rejectReason : 'Confirmed in human review.',
-        user?.username || 'operator',
-      )
-      addToast(`Marked detection ${updated.id} as ${decision}.`, 'success')
-      setSelectedDetection(null)
-      setRejectReason('')
+        reason: trimmed,
+        expected_review_status: detail.review_status,
+      })
+      setDetail(updated)
+      addToast(`Candidate #${updated.id} marked as ${decision}.`, 'success')
       await reload()
     } catch (err) {
-      addToast(err?.message || 'Failed to save review.', 'error')
+      if (err?.code === 'REVIEW_CONFLICT' || err?.status === 409) {
+        setConflictNotice(
+          'Review conflict: another reviewer updated this event while you were viewing it. Latest state reloaded.',
+        )
+        try {
+          const refreshed = await getDetectionDetail(detail.id)
+          setDetail(refreshed)
+          setReviewReason(refreshed?.review_reason || '')
+        } catch {
+          // Ignore follow-up load failure
+        }
+        await reload()
+      } else {
+        setReasonError(err?.message || 'Failed to save human review.')
+      }
     } finally {
       setReviewing(false)
     }
   }
 
+  const totalPages = Math.max(1, Math.ceil((data?.total ?? 0) / (data?.pageSize ?? pageSize)))
+
   const columns = [
     {
       key: 'evidence',
-      header: 'Evidence (Demo)',
+      header: 'Evidence Crop',
       render: (row) => (
-        <img
-          src={row.evidence_image}
-          alt={`Demo evidence for ${row.person_reference_id}`}
-          className="h-12 w-20 rounded border border-slate-200 object-cover bg-slate-900"
-        />
+        <div className="flex items-center gap-2">
+          <EvidenceThumbnail row={row} />
+          {row.sighting_count > 1 && (
+            <span className="rounded-full bg-slate-100 border border-slate-300 px-2 py-0.5 text-[10px] font-mono font-semibold text-slate-700">
+              x{row.sighting_count}
+            </span>
+          )}
+        </div>
       ),
     },
     {
       key: 'person',
-      header: 'Person',
+      header: 'Candidate Profile',
       render: (row) => (
         <div>
-          <p className="font-semibold text-slate-900">{row.person_reference_id}</p>
-          <p className="text-xs text-slate-500">{row.person_name}</p>
+          <p className="font-mono text-xs font-bold text-slate-900">{row.case_ref_snapshot}</p>
+          <p className="text-xs text-slate-600">{row.person_display_name || '—'}</p>
+          {row.detection_ref && <p className="font-mono text-[10px] text-slate-400">{row.detection_ref}</p>}
         </div>
       ),
     },
@@ -97,39 +215,98 @@ export function DetectionHistoryPage() {
       header: 'Camera & Location',
       render: (row) => (
         <div>
-          <p className="font-medium text-slate-900">
-            {row.camera_id} • {row.camera_name}
+          <p className="font-medium text-slate-900 text-xs">
+            {row.camera_code_snapshot} • {row.camera_name_snapshot}
           </p>
-          <p className="text-xs text-slate-500">{formatCameraLocation(row)}</p>
+          <p className="text-xs text-slate-500">
+            {row.location_path_snapshot || row.facility_snapshot || 'Unknown location'}
+          </p>
         </div>
       ),
     },
     {
-      key: 'detected_at',
-      header: 'Date / Time',
-      render: (row) => <span className="text-xs text-slate-700">{formatDateTime(row.detected_at)}</span>,
+      key: 'event_time',
+      header: 'Event Time',
+      render: (row) => {
+        const ts = formatEventTimestampDisplay(row)
+        return (
+          <div className="text-xs">
+            <p className="text-slate-800 font-medium">{ts.primary}</p>
+            <p className="text-[11px] font-mono text-slate-500">{ts.utcPrimary}</p>
+            <p className="text-[11px] text-slate-400">{ts.secondary}</p>
+          </div>
+        )
+      },
     },
     {
-      key: 'demo_score',
-      header: 'Demo Score',
+      key: 'similarity_score',
+      header: 'Similarity Score',
       render: (row) => (
-        <span className="font-mono text-xs font-semibold text-slate-800">{row.demo_score.toFixed(2)} (demo)</span>
+        <div className="text-xs space-y-0.5">
+          <p className="font-mono font-bold text-slate-900" title="similarity score (not a probability)">
+            {Number(row.similarity_score).toFixed(2)}
+          </p>
+          <p className="text-[10px] text-slate-500">similarity score (not a probability)</p>
+          <p className="text-[10px] font-mono text-slate-400">thresh {Number(row.threshold_used).toFixed(2)}</p>
+          <div className="flex flex-wrap gap-1 pt-0.5">
+              {row.ambiguous && (
+                <span className="rounded bg-amber-100 border border-amber-300 px-1.5 py-0.5 text-[10px] font-semibold text-amber-900">
+                  Ambiguous
+                </span>
+              )}
+              {row.uncertain && (
+                <span className="rounded bg-orange-100 border border-orange-300 px-1.5 py-0.5 text-[10px] font-semibold text-orange-900">
+                  Uncertain
+                </span>
+              )}
+              {row.track_conflict && (
+                <span className="rounded bg-red-100 border border-red-300 px-1.5 py-0.5 text-[10px] font-semibold text-red-900">
+                  Track conflict
+                </span>
+              )}
+              {row.local_track_id !== null && row.local_track_id !== undefined && (
+                <span
+                  className="rounded bg-slate-100 border border-slate-300 px-1.5 py-0.5 text-[10px] font-mono text-slate-700"
+                  title="Within-camera session track only; never an identity"
+                >
+                  Track #{row.local_track_id}
+                </span>
+              )}
+          </div>
+        </div>
       ),
     },
     {
       key: 'review_status',
       header: 'Review Status',
-      render: (row) => <StatusBadge status={row.review_status} />,
+      render: (row) => (
+        <div className="space-y-1">
+          <StatusBadge status={row.review_status} />
+          {row.review_status === 'pending' ? (
+            <p className="text-[10px] font-medium text-amber-800">Candidate - needs review</p>
+          ) : row.reviewed_by_username ? (
+            <p className="text-[10px] text-slate-500">
+              by @{row.reviewed_by_username} • {formatDateTime(row.reviewed_at)}
+            </p>
+          ) : null}
+        </div>
+      ),
     },
   ]
 
   const personOptions = [
     { value: 'all', label: 'All persons' },
-    ...(data?.persons || []).map((p) => ({ value: p.id, label: `${p.reference_id} — ${p.name}` })),
+    ...(data?.persons || []).map((p) => ({
+      value: String(p.id),
+      label: `${p.case_ref} — ${p.display_name}`,
+    })),
   ]
   const cameraOptions = [
     { value: 'all', label: 'All cameras' },
-    ...(data?.cameras || []).map((c) => ({ value: c.camera_id, label: `${c.camera_id} — ${c.camera_name}` })),
+    ...(data?.cameras || []).map((c) => ({
+      value: String(c.id),
+      label: `${c.camera_id} — ${c.name}`,
+    })),
   ]
 
   return (
@@ -137,27 +314,40 @@ export function DetectionHistoryPage() {
       <div className="rounded-xl border border-amber-200 bg-amber-50/70 px-4 py-3 text-xs text-amber-950 flex flex-wrap items-center justify-between gap-2">
         <span className="flex items-center gap-2 font-medium">
           <Info className="h-4 w-4 text-amber-700 shrink-0" />
-          A score is not a probability; human review is required. Click any row to compare reference vs evidence placeholders.
+          A score is not a probability; human review is required for every candidate. Date filters convert your local
+          date range to UTC.
         </span>
-        <DemoBadge />
+        <span className="text-[11px] font-mono text-amber-900">Total events: {data?.total ?? 0}</span>
       </div>
 
       <FilterBar
+        searchValue={filters.q}
+        onSearchChange={(val) => {
+          setFilters((prev) => ({ ...prev, q: val }))
+          setPage(1)
+        }}
+        searchPlaceholder="Search DET-..., case ref, name, camera..."
         filters={[
           {
-            key: 'personId',
+            key: 'person',
             label: 'Person',
             type: 'select',
-            value: filters.personId,
-            onChange: (val) => setFilters((prev) => ({ ...prev, personId: val })),
+            value: filters.person,
+            onChange: (val) => {
+              setFilters((prev) => ({ ...prev, person: val }))
+              setPage(1)
+            },
             options: personOptions,
           },
           {
-            key: 'cameraId',
+            key: 'camera',
             label: 'Camera',
             type: 'select',
             value: filters.cameraId,
-            onChange: (val) => setFilters((prev) => ({ ...prev, cameraId: val })),
+            onChange: (val) => {
+              setFilters((prev) => ({ ...prev, cameraId: val }))
+              setPage(1)
+            },
             options: cameraOptions,
           },
           {
@@ -165,7 +355,10 @@ export function DetectionHistoryPage() {
             label: 'Review Status',
             type: 'select',
             value: filters.reviewStatus,
-            onChange: (val) => setFilters((prev) => ({ ...prev, reviewStatus: val })),
+            onChange: (val) => {
+              setFilters((prev) => ({ ...prev, reviewStatus: val }))
+              setPage(1)
+            },
             options: [
               { value: 'all', label: 'All statuses' },
               { value: 'pending', label: 'Pending' },
@@ -174,18 +367,67 @@ export function DetectionHistoryPage() {
             ],
           },
           {
+            key: 'sort',
+            label: 'Sort By',
+            type: 'select',
+            value: filters.sort,
+            onChange: (val) => {
+              setFilters((prev) => ({ ...prev, sort: val }))
+              setPage(1)
+            },
+            options: [
+              { value: 'newest', label: 'Newest' },
+              { value: 'score_desc', label: 'Highest score' },
+              { value: 'uncertain_first', label: 'Uncertain first' },
+            ],
+          },
+          {
+            key: 'ambiguous',
+            label: 'Ambiguity',
+            type: 'select',
+            value: filters.ambiguous,
+            onChange: (val) => {
+              setFilters((prev) => ({ ...prev, ambiguous: val }))
+              setPage(1)
+            },
+            options: [
+              { value: 'all', label: 'All events' },
+              { value: 'only', label: 'Ambiguous only' },
+            ],
+          },
+          {
+            key: 'uncertain',
+            label: 'Uncertainty',
+            type: 'select',
+            value: filters.uncertain,
+            onChange: (val) => {
+              setFilters((prev) => ({ ...prev, uncertain: val }))
+              setPage(1)
+            },
+            options: [
+              { value: 'all', label: 'All events' },
+              { value: 'only', label: 'Uncertain only' },
+            ],
+          },
+          {
             key: 'dateFrom',
-            label: 'From Date',
+            label: 'From Date (UTC)',
             type: 'date',
             value: filters.dateFrom,
-            onChange: (val) => setFilters((prev) => ({ ...prev, dateFrom: val })),
+            onChange: (val) => {
+              setFilters((prev) => ({ ...prev, dateFrom: val }))
+              setPage(1)
+            },
           },
           {
             key: 'dateTo',
-            label: 'To Date',
+            label: 'To Date (UTC)',
             type: 'date',
             value: filters.dateTo,
-            onChange: (val) => setFilters((prev) => ({ ...prev, dateTo: val })),
+            onChange: (val) => {
+              setFilters((prev) => ({ ...prev, dateTo: val }))
+              setPage(1)
+            },
           },
           {
             key: 'minScore',
@@ -196,7 +438,10 @@ export function DetectionHistoryPage() {
             step: 0.01,
             placeholder: '0.50',
             value: filters.minScore,
-            onChange: (val) => setFilters((prev) => ({ ...prev, minScore: val })),
+            onChange: (val) => {
+              setFilters((prev) => ({ ...prev, minScore: val }))
+              setPage(1)
+            },
           },
           {
             key: 'maxScore',
@@ -207,177 +452,73 @@ export function DetectionHistoryPage() {
             step: 0.01,
             placeholder: '0.99',
             value: filters.maxScore,
-            onChange: (val) => setFilters((prev) => ({ ...prev, maxScore: val })),
+            onChange: (val) => {
+              setFilters((prev) => ({ ...prev, maxScore: val }))
+              setPage(1)
+            },
           },
         ]}
-        onReset={() =>
-          setFilters({
-            personId: 'all',
-            cameraId: 'all',
-            dateFrom: '',
-            dateTo: '',
-            minScore: '',
-            maxScore: '',
-            reviewStatus: 'all',
-          })
-        }
+        onReset={() => {
+          setFilters(INITIAL_FILTERS)
+          setPage(1)
+        }}
       />
 
-      {loading ? (
-        <LoadingSpinner label="Loading demo detection history..." />
+      {loading && !data ? (
+        <LoadingSpinner label="Loading candidate detection events..." />
       ) : error ? (
         <ErrorState message={error} onRetry={reload} />
       ) : (
         <>
-          {/* First & Latest Detection Bounds Per Person */}
-          {data?.personBounds && data.personBounds.length > 0 && (
-            <section aria-label="First and latest detection summary" className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm space-y-3">
-              <div className="flex items-center justify-between">
-                <h2 className="text-sm font-semibold text-slate-900">First & Latest Detection per Person</h2>
-                <DemoBadge />
-              </div>
-              <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
-                {data.personBounds.map((bound) => (
-                  <div key={bound.person_id} className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs space-y-1">
-                    <div className="flex items-center justify-between font-semibold text-slate-900">
-                      <span>{bound.person_reference_id}</span>
-                      <span className="text-slate-500">{bound.totalCount} events</span>
-                    </div>
-                    <p className="text-slate-700 truncate">{bound.person_name}</p>
-                    <p className="text-slate-600">
-                      <span className="font-semibold">First:</span> {bound.firstDetection.camera_id} ({formatDateTime(bound.firstDetection.detected_at)})
-                    </p>
-                    <p className="text-slate-600">
-                      <span className="font-semibold">Latest:</span> {bound.latestDetection.camera_id} ({formatDateTime(bound.latestDetection.detected_at)})
-                    </p>
-                  </div>
-                ))}
-              </div>
-            </section>
-          )}
-
           <DataTable
             columns={columns}
-            data={data?.detections || []}
+            data={data?.items || []}
             keyField="id"
-            onRowClick={(row) => {
-              setSelectedDetection(row)
-              setRejectReason(row.review_reason || '')
-              setReasonError('')
-            }}
+            onRowClick={(row) => openDetailModal(row.id)}
           />
-        </>
-      )}
 
-      {/* Detail Review Modal */}
-      {selectedDetection && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label="Detection detail comparison"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4"
-        >
-          <div className="w-full max-w-2xl rounded-xl border border-slate-200 bg-white p-5 shadow-xl space-y-4 max-h-[90vh] overflow-y-auto">
-            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
-              <div className="flex items-center gap-2">
-                <h3 className="text-base font-bold text-slate-900">
-                  Detection {selectedDetection.id} — {selectedDetection.person_reference_id}
-                </h3>
-                <DemoBadge />
-              </div>
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-xs text-slate-600">
+            <span>
+              Page <strong>{data?.page || 1}</strong> of <strong>{totalPages}</strong> ({data?.total ?? 0} total)
+            </span>
+            <div className="flex items-center gap-2">
               <button
                 type="button"
-                onClick={() => setSelectedDetection(null)}
-                aria-label="Close detection detail"
-                className="rounded p-1 text-slate-400 hover:bg-slate-100"
+                disabled={(data?.page || 1) <= 1}
+                onClick={() => setPage((p) => Math.max(1, p - 1))}
+                className="inline-flex items-center gap-1 rounded border border-slate-300 px-2.5 py-1 font-medium hover:bg-slate-50 disabled:opacity-40"
               >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-
-            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-              <div className="rounded-lg border border-slate-200 p-3 text-center space-y-2">
-                <p className="text-xs font-semibold uppercase tracking-wide text-slate-600">Reference Photo (Demo)</p>
-                <img
-                  src={personsById[selectedDetection.person_id]?.photo_url}
-                  alt={selectedDetection.person_name}
-                  className="mx-auto h-36 w-36 rounded-lg object-cover border border-slate-200"
-                />
-                <p className="text-xs text-slate-700 font-medium">{selectedDetection.person_name}</p>
-              </div>
-              <div className="rounded-lg border border-slate-200 p-3 text-center space-y-2">
-                <p className="text-xs font-semibold uppercase tracking-wide text-slate-600">Evidence Frame (Demo)</p>
-                <img
-                  src={selectedDetection.evidence_image}
-                  alt={`Evidence ${selectedDetection.id}`}
-                  className="mx-auto h-36 w-56 rounded-lg object-cover border border-slate-200 bg-slate-900"
-                />
-                <p className="text-xs text-slate-700 font-medium">
-                  {selectedDetection.camera_id} • {formatDateTime(selectedDetection.detected_at)}
-                </p>
-              </div>
-            </div>
-
-            <div className="rounded-lg bg-slate-50 p-3 text-xs space-y-1 text-slate-700">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span>
-                  <span className="font-semibold">Demo Score:</span>{' '}
-                  <span className="font-mono font-bold">{selectedDetection.demo_score.toFixed(2)} (demo)</span>
-                </span>
-                <StatusBadge status={selectedDetection.review_status} />
-              </div>
-              <p className="text-amber-900 font-medium">A score is not a probability; human review is required.</p>
-              <p>Location: {formatCameraLocation(selectedDetection)}</p>
-              {selectedDetection.review_reason && (
-                <p>Review notes: {selectedDetection.review_reason}</p>
-              )}
-            </div>
-
-            <div className="space-y-2">
-              <label htmlFor="detection-reject-reason" className="block text-xs font-medium text-slate-700">
-                Verification / Rejection Reason (required to reject)
-              </label>
-              <input
-                id="detection-reject-reason"
-                type="text"
-                value={rejectReason}
-                onChange={(e) => {
-                  setRejectReason(e.target.value)
-                  setReasonError('')
-                }}
-                placeholder="Enter operator verification note or mismatch reason..."
-                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-sky-500 focus:outline-none"
-              />
-              {reasonError && (
-                <p role="alert" className="text-xs font-medium text-red-600">
-                  {reasonError}
-                </p>
-              )}
-            </div>
-
-            <div className="flex flex-wrap justify-end gap-2 border-t border-slate-100 pt-3">
-              <button
-                type="button"
-                disabled={reviewing}
-                onClick={() => handleReview('rejected')}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-red-300 bg-red-50 px-4 py-2 text-sm font-semibold text-red-700 hover:bg-red-100 disabled:opacity-50"
-              >
-                <XCircle className="h-4 w-4" />
-                Reject
+                <ChevronLeft className="h-3.5 w-3.5" />
+                Prev
               </button>
               <button
                 type="button"
-                disabled={reviewing}
-                onClick={() => handleReview('verified')}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
+                disabled={(data?.page || 1) >= totalPages}
+                onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                className="inline-flex items-center gap-1 rounded border border-slate-300 px-2.5 py-1 font-medium hover:bg-slate-50 disabled:opacity-40"
               >
-                <CheckCircle2 className="h-4 w-4" />
-                Verify Match
+                Next
+                <ChevronRight className="h-3.5 w-3.5" />
               </button>
             </div>
           </div>
-        </div>
+        </>
       )}
+
+      <DetectionDetailModal
+        detail={detail}
+        detailLoading={detailLoading}
+        conflictNotice={conflictNotice}
+        reasonError={reasonError}
+        reviewReason={reviewReason}
+        reviewing={reviewing}
+        onChangeReason={(val) => {
+          setReviewReason(val)
+          setReasonError('')
+        }}
+        onReview={handleReview}
+        onClose={closeDetailModal}
+      />
     </div>
   )
 }

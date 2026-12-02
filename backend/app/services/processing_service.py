@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
+import asyncio
+from datetime import datetime, timedelta, timezone
 import logging
 import threading
 import uuid
@@ -9,7 +10,12 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, joinedload, sessionmaker
 
+from ai_engine.worker import FaceEngineError
 from app.config import Settings
+from app.database.backend import (
+    begin_write as immediate_transaction,
+    write_with_retry as run_with_sqlite_retry,
+)
 from app.database.base import to_utc_iso, utc_now
 from app.errors import AppError
 from app.models.camera import Camera, VideoSource
@@ -23,22 +29,19 @@ from app.schemas.processing import (
     ProcessingStopResponse,
     ProcessingSummaryOut,
 )
+from app.services.analysis.scheduler import _idle_analysis_summary
 from app.services.audit_service import record_audit_log
 from app.services.secrets_service import decrypt_secret_payload
+from app.storage import InvalidStorageKeyError, build_media_store
 from camera_engine.frame_processor import scrub_sensitive_text
+from camera_engine.mobile.gateway import check_webrtc_available
 from camera_engine.stream_manager import IngestStatusEvent, StreamManagerError
 
 logger = logging.getLogger(__name__)
 
-ACTIVE_PROCESSING_STATUSES = ("starting", "running", "stopping")
+ACTIVE_PROCESSING_STATUSES = ("starting", "running", "reconnecting", "waiting_for_source", "stopping")
 
 _write_lock = threading.Lock()
-
-
-def _begin_sqlite_immediate(db: Session) -> None:
-    bind = db.get_bind()
-    if bind is not None and bind.dialect.name == "sqlite" and not db.in_transaction():
-        db.connection().exec_driver_sql("BEGIN IMMEDIATE")
 
 
 def assert_can_control_processing(db: Session, camera: Camera, user: User) -> None:
@@ -85,16 +88,112 @@ def _normalize_playback_speed(raw_speed: float | str | None, *, source_mode: str
     return float(raw_speed)
 
 
+def _persisted_analysis_from_row(row: ProcessingSession, *, coverage_warn: float = 0.5) -> dict[str, Any]:
+    if not row.analysis_enabled:
+        return _idle_analysis_summary(coverage_warn=coverage_warn)
+    ratio = round(row.frames_analyzed / row.frames_sampled, 4) if row.frames_sampled > 0 else 0.0
+    dropped_before = int(getattr(row, "frames_dropped_before_analysis", 0) or 0)
+    return {
+        "enabled": True,
+        "state": row.analysis_state or "off",
+        "counters": {
+            "frames_sampled": row.frames_sampled,
+            "frames_analyzed": row.frames_analyzed,
+            "frames_dropped_before_analysis": dropped_before,
+            "frames_skipped_busy": row.frames_skipped_busy,
+            "faces_detected": row.faces_detected,
+            "faces_evaluated": row.faces_evaluated,
+            "faces_low_quality": row.faces_low_quality,
+            "faces_skipped_cap": row.faces_skipped_cap,
+            "no_match": row.no_match_count,
+            "candidates_created": row.candidates_created,
+            "engine_errors": row.engine_errors,
+            "tracks_created": int(getattr(row, "tracks_created", 0) or 0),
+            "tracks_with_events": int(getattr(row, "tracks_with_events", 0) or 0),
+            "tracker_resets": int(getattr(row, "tracker_resets", 0) or 0),
+        },
+        "tracking": {
+            "enabled": True,
+            "tracks_created": int(getattr(row, "tracks_created", 0) or 0),
+            "tracks_with_events": int(getattr(row, "tracks_with_events", 0) or 0),
+            "tracker_resets": int(getattr(row, "tracker_resets", 0) or 0),
+            "active_tracks": 0,
+        },
+        "coverage": {
+            "analyzed": row.frames_analyzed,
+            "sampled": row.frames_sampled,
+            "ratio": ratio,
+            "rolling_60s_analyzed": row.frames_analyzed,
+            "rolling_60s_sampled": row.frames_sampled,
+            "rolling_60s_ratio": ratio,
+            "warn_threshold": round(float(coverage_warn), 4),
+            "low_coverage_warning": False,
+        },
+        "latencies": {
+            "engine_p50_ms": None,
+            "engine_p95_ms": None,
+            "end_to_end_p50_ms": None,
+            "end_to_end_p95_ms": None,
+        },
+        "analysis_fps": 0.0,
+        "gallery_size": 0,
+        "gallery_excluded_incompatible": 0,
+        "gallery_excluded_inactive": 0,
+        "last_error": row.analysis_last_error,
+    }
+
+
+def _apply_analysis_summary_to_row(row: ProcessingSession, analysis_summary: dict[str, Any] | None) -> None:
+    if not analysis_summary or not row.analysis_enabled:
+        return
+    counters = analysis_summary.get("counters") or {}
+    row.frames_sampled = max(row.frames_sampled, int(counters.get("frames_sampled") or 0))
+    row.frames_analyzed = max(row.frames_analyzed, int(counters.get("frames_analyzed") or 0))
+    if hasattr(row, "frames_dropped_before_analysis"):
+        row.frames_dropped_before_analysis = max(
+            int(getattr(row, "frames_dropped_before_analysis", 0) or 0),
+            int(counters.get("frames_dropped_before_analysis") or 0),
+        )
+    row.frames_skipped_busy = max(row.frames_skipped_busy, int(counters.get("frames_skipped_busy") or 0))
+    row.faces_detected = max(row.faces_detected, int(counters.get("faces_detected") or 0))
+    row.faces_evaluated = max(row.faces_evaluated, int(counters.get("faces_evaluated") or 0))
+    row.faces_low_quality = max(row.faces_low_quality, int(counters.get("faces_low_quality") or 0))
+    row.faces_skipped_cap = max(row.faces_skipped_cap, int(counters.get("faces_skipped_cap") or 0))
+    row.no_match_count = max(row.no_match_count, int(counters.get("no_match") or 0))
+    row.candidates_created = max(row.candidates_created, int(counters.get("candidates_created") or 0))
+    row.engine_errors = max(row.engine_errors, int(counters.get("engine_errors") or 0))
+    if hasattr(row, "tracks_created"):
+        row.tracks_created = max(
+            int(getattr(row, "tracks_created", 0) or 0),
+            int(counters.get("tracks_created") or 0),
+        )
+    if hasattr(row, "tracks_with_events"):
+        row.tracks_with_events = max(
+            int(getattr(row, "tracks_with_events", 0) or 0),
+            int(counters.get("tracks_with_events") or 0),
+        )
+    if hasattr(row, "tracker_resets"):
+        row.tracker_resets = max(
+            int(getattr(row, "tracker_resets", 0) or 0),
+            int(counters.get("tracker_resets") or 0),
+        )
+    if analysis_summary.get("state"):
+        row.analysis_state = str(analysis_summary["state"])
+    row.analysis_last_error = analysis_summary.get("last_error")
+
+
 def serialize_processing_session(
     row: ProcessingSession,
     *,
     camera: Camera | None = None,
     username: str | None = None,
     live_stats: dict[str, Any] | None = None,
+    analysis_summary: dict[str, Any] | None = None,
 ) -> ProcessingSessionOut:
     cam = camera or row.camera
     usr_name = username or (row.user.username if row.user else None)
     summary_obj = ProcessingSummaryOut(**live_stats) if live_stats else None
+    eff_analysis = analysis_summary if analysis_summary is not None else _persisted_analysis_from_row(row)
     return ProcessingSessionOut(
         id=row.id,
         camera_id=row.camera_id,
@@ -119,6 +218,9 @@ def serialize_processing_session(
         error_message=row.error_message,
         started_by=row.started_by,
         started_by_username=usr_name,
+        analysis_enabled=bool(row.analysis_enabled),
+        analysis_state=str(eff_analysis.get("state") or row.analysis_state or "off"),
+        analysis=eff_analysis,
         live_stats=summary_obj,
     )
 
@@ -174,6 +276,23 @@ async def start_processing(
             rec_start_dt = datetime.fromisoformat(payload.recording_started_at.replace("Z", "+00:00")).astimezone(
                 timezone.utc
             )
+            if rec_start_dt < datetime(1990, 1, 1, tzinfo=timezone.utc):
+                raise AppError(
+                    422,
+                    "RECORDING_TIME_OUT_OF_RANGE",
+                    "Recording start timestamp cannot be before 1990-01-01T00:00:00Z.",
+                    {"recording_started_at": "Recording start timestamp cannot be before 1990-01-01T00:00:00Z."},
+                )
+            max_future_dt = utc_now() + timedelta(minutes=int(settings.RECORDING_START_MAX_FUTURE_MINUTES))
+            if rec_start_dt > max_future_dt:
+                raise AppError(
+                    422,
+                    "RECORDING_TIME_FUTURE",
+                    f"Recording start timestamp cannot be more than {settings.RECORDING_START_MAX_FUTURE_MINUTES} minutes in the future.",
+                    {
+                        "recording_started_at": f"Recording start timestamp cannot be more than {settings.RECORDING_START_MAX_FUTURE_MINUTES} minutes in the future."
+                    },
+                )
 
         if not (vs and vs.upload_media and vs.upload_media.is_active):
             raise AppError(
@@ -181,15 +300,29 @@ async def start_processing(
                 "NO_MEDIA_UPLOADED",
                 "Upload a recorded video file in Camera Management before starting processing.",
             )
-        media_full = settings.storage_videos_dir / vs.upload_media.storage_key
-        if not media_full.is_file():
+        store = build_media_store(settings)
+        storage_key = vs.upload_media.storage_key
+        try:
+            media_exists = store.exists("video", storage_key)
+            media_full = store.resolve_path("video", storage_key) if media_exists else None
+        except InvalidStorageKeyError:
+            media_exists = False
+            media_full = None
+        if not media_exists or media_full is None:
             raise AppError(
                 409,
-                "MEDIA_FILE_MISSING",
+                "VIDEO_FILE_MISSING",
                 "Recorded video file is missing from storage.",
             )
         file_path = str(media_full)
     elif cam.source_type == "MOBILE" and cam.source_mode == "LIVE":
+        webrtc_ok, webrtc_err = check_webrtc_available()
+        if not webrtc_ok:
+            raise AppError(
+                503,
+                "WEBRTC_UNAVAILABLE",
+                f"Mobile WebRTC streaming is unavailable on this server ({webrtc_err}).",
+            )
         gw_info = runtime.gateway.get_session_info(cam.id)
         if gw_info is None or gw_info.get("state") not in {"connected", "reconnecting"}:
             raise AppError(
@@ -212,11 +345,46 @@ async def start_processing(
         if protocol == "ONVIF" and not host:
             raise AppError(422, "SOURCE_NOT_CONFIGURED", "ONVIF host is not configured for this camera.")
 
+    analysis_enabled = (
+        bool(settings.ANALYSIS_ENABLED_DEFAULT)
+        if payload.analysis_enabled is None
+        else bool(payload.analysis_enabled)
+    )
+    initial_analysis_state = "off"
+    gallery_metrics: dict[str, Any] = {}
+    if analysis_enabled:
+        try:
+            engine_meta = await asyncio.to_thread(runtime.face_engine.warmup)
+        except FaceEngineError as exc:
+            raise AppError(
+                503,
+                "ANALYSIS_UNAVAILABLE",
+                f"Face analysis cannot start because the inference engine is unavailable: {exc.message}. "
+                "Verify FACE_MODEL_DIR or start processing with analysis_enabled=false.",
+            ) from exc
+
+        if getattr(runtime, "settings_manager", None) is not None:
+            runtime.settings_manager.ensure_loaded(runtime.session_factory)
+        if getattr(runtime, "gallery_cache", None) is not None:
+            gallery_snap = await asyncio.to_thread(
+                runtime.gallery_cache.get_snapshot,
+                runtime.session_factory,
+                engine_meta=engine_meta,
+                force=True,
+            )
+            initial_analysis_state = "idle_no_enrolled_faces" if gallery_snap.size == 0 else "running"
+            gallery_metrics = {
+                "gallery_size": gallery_snap.size,
+                "gallery_excluded_incompatible": gallery_snap.excluded_incompatible,
+                "gallery_excluded_inactive": gallery_snap.excluded_inactive,
+            }
+        else:
+            initial_analysis_state = "running"
+
     session_id = uuid.uuid4().hex
     started_at = utc_now()
 
-    with _write_lock:
-        _begin_sqlite_immediate(db)
+    with _write_lock, immediate_transaction(db, auto_commit=False):
         # Re-check inside exclusive DB transaction
         cam_fresh = db.scalar(select(Camera).where(Camera.id == camera_id))
         if cam_fresh is None:
@@ -266,6 +434,8 @@ async def start_processing(
             recording_time_unknown=payload.recording_time_unknown if cam.source_mode == "RECORDED" else False,
             started_at=started_at,
             started_by=actor.id,
+            analysis_enabled=analysis_enabled,
+            analysis_state=initial_analysis_state,
         )
         db.add(row)
         record_audit_log(
@@ -282,9 +452,33 @@ async def start_processing(
                 "max_frame_side": max_frame_side,
                 "playback_speed": playback_speed,
                 "recording_time_unknown": row.recording_time_unknown,
+                "analysis_enabled": analysis_enabled,
             },
         )
+        if analysis_enabled:
+            record_audit_log(
+                db,
+                user_id=actor.id,
+                action="analysis_started",
+                entity_type="processing_session",
+                entity_id=session_id,
+                details={
+                    "camera_id": cam.id,
+                    "camera_code": cam.camera_code,
+                    "initial_state": initial_analysis_state,
+                    **gallery_metrics,
+                },
+            )
         db.commit()
+
+    if analysis_enabled and getattr(runtime, "analysis_scheduler", None) is not None:
+        runtime.analysis_scheduler.register_session(
+            session_id=session_id,
+            camera_id=cam.id,
+            camera_code=cam.camera_code,
+            source_mode=cam.source_mode,
+            initial_state=initial_analysis_state,
+        )
 
     try:
         summary = await runtime.stream_manager.start_session(
@@ -309,41 +503,68 @@ async def start_processing(
             password=password,
         )
     except StreamManagerError as exc:
+        if analysis_enabled and getattr(runtime, "analysis_scheduler", None) is not None:
+            runtime.analysis_scheduler.finalize_session_summary(session_id, cam.id)
         with _write_lock:
-            row_err = db.scalar(select(ProcessingSession).where(ProcessingSession.id == session_id))
-            if row_err is not None and row_err.ended_at is None:
-                row_err.status = "error"
-                row_err.ended_at = utc_now()
-                row_err.end_reason = exc.code.lower()
-                row_err.error_message = scrub_sensitive_text(
-                    exc.message, raw_url=url, username=username, password=password
-                )
-                db.commit()
+            def _mark_failed(session: Session) -> None:
+                row_err = session.scalar(select(ProcessingSession).where(ProcessingSession.id == session_id))
+                if row_err is not None and row_err.ended_at is None:
+                    row_err.status = "failed"
+                    row_err.ended_at = utc_now()
+                    row_err.end_reason = exc.code.lower()
+                    row_err.error_message = scrub_sensitive_text(
+                        exc.message, raw_url=url, username=username, password=password
+                    )
+                session.flush()
+
+            run_with_sqlite_retry(db, _mark_failed, immediate=True)
         raise AppError(exc.http_status, exc.code, exc.message) from exc
     except Exception as exc:
+        if analysis_enabled and getattr(runtime, "analysis_scheduler", None) is not None:
+            runtime.analysis_scheduler.finalize_session_summary(session_id, cam.id)
         safe_msg = scrub_sensitive_text(str(exc), raw_url=url, username=username, password=password)
         with _write_lock:
-            row_err = db.scalar(select(ProcessingSession).where(ProcessingSession.id == session_id))
-            if row_err is not None and row_err.ended_at is None:
-                row_err.status = "error"
-                row_err.ended_at = utc_now()
-                row_err.end_reason = "start_failed"
-                row_err.error_message = safe_msg or "Failed to start processing worker."
-                db.commit()
+            def _mark_err(session: Session) -> None:
+                row_err = session.scalar(select(ProcessingSession).where(ProcessingSession.id == session_id))
+                if row_err is not None and row_err.ended_at is None:
+                    row_err.status = "failed"
+                    row_err.ended_at = utc_now()
+                    row_err.end_reason = "start_failed"
+                    row_err.error_message = safe_msg or "Failed to start processing worker."
+                session.flush()
+
+            run_with_sqlite_retry(db, _mark_err, immediate=True)
         raise AppError(500, "PROCESSING_START_FAILED", safe_msg or "Failed to start processing.") from exc
 
+    analysis_summary = (
+        runtime.analysis_scheduler.get_session_analysis_summary(session_id)
+        if analysis_enabled and getattr(runtime, "analysis_scheduler", None) is not None
+        else _idle_analysis_summary()
+    )
+    proc_payload = {**summary, "analysis": analysis_summary}
     await runtime.status_hub.broadcast_status(
         {
             "type": "processing_state",
             "camera_id": cam.id,
             "camera_code": cam.camera_code,
             "status": cam.status,
-            "processing": summary,
+            "processing": proc_payload,
+            "analysis": analysis_summary,
         }
     )
 
-    db.refresh(row)
-    return serialize_processing_session(row, camera=cam, username=actor.username, live_stats=summary)
+    if db.in_transaction():
+        db.commit()
+    db.expire_all()
+    fresh_row = db.get(ProcessingSession, session_id) or row
+    fresh_cam = db.get(Camera, cam.id) or cam
+    return serialize_processing_session(
+        fresh_row,
+        camera=fresh_cam,
+        username=actor.username,
+        live_stats=summary,
+        analysis_summary=analysis_summary,
+    )
 
 
 async def stop_processing(
@@ -356,76 +577,132 @@ async def stop_processing(
 ) -> ProcessingStopResponse:
     cam = _load_camera_full_or_404(db, camera_id)
     assert_can_control_processing(db, cam, actor)
+    actor_id = actor.id
+    cam_id = cam.id
+    cam_code = cam.camera_code
+    # Close read-only DEFERRED snapshot BEFORE stream_manager.stop_session writes on worker session
+    if db.in_transaction():
+        db.commit()
 
-    res = await runtime.stream_manager.stop_session(camera_id, reason=reason)
+    res = await runtime.stream_manager.stop_session(cam_id, reason=reason)
     stopped_any = res is not None
+    final_analysis = None
+    if getattr(runtime, "analysis_scheduler", None) is not None:
+        sid = res.get("session_id") if res else None
+        if sid:
+            final_analysis = runtime.analysis_scheduler.finalize_session_summary(sid, cam_id)
 
     with _write_lock:
-        active_row = db.scalar(
-            select(ProcessingSession)
-            .where(
-                ProcessingSession.camera_id == camera_id,
-                ProcessingSession.status.in_(ACTIVE_PROCESSING_STATUSES),
+        def _finalize_stop(session: Session) -> tuple[bool, str | None, str, str, ProcessingSessionOut | None]:
+            nonlocal stopped_any
+            fresh_cam = session.scalar(select(Camera).where(Camera.id == cam_id))
+            active_row = session.scalar(
+                select(ProcessingSession)
+                .where(
+                    ProcessingSession.camera_id == cam_id,
+                    ProcessingSession.status.in_(ACTIVE_PROCESSING_STATUSES),
+                )
+                .order_by(ProcessingSession.started_at.desc())
             )
-            .order_by(ProcessingSession.started_at.desc())
-        )
-        if active_row is not None:
-            stopped_any = True
-            active_row.status = "stopped"
-            active_row.ended_at = utc_now()
-            active_row.end_reason = reason
-            if res is not None:
-                active_row.frames_decoded = int(res.get("frames_decoded") or active_row.frames_decoded)
-                active_row.frames_sampled = int(res.get("frames_sampled") or active_row.frames_sampled)
-                active_row.frames_dropped = int(res.get("frames_dropped") or active_row.frames_dropped)
-                active_row.timestamp_anomalies = int(res.get("timestamp_anomalies") or active_row.timestamp_anomalies)
-                active_row.reconnect_count = int(res.get("reconnect_count") or active_row.reconnect_count)
-            if cam.source_type == "CCTV" and cam.source_mode == "LIVE":
-                cam.status = "offline" if cam.is_enabled else "disabled"
-                cam.last_test_message = "Live processing stopped" if cam.is_enabled else "Camera disabled"
-                cam.updated_at = utc_now()
-            record_audit_log(
-                db,
-                user_id=actor.id,
-                action="PROCESSING_STOPPED",
-                entity_type="camera",
-                entity_id=cam.camera_code,
-                details={
-                    "session_id": active_row.id,
-                    "reason": reason,
-                    "frames_decoded": active_row.frames_decoded,
-                    "frames_sampled": active_row.frames_sampled,
-                    "frames_dropped": active_row.frames_dropped,
-                },
+            if active_row is not None:
+                stopped_any = True
+                active_row.status = "stopped"
+                active_row.ended_at = utc_now()
+                active_row.end_reason = reason
+                if res is not None:
+                    active_row.frames_decoded = int(res.get("frames_decoded") or active_row.frames_decoded)
+                    active_row.frames_sampled = int(res.get("frames_sampled") or active_row.frames_sampled)
+                    active_row.frames_dropped = int(res.get("frames_dropped") or active_row.frames_dropped)
+                    active_row.timestamp_anomalies = int(
+                        res.get("timestamp_anomalies") or active_row.timestamp_anomalies
+                    )
+                    active_row.reconnect_count = int(res.get("reconnect_count") or active_row.reconnect_count)
+                _apply_analysis_summary_to_row(active_row, final_analysis)
+                if fresh_cam is not None and fresh_cam.source_type == "CCTV" and fresh_cam.source_mode == "LIVE":
+                    fresh_cam.status = "offline" if fresh_cam.is_enabled else "disabled"
+                    fresh_cam.last_test_message = (
+                        "Live processing stopped" if fresh_cam.is_enabled else "Camera disabled"
+                    )
+                    fresh_cam.updated_at = utc_now()
+                record_audit_log(
+                    session,
+                    user_id=actor_id,
+                    action="PROCESSING_STOPPED",
+                    entity_type="camera",
+                    entity_id=cam_code,
+                    details={
+                        "session_id": active_row.id,
+                        "reason": reason,
+                        "frames_decoded": active_row.frames_decoded,
+                        "frames_sampled": active_row.frames_sampled,
+                        "frames_dropped": active_row.frames_dropped,
+                    },
+                )
+                if active_row.analysis_enabled:
+                    record_audit_log(
+                        session,
+                        user_id=actor_id,
+                        action="analysis_stopped",
+                        entity_type="processing_session",
+                        entity_id=active_row.id,
+                        details={
+                            "camera_id": cam_id,
+                            "camera_code": cam_code,
+                            "reason": reason,
+                            "analysis_state": active_row.analysis_state,
+                            "counters": _persisted_analysis_from_row(active_row)["counters"],
+                        },
+                    )
+            session.flush()
+
+            latest_row = session.scalar(
+                select(ProcessingSession)
+                .options(joinedload(ProcessingSession.user))
+                .where(ProcessingSession.camera_id == cam_id)
+                .order_by(ProcessingSession.started_at.desc())
             )
-            db.commit()
+            sess_out = serialize_processing_session(latest_row, camera=fresh_cam) if latest_row else None
+            return (
+                stopped_any,
+                latest_row.id if latest_row and stopped_any else None,
+                latest_row.status if latest_row else "idle",
+                fresh_cam.status if fresh_cam is not None else "offline",
+                sess_out,
+            )
 
-        latest_row = db.scalar(
-            select(ProcessingSession)
-            .options(joinedload(ProcessingSession.user))
-            .where(ProcessingSession.camera_id == camera_id)
-            .order_by(ProcessingSession.started_at.desc())
+        stopped_any, stopped_session_id, stop_row_status, final_cam_status, sess_out = run_with_sqlite_retry(
+            db, _finalize_stop, immediate=True
         )
 
-    idle_summary = runtime.stream_manager.get_camera_processing_summary(camera_id)
+    idle_summary = runtime.stream_manager.get_camera_processing_summary(cam_id)
+    idle_analysis = _idle_analysis_summary()
+    idle_summary_with_analysis = {**idle_summary, "analysis": idle_analysis}
     await runtime.status_hub.broadcast_status(
         {
             "type": "processing_state",
-            "camera_id": cam.id,
-            "camera_code": cam.camera_code,
-            "status": cam.status,
-            "processing": idle_summary,
+            "camera_id": cam_id,
+            "camera_code": cam_code,
+            "status": final_cam_status,
+            "processing": idle_summary_with_analysis,
+            "analysis": idle_analysis,
         }
     )
 
     return ProcessingStopResponse(
-        camera_id=cam.id,
-        session_id=latest_row.id if latest_row and stopped_any else None,
+        camera_id=cam_id,
+        session_id=stopped_session_id,
         stopped=stopped_any,
-        status=latest_row.status if latest_row else "idle",
+        status=stop_row_status,
         message="Processing stopped." if stopped_any else "No active processing session for this camera.",
-        session=serialize_processing_session(latest_row, camera=cam) if latest_row else None,
+        session=sess_out,
     )
+
+
+def _live_analysis_for_camera(runtime: Any, camera_id: int) -> dict[str, Any]:
+    sched = getattr(runtime, "analysis_scheduler", None)
+    if sched is None:
+        return _idle_analysis_summary()
+    return sched.get_camera_analysis_summary(camera_id)
 
 
 def get_camera_processing_status(
@@ -435,13 +712,17 @@ def get_camera_processing_status(
     runtime: Any,
 ) -> dict[str, Any]:
     cam = _load_camera_full_or_404(db, camera_id)
-    live = runtime.stream_manager.get_camera_processing_summary(cam.id)
+    live = dict(runtime.stream_manager.get_camera_processing_summary(cam.id))
+    analysis_sum = _live_analysis_for_camera(runtime, cam.id)
+    live["analysis"] = analysis_sum
     latest_row = db.scalar(
         select(ProcessingSession)
         .options(joinedload(ProcessingSession.user))
         .where(ProcessingSession.camera_id == cam.id)
         .order_by(ProcessingSession.started_at.desc())
     )
+    matched_live = live if (latest_row and live.get("session_id") == latest_row.id) else None
+    matched_analysis = analysis_sum if matched_live is not None else None
     return {
         "camera_id": cam.id,
         "camera_code": cam.camera_code,
@@ -451,10 +732,12 @@ def get_camera_processing_status(
         "is_enabled": cam.is_enabled,
         "camera_status": cam.status,
         "processing": live,
+        "analysis": analysis_sum,
         "latest_session": serialize_processing_session(
             latest_row,
             camera=cam,
-            live_stats=live if live.get("session_id") == (latest_row.id if latest_row else None) else None,
+            live_stats=matched_live,
+            analysis_summary=matched_analysis,
         ).model_dump()
         if latest_row
         else None,
@@ -470,13 +753,17 @@ def get_all_processing_status(
     cams = list(db.scalars(select(Camera).order_by(Camera.id.asc())).all())
     items = []
     for cam in cams:
-        live = runtime.stream_manager.get_camera_processing_summary(cam.id)
+        live = dict(runtime.stream_manager.get_camera_processing_summary(cam.id))
+        analysis_sum = _live_analysis_for_camera(runtime, cam.id)
+        live["analysis"] = analysis_sum
         latest_row = db.scalar(
             select(ProcessingSession)
             .options(joinedload(ProcessingSession.user))
             .where(ProcessingSession.camera_id == cam.id)
             .order_by(ProcessingSession.started_at.desc())
         )
+        matched_live = live if (latest_row and live.get("session_id") == latest_row.id) else None
+        matched_analysis = analysis_sum if matched_live is not None else None
         items.append(
             {
                 "camera_id": cam.id,
@@ -487,10 +774,12 @@ def get_all_processing_status(
                 "is_enabled": cam.is_enabled,
                 "camera_status": cam.status,
                 "processing": live,
+                "analysis": analysis_sum,
                 "latest_session": serialize_processing_session(
                     latest_row,
                     camera=cam,
-                    live_stats=live if live.get("session_id") == (latest_row.id if latest_row else None) else None,
+                    live_stats=matched_live,
+                    analysis_summary=matched_analysis,
                 ).model_dump()
                 if latest_row
                 else None,
@@ -499,6 +788,7 @@ def get_all_processing_status(
     return {
         "active_count": runtime.stream_manager.active_count(),
         "max_concurrent": settings.MAX_CONCURRENT_PROCESSING,
+        "coverage_warn": settings.COVERAGE_WARN,
         "cameras": items,
     }
 
@@ -518,7 +808,13 @@ def get_processing_session(
         raise AppError(404, "SESSION_NOT_FOUND", "Processing session not found.")
     live = runtime.stream_manager.get_camera_processing_summary(row.camera_id)
     matched_live = live if (live and live.get("session_id") == row.id) else None
-    return serialize_processing_session(row, live_stats=matched_live)
+    sched = getattr(runtime, "analysis_scheduler", None)
+    matched_analysis = (
+        sched.get_session_analysis_summary(row.id)
+        if (sched is not None and matched_live is not None and row.analysis_enabled)
+        else None
+    )
+    return serialize_processing_session(row, live_stats=matched_live, analysis_summary=matched_analysis)
 
 
 def update_camera_processing_settings(
@@ -531,8 +827,7 @@ def update_camera_processing_settings(
 ) -> Any:
     from app.services import camera_service
 
-    with _write_lock:
-        _begin_sqlite_immediate(db)
+    with _write_lock, immediate_transaction(db, auto_commit=False):
         cam = _load_camera_full_or_404(db, camera_id)
         active_db = db.scalar(
             select(ProcessingSession).where(
@@ -602,6 +897,7 @@ def list_processing_sessions(
 
     rows = list(db.scalars(stmt).unique().all())
     out: list[ProcessingSessionOut] = []
+    sched = getattr(runtime, "analysis_scheduler", None) if runtime is not None else None
     for row in rows:
         live = (
             runtime.stream_manager.get_camera_processing_summary(row.camera_id)
@@ -609,14 +905,40 @@ def list_processing_sessions(
             else None
         )
         matched_live = live if (live and live.get("session_id") == row.id) else None
-        out.append(serialize_processing_session(row, live_stats=matched_live))
+        matched_analysis = (
+            sched.get_session_analysis_summary(row.id)
+            if (sched is not None and matched_live is not None and row.analysis_enabled)
+            else None
+        )
+        out.append(serialize_processing_session(row, live_stats=matched_live, analysis_summary=matched_analysis))
     return out
 
 
-def persist_ingest_event_sync(session_factory: sessionmaker[Session], event: IngestStatusEvent) -> None:
+def persist_analysis_state_sync(
+    session_factory: sessionmaker[Session],
+    session_id: str,
+    analysis_summary: dict[str, Any],
+) -> None:
+    with _write_lock:
+        def _tx(db: Session) -> None:
+            row = db.scalar(select(ProcessingSession).where(ProcessingSession.id == session_id))
+            if row is None or not row.analysis_enabled:
+                return
+            _apply_analysis_summary_to_row(row, analysis_summary)
+            db.flush()
+
+        with session_factory() as db:
+            run_with_sqlite_retry(db, _tx, immediate=True)
+
+
+def persist_ingest_event_sync(
+    session_factory: sessionmaker[Session],
+    event: IngestStatusEvent,
+    analysis_summary: dict[str, Any] | None = None,
+) -> None:
     """Persist StreamManager lifecycle transitions & final counts safely outside the asyncio loop."""
     with _write_lock:
-        with session_factory() as db:
+        def _tx(db: Session) -> None:
             row = db.scalar(select(ProcessingSession).where(ProcessingSession.id == event.session_id))
             cam = db.scalar(select(Camera).where(Camera.id == event.camera_id))
             if row is None:
@@ -628,37 +950,43 @@ def persist_ingest_event_sync(session_factory: sessionmaker[Session], event: Ing
             row.frames_dropped = max(row.frames_dropped, int(event.frames_dropped))
             row.timestamp_anomalies = max(row.timestamp_anomalies, int(event.timestamp_anomalies))
             row.reconnect_count = max(row.reconnect_count, int(event.reconnect_count))
+            _apply_analysis_summary_to_row(row, analysis_summary)
 
-            if cam is not None and cam.source_type == "CCTV" and cam.source_mode == "LIVE" and event.camera_status:
+            if cam is not None and cam.source_mode == "LIVE" and (event.camera_status or event.status == "reconnecting"):
                 if not cam.is_enabled:
                     cam.status = "disabled"
-                else:
+                elif event.status == "reconnecting":
+                    cam.status = "offline"
+                    cam.last_test_message = "Reconnecting"
+                elif event.camera_status:
                     cam.status = event.camera_status
                     if event.camera_status == "online":
                         cam.last_tested_at = now
-                        cam.last_test_message = "Live RTSP stream active"
-                    elif event.camera_status == "reconnecting":
-                        cam.last_test_message = scrub_sensitive_text(event.error_message) or "Reconnecting..."
+                        cam.last_test_message = "Live stream active" if cam.source_type == "MOBILE" else "Live RTSP stream active"
                     elif event.camera_status == "offline":
-                        cam.last_test_message = scrub_sensitive_text(event.error_message) or "RTSP stream offline"
+                        cam.last_test_message = scrub_sensitive_text(event.error_message) or "Live stream offline"
                 cam.updated_at = now
 
             if event.event == "status":
                 if row.ended_at is None:
-                    row.status = event.status
+                    row.status = "failed" if event.status == "error" else event.status
                     if event.error_message:
                         row.error_message = scrub_sensitive_text(event.error_message)
                     elif event.status == "running":
                         row.error_message = None
-                db.commit()
+                db.flush()
                 return
 
             if event.event == "stats":
-                db.commit()
+                db.flush()
                 return
 
-            if event.event in {"completed", "stopped", "error"} and row.ended_at is None:
-                row.status = event.status
+            if event.event in {"completed", "completed_with_errors", "stopped", "error", "failed"} and row.ended_at is None:
+                row.status = (
+                    "failed"
+                    if event.event in {"error", "failed"} or event.status == "error"
+                    else event.status
+                )
                 row.ended_at = now
                 row.end_reason = event.reason
                 if event.error_message:
@@ -666,23 +994,25 @@ def persist_ingest_event_sync(session_factory: sessionmaker[Session], event: Ing
                 if cam is not None and cam.source_type == "CCTV" and cam.source_mode == "LIVE":
                     if not cam.is_enabled:
                         cam.status = "disabled"
-                    elif event.event == "error":
+                    elif row.status == "failed":
                         cam.status = event.camera_status or "offline"
                         cam.last_test_message = row.error_message or "RTSP stream unreachable"
-                    elif event.event == "stopped":
+                    elif row.status == "stopped":
                         cam.status = "offline"
                         cam.last_test_message = f"Live ingestion stopped ({event.reason or 'stopped'})"
                     cam.updated_at = now
 
                 action_map = {
                     "completed": "PROCESSING_COMPLETED",
+                    "completed_with_errors": "PROCESSING_COMPLETED_WITH_ERRORS",
                     "stopped": "PROCESSING_STOPPED",
+                    "failed": "PROCESSING_FAILED",
                     "error": "PROCESSING_FAILED",
                 }
                 record_audit_log(
                     db,
                     user_id=row.started_by,
-                    action=action_map[event.event],
+                    action=action_map.get(row.status, "PROCESSING_FAILED"),
                     entity_type="camera",
                     entity_id=cam.camera_code if cam else str(event.camera_id),
                     details={
@@ -695,36 +1025,57 @@ def persist_ingest_event_sync(session_factory: sessionmaker[Session], event: Ing
                         "error_message": row.error_message,
                     },
                 )
-                db.commit()
+                if row.analysis_enabled:
+                    record_audit_log(
+                        db,
+                        user_id=row.started_by,
+                        action="analysis_stopped",
+                        entity_type="processing_session",
+                        entity_id=row.id,
+                        details={
+                            "camera_id": cam.id if cam else event.camera_id,
+                            "camera_code": cam.camera_code if cam else str(event.camera_id),
+                            "reason": event.reason,
+                            "analysis_state": row.analysis_state,
+                            "counters": _persisted_analysis_from_row(row)["counters"],
+                        },
+                    )
+                db.flush()
+
+        with session_factory() as db:
+            run_with_sqlite_retry(db, _tx, immediate=True)
 
 
 def reconcile_stale_processing_sync(db: Session, *, reason: str = "server_restart") -> int:
     """Mark any stale starting/running/stopping processing sessions closed on startup/shutdown."""
-    now = utc_now()
     with _write_lock:
-        stale = list(
-            db.scalars(
-                select(ProcessingSession).where(
-                    ProcessingSession.status.in_(ACTIVE_PROCESSING_STATUSES)
-                )
-            ).all()
-        )
-        for row in stale:
-            row.status = "stopped"
-            row.ended_at = now
-            row.end_reason = reason
-
-        if stale:
-            record_audit_log(
-                db,
-                user_id=None,
-                action="PROCESSING_SESSIONS_RECONCILED",
-                entity_type="system",
-                entity_id="stream_manager",
-                details={"reason": reason, "closed_sessions": len(stale)},
+        def _tx(session: Session) -> int:
+            now = utc_now()
+            stale = list(
+                session.scalars(
+                    select(ProcessingSession).where(
+                        ProcessingSession.status.in_(ACTIVE_PROCESSING_STATUSES)
+                    )
+                ).all()
             )
-            db.commit()
-        return len(stale)
+            for row in stale:
+                row.status = "stopped"
+                row.ended_at = now
+                row.end_reason = reason
+
+            if stale:
+                record_audit_log(
+                    session,
+                    user_id=None,
+                    action="PROCESSING_SESSIONS_RECONCILED",
+                    entity_type="system",
+                    entity_id="stream_manager",
+                    details={"reason": reason, "closed_sessions": len(stale)},
+                )
+            session.flush()
+            return len(stale)
+
+        return run_with_sqlite_retry(db, _tx, immediate=True)
 
 
 def find_processing_revocations_sync(

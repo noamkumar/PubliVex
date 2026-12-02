@@ -26,22 +26,26 @@ class _FrameSubscriber:
     camera_id: int
     user_id: int
     websocket: WebSocket
-    queue: asyncio.Queue[tuple[dict[str, Any], bytes | None]]
+    frame_queue: asyncio.Queue[tuple[dict[str, Any], bytes]]
+    ctrl_queue: asyncio.Queue[dict[str, Any]]
+    wake_event: asyncio.Event
     sender_task: asyncio.Task[Any] | None = None
 
 
 class FramePreviewHub:
-    """In-memory bounded WS hub for /ws/frames/{camera_id} with text+binary JPEG pairing and drop-oldest."""
+    """In-memory bounded WS hub for /ws/frames/{camera_id} with separate frame drop-oldest & lossless control queues."""
 
     def __init__(
         self,
         *,
         ticket_ttl_seconds: int = 30,
         queue_maxsize: int = 2,
+        ctrl_queue_maxsize: int = 64,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.ticket_ttl_seconds = ticket_ttl_seconds
         self.queue_maxsize = queue_maxsize
+        self.ctrl_queue_maxsize = ctrl_queue_maxsize
         self._clock = clock
         self._tickets: dict[str, FrameTicketRecord] = {}
         self._subscribers: dict[int, dict[str, _FrameSubscriber]] = {}
@@ -81,6 +85,9 @@ class FramePreviewHub:
         subs = self._subscribers.get(int(camera_id))
         return bool(subs)
 
+    def total_subscribers(self) -> int:
+        return sum(len(subs) for subs in self._subscribers.values())
+
     def register_subscriber(
         self, camera_id: int, websocket: WebSocket, *, user_id: int
     ) -> _FrameSubscriber:
@@ -91,7 +98,9 @@ class FramePreviewHub:
             camera_id=cam_id,
             user_id=user_id,
             websocket=websocket,
-            queue=asyncio.Queue(maxsize=self.queue_maxsize),
+            frame_queue=asyncio.Queue(maxsize=self.queue_maxsize),
+            ctrl_queue=asyncio.Queue(maxsize=self.ctrl_queue_maxsize),
+            wake_event=asyncio.Event(),
         )
         sub.sender_task = asyncio.create_task(self._writer_loop(sub))
         self._subscribers.setdefault(cam_id, {})[sub_id] = sub
@@ -110,10 +119,33 @@ class FramePreviewHub:
     async def _writer_loop(self, sub: _FrameSubscriber) -> None:
         try:
             while True:
-                meta, jpeg_bytes = await sub.queue.get()
-                await sub.websocket.send_json(meta)
-                if jpeg_bytes is not None:
+                sent_any = False
+                if not sub.frame_queue.empty():
+                    meta, jpeg_bytes = sub.frame_queue.get_nowait()
+                    await sub.websocket.send_json(meta)
                     await sub.websocket.send_bytes(jpeg_bytes)
+                    sent_any = True
+
+                if not sub.ctrl_queue.empty():
+                    # Delay terminal processing_status slightly if another sampled frame is still queued.
+                    nxt = sub.ctrl_queue._queue[0]  # noqa: SLF001
+                    is_terminal_status = (
+                        nxt.get("type") == "processing_status"
+                        and nxt.get("event") in {"completed", "completed_with_errors", "stopped", "error", "failed"}
+                    )
+                    if not (is_terminal_status and not sub.frame_queue.empty()):
+                        ctrl_msg = sub.ctrl_queue.get_nowait()
+                        await sub.websocket.send_json(ctrl_msg)
+                        sent_any = True
+
+                if sent_any:
+                    continue
+
+                sub.wake_event.clear()
+                if not sub.frame_queue.empty() or not sub.ctrl_queue.empty():
+                    sub.wake_event.set()
+                    continue
+                await sub.wake_event.wait()
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -129,13 +161,14 @@ class FramePreviewHub:
         if not cam_subs:
             return
         for sub in list(cam_subs.values()):
-            if sub.queue.full():
+            if sub.frame_queue.full():
                 try:
-                    sub.queue.get_nowait()
+                    sub.frame_queue.get_nowait()
                 except asyncio.QueueEmpty:
                     pass
             try:
-                sub.queue.put_nowait((meta, jpeg_bytes))
+                sub.frame_queue.put_nowait((meta, jpeg_bytes))
+                sub.wake_event.set()
             except asyncio.QueueFull:
                 pass
 
@@ -144,15 +177,20 @@ class FramePreviewHub:
         if not cam_subs:
             return
         for sub in list(cam_subs.values()):
-            if sub.queue.full():
+            if sub.ctrl_queue.full():
                 try:
-                    sub.queue.get_nowait()
+                    sub.ctrl_queue.get_nowait()
                 except asyncio.QueueEmpty:
                     pass
             try:
-                sub.queue.put_nowait((payload, None))
+                sub.ctrl_queue.put_nowait(payload)
+                sub.wake_event.set()
             except asyncio.QueueFull:
                 pass
+
+    async def broadcast_analysis_result(self, camera_id: int, payload: dict[str, Any]) -> None:
+        """Broadcast Phase 6 frame overlay metadata (analysis_result) to /ws/frames subscribers."""
+        await self.broadcast_status(camera_id, payload)
 
     async def close_all(self) -> None:
         for cam_id in list(self._subscribers.keys()):

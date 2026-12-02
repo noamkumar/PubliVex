@@ -16,13 +16,43 @@ import {
   VideoOff,
   X,
 } from 'lucide-react'
+import { FaceOverlayFrame } from './FaceOverlayFrame'
 import { StatusBadge } from './StatusBadge'
+import { useAuthedEvidenceImage } from '../hooks/useAuthedImage'
 import { useFramePreview } from '../hooks/useFramePreview'
 import { useToast } from '../hooks/useToast'
-import { startCameraProcessing, stopCameraProcessing } from '../services/api'
+import { getRealDetections, startCameraProcessing, stopCameraProcessing } from '../services/api'
 import { MonitorViewerSession } from '../services/monitorStream'
-import { formatCameraLocation, formatDateTime, formatRelativeTime } from '../utils/formatters'
+import { formatCameraLocation, formatRelativeTime } from '../utils/formatters'
 import { validateLocalVideoFile } from '../utils/validators'
+
+function EvidenceCandidateChip({ item }) {
+  const { src } = useAuthedEvidenceImage(item.id, item.sighting_count)
+  return (
+    <Link
+      to={`/history?detection=${item.id}`}
+      className="flex items-center gap-2 rounded-lg border border-amber-200 bg-amber-50/70 px-2 py-1 text-[11px] hover:bg-amber-100/70 transition-colors shrink-0"
+    >
+      {src ? (
+        <img
+          src={src}
+          alt={`Evidence ${item.case_ref_snapshot}`}
+          className="h-8 w-8 rounded object-cover border border-amber-300 bg-slate-900"
+        />
+      ) : (
+        <div className="h-8 w-8 rounded border border-amber-300 bg-slate-200 flex items-center justify-center text-[9px] text-slate-500">
+          Face
+        </div>
+      )}
+      <div className="min-w-0 leading-tight">
+        <p className="font-mono font-bold text-slate-900 truncate">{item.case_ref_snapshot}</p>
+        <p className="text-amber-950 font-medium whitespace-nowrap">
+          Candidate - needs review • sim {Number(item.similarity_score || 0).toFixed(2)}
+        </p>
+      </div>
+    </Link>
+  )
+}
 
 export function CameraPlayer({
   panelNumber,
@@ -33,6 +63,7 @@ export function CameraPlayer({
   onSelectLocalFile,
   onClearLocalFile,
   onRefreshCameras = null,
+  webrtcUnavailable = false,
 }) {
   const { addToast } = useToast()
   const containerRef = useRef(null)
@@ -51,11 +82,41 @@ export function CameraPlayer({
   const serverProc = selectedCamera?.processing || null
   const serverProcState = serverProc?.state || 'idle'
   const isProcessingActive = Boolean(
-    selectedCamera && !isMobileLive && ['starting', 'running', 'reconnecting'].includes(serverProcState),
+    selectedCamera &&
+      !isMobileLive &&
+      ['starting', 'running', 'reconnecting', 'waiting_for_source'].includes(serverProcState),
   )
+  const isAnalysisEnabled = Boolean(serverProc?.analysis?.enabled)
 
-  const preview = useFramePreview(selectedCamDbId, isProcessingActive)
+  const preview = useFramePreview(selectedCamDbId, isProcessingActive, { analysisEnabled: isAnalysisEnabled })
+  const liveProc = preview.processing || serverProc
+  const liveAnalysis = liveProc?.analysis || serverProc?.analysis || null
+  const candidateCounter = Number(liveAnalysis?.counters?.candidates_created ?? 0)
+  const liveCandidateCount = preview.recentCandidates.length
+
   const [procBusy, setProcBusy] = useState(false)
+  const [recentState, setRecentState] = useState({ camId: null, items: [] })
+
+  useEffect(() => {
+    if (!selectedCamDbId || !isAnalysisEnabled) {
+      return undefined
+    }
+    let cancelled = false
+    getRealDetections({ camera_id: selectedCamDbId, page_size: 4, sort: 'newest' })
+      .then((res) => {
+        if (!cancelled) {
+          setRecentState({ camId: selectedCamDbId, items: res?.items || [] })
+        }
+      })
+      .catch(() => {
+        // Silent fallback: strip remains empty if unavailable
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [selectedCamDbId, isAnalysisEnabled, candidateCounter, liveCandidateCount])
+
+  const recentDetections = selectedCamDbId && isAnalysisEnabled && recentState.camId === selectedCamDbId ? recentState.items : []
 
   // Hard Rule 1: Never show a local sample video under a mobile camera or active ingestion preview.
   const activeVideoSrc = isMobileLive || isProcessingActive ? '' : localFile?.url || ''
@@ -76,7 +137,7 @@ export function CameraPlayer({
   const fileValidationError = fileErrorEntry.src === activeVideoSrc ? fileErrorEntry.message : ''
 
   useEffect(() => {
-    if (!isMobileLive || !selectedCamDbId) {
+    if (!isMobileLive || !selectedCamDbId || webrtcUnavailable) {
       return undefined
     }
     const shouldAttach =
@@ -123,7 +184,7 @@ export function CameraPlayer({
       session.stop()
       setViewerStatus({ connecting: false, live: false, framesAdvancing: false, error: '' })
     }
-  }, [isMobileLive, selectedCamDbId, serverStreamState, activeSessionId])
+  }, [isMobileLive, selectedCamDbId, serverStreamState, activeSessionId, webrtcUnavailable])
 
   const isLiveVerified =
     isMobileLive && serverStreamState === 'connected' && Boolean(viewerStatus.live && viewerStatus.framesAdvancing)
@@ -228,6 +289,9 @@ export function CameraPlayer({
     onSelectLocalFile(file)
   }
 
+  const displayFrame = isAnalysisEnabled ? preview.matchedFrame?.frame || null : preview.latestFrame
+  const displayAnalysis = isAnalysisEnabled ? preview.matchedFrame?.analysis || null : null
+
   return (
     <section
       ref={containerRef}
@@ -282,13 +346,13 @@ export function CameraPlayer({
               </span>
             )
           ) : isProcessingActive ? (
-            selectedCamera.source_mode === 'LIVE' && serverProcState === 'running' && preview.latestFrame ? (
+            selectedCamera.source_mode === 'LIVE' && serverProcState === 'running' && displayFrame ? (
               <span
                 data-testid={`panel-ingest-badge-${panelNumber}`}
                 className="inline-flex items-center gap-1 rounded bg-emerald-600 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-white"
               >
                 <span className="h-1.5 w-1.5 rounded-full bg-white animate-pulse" />
-                LIVE INGEST (NO OVERLAYS)
+                {isAnalysisEnabled ? 'LIVE INGEST • FACE ANALYSIS' : 'LIVE INGEST (NO OVERLAYS)'}
               </span>
             ) : (
               <span
@@ -298,9 +362,15 @@ export function CameraPlayer({
                 <Activity className="h-3 w-3" />
                 {serverProcState === 'reconnecting'
                   ? 'RECONNECTING'
-                  : selectedCamera.source_mode === 'RECORDED'
-                    ? 'RECORDED FRAMES (NO OVERLAYS)'
-                    : 'STARTING INGEST'}
+                  : serverProcState === 'waiting_for_source'
+                    ? 'WAITING FOR SOURCE'
+                    : selectedCamera.source_mode === 'RECORDED'
+                      ? isAnalysisEnabled
+                        ? 'RECORDED • FACE ANALYSIS'
+                        : 'RECORDED FRAMES (NO OVERLAYS)'
+                      : isAnalysisEnabled
+                        ? 'STARTING ANALYSIS'
+                        : 'STARTING INGEST'}
               </span>
             )
           ) : (
@@ -380,7 +450,7 @@ export function CameraPlayer({
       )}
 
       {/* Viewport */}
-      <div className="relative aspect-video bg-slate-950 flex items-center justify-center text-center">
+      <div className="relative aspect-video bg-slate-950 flex items-center justify-center text-center overflow-hidden">
         {isMobileLive ? (
           <>
             <video
@@ -400,21 +470,36 @@ export function CameraPlayer({
             {serverStreamState !== 'connected' && serverStreamState !== 'reconnecting' && (
               <div className="flex flex-col items-center gap-2 px-4 text-slate-400">
                 <Smartphone className="h-8 w-8 text-slate-500" />
-                <p className="text-sm font-medium text-slate-200">
-                  {serverStreamState === 'connecting'
-                    ? `${selectedCamera.camera_id} connecting...`
-                    : `${selectedCamera.camera_id} offline`}
-                </p>
-                <p className="text-xs text-slate-400">
-                  {serverStreamState === 'connecting'
-                    ? 'Waiting for phone camera frames to reach the server.'
-                    : 'Waiting for an assigned operator to start streaming from Mobile Camera.'}
-                </p>
+                {webrtcUnavailable ? (
+                  <>
+                    <p className="text-sm font-semibold text-amber-200">
+                      Mobile streaming is unavailable on this server
+                    </p>
+                    <p className="text-xs text-slate-400">
+                      WebRTC media dependencies are unavailable; CCTV and recorded cameras remain active.
+                    </p>
+                  </>
+                ) : (
+                  <>
+                    <p className="text-sm font-medium text-slate-200">
+                      {serverStreamState === 'connecting'
+                        ? `${selectedCamera.camera_id} connecting...`
+                        : `${selectedCamera.camera_id} offline`}
+                    </p>
+                    <p className="text-xs text-slate-400">
+                      {serverStreamState === 'connecting'
+                        ? 'Waiting for phone camera frames to reach the server.'
+                        : 'Waiting for an assigned operator to start streaming from Mobile Camera.'}
+                    </p>
+                  </>
+                )}
               </div>
             )}
-            {viewerStatus.error && (
+            {(viewerStatus.error || (webrtcUnavailable && serverStreamState === 'connected')) && (
               <div className="absolute inset-x-3 bottom-2 rounded bg-red-950/90 px-2.5 py-1 text-xs text-red-100">
-                {viewerStatus.error}
+                {webrtcUnavailable || /WEBRTC_UNAVAILABLE|unavailable on this server/i.test(viewerStatus.error)
+                  ? 'Mobile streaming is unavailable on this server'
+                  : viewerStatus.error}
               </div>
             )}
             {serverStreamState === 'reconnecting' && (
@@ -437,23 +522,22 @@ export function CameraPlayer({
             )}
           </>
         ) : isProcessingActive ? (
-          preview.latestFrame?.dataUrl ? (
+          displayFrame?.dataUrl ? (
             <>
-              <img
-                src={preview.latestFrame.dataUrl}
-                alt={`Ingested frame ${preview.latestFrame.seq} from ${selectedCamera.camera_id}`}
-                className="h-full w-full object-contain bg-black"
+              <FaceOverlayFrame
+                frame={displayFrame}
+                analysis={displayAnalysis}
+                greyed={serverProcState === 'reconnecting' || serverProcState === 'waiting_for_source'}
+                alt={`Ingested frame ${displayFrame.seq} from ${selectedCamera.camera_id}`}
               />
-              <div className="absolute bottom-2 left-2 rounded bg-slate-900/85 px-2.5 py-0.5 text-[11px] font-mono text-slate-100">
-                {preview.latestFrame.camera_code} • seq #{preview.latestFrame.seq} •{' '}
-                {preview.latestFrame.width}x{preview.latestFrame.height} •{' '}
-                {formatDateTime(preview.latestFrame.captured_at)}
-                {!preview.latestFrame.timestamp_known ? ' (unknown clock)' : ''}
-              </div>
-              {serverProcState === 'reconnecting' && (
+              {(serverProcState === 'reconnecting' || serverProcState === 'waiting_for_source') && (
                 <div className="absolute inset-x-0 top-2 mx-auto w-fit rounded bg-amber-950/90 px-3 py-1 text-xs font-semibold text-amber-200 flex items-center gap-1.5">
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  <span>{serverProc?.error_message || 'Reconnecting camera...'}</span>
+                  <span>
+                    {serverProcState === 'waiting_for_source'
+                      ? serverProc?.error_message || 'Waiting for source frames...'
+                      : `Stalled / Reconnecting: ${serverProc?.error_message || 'Reconnecting camera...'}`}
+                  </span>
                 </div>
               )}
             </>
@@ -462,11 +546,16 @@ export function CameraPlayer({
               <Loader2 className="h-7 w-7 animate-spin text-sky-400" />
               <p className="text-sm font-medium text-white">
                 {serverProcState === 'reconnecting'
-                  ? `${selectedCamera.camera_id} reconnecting...`
-                  : `${selectedCamera.camera_id} ingestion ${serverProcState}...`}
+                  ? `${selectedCamera.camera_id} stalled / reconnecting...`
+                  : serverProcState === 'waiting_for_source'
+                    ? `${selectedCamera.camera_id} waiting for source...`
+                    : `${selectedCamera.camera_id} ingestion ${serverProcState}...`}
               </p>
               <p className="text-xs text-slate-400">
-                {serverProc?.error_message || 'Waiting for sampled normalized frames over /ws/frames.'}
+                {serverProc?.error_message ||
+                  (isAnalysisEnabled
+                    ? 'Waiting for next analysed frame with synchronized overlays over /ws/frames.'
+                    : 'Waiting for sampled normalized frames over /ws/frames.')}
               </p>
             </div>
           )
@@ -534,6 +623,52 @@ export function CameraPlayer({
         )}
       </div>
 
+      {/* Recent Candidates Strip (shown only when real analysis / candidate records exist for this camera) */}
+      {(isAnalysisEnabled || recentDetections.length > 0) && selectedCamera && (
+        <>
+          {(() => {
+            const cov = liveAnalysis?.coverage
+            if (!cov || !liveAnalysis?.enabled) return null
+            const thr = Number(cov.warn_threshold ?? 0.5)
+            const hasSamples = (cov.rolling_60s_sampled ?? cov.sampled ?? 0) > 0
+            const activeRatio =
+              cov.rolling_60s_sampled > 0 ? Number(cov.rolling_60s_ratio ?? 0) : Number(cov.ratio ?? 0)
+            const showWarn =
+              Boolean(cov.low_coverage_warning) ||
+              (hasSamples && liveAnalysis.state === 'running' && activeRatio < thr)
+            if (!showWarn) return null
+            const covPct = Math.round(activeRatio * 100)
+            return (
+              <div
+                role="alert"
+                data-testid={`panel-low-coverage-warning-${panelNumber}`}
+                className="border-t border-amber-300 bg-amber-50 px-3.5 py-1.5 text-[11px] font-medium text-amber-900 flex items-center gap-1.5"
+              >
+                <AlertTriangle className="h-3.5 w-3.5 text-amber-700 shrink-0" />
+                <span>Analysis is skipping frames (coverage {covPct}%). Faces may be missed.</span>
+              </div>
+            )
+          })()}
+          <div
+            data-testid={`panel-recent-candidates-${panelNumber}`}
+            className="border-t border-slate-200 bg-white px-3.5 py-2 flex items-center gap-2 overflow-x-auto"
+          >
+          <span className="text-[11px] font-semibold text-slate-600 shrink-0">Recent candidates:</span>
+          {recentDetections.length === 0 ? (
+            <span className="text-[11px] text-slate-400">
+              No candidate events above threshold yet (unmatched faces are discarded).
+            </span>
+          ) : (
+            <div className="flex items-center gap-2">
+              {recentDetections.map((det) => (
+                <EvidenceCandidateChip key={det.id} item={det} />
+              ))}
+            </div>
+          )}
+        </div>
+        </>
+      )}
+
       {/* Transport Controls */}
       <div className="bg-slate-50 px-3.5 py-2 border-t border-slate-200 flex items-center justify-between gap-2">
         {isMobileLive ? (
@@ -545,7 +680,7 @@ export function CameraPlayer({
               : 'Live WebRTC mobile channel (idle)'}
           </div>
         ) : isProcessingActive ? (
-          <div className="flex items-center gap-2 text-xs text-slate-700 font-medium">
+          <div className="flex flex-wrap items-center gap-2 text-xs text-slate-700 font-medium">
             <button
               type="button"
               disabled={procBusy}
@@ -557,8 +692,14 @@ export function CameraPlayer({
               Stop Processing
             </button>
             <span>
-              Sampled: {serverProc?.frames_sampled ?? 0} • {Number(serverProc?.actual_fps || 0).toFixed(1)} fps
+              Sampled: {liveProc?.frames_sampled ?? 0} • {Number(liveProc?.actual_fps || 0).toFixed(1)} fps
             </span>
+            {liveAnalysis?.enabled && (
+              <span className="font-mono text-[11px] text-slate-600">
+                • Analysed: {liveAnalysis.counters?.frames_analyzed ?? 0} • Candidates:{' '}
+                {liveAnalysis.counters?.candidates_created ?? 0}
+              </span>
+            )}
           </div>
         ) : (
           <div className="flex items-center gap-1.5">

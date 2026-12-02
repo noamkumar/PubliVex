@@ -12,7 +12,7 @@ from typing import Any, Callable
 import numpy as np
 
 from ai_engine.feature_extraction.color import rgb_to_bgr
-from ai_engine.feature_extraction.pipeline import QualityThresholds, run_face_pipeline
+from ai_engine.feature_extraction.pipeline import QualityThresholds, run_face_pipeline, run_frame_analysis
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +37,9 @@ class FaceEngineConfig:
     job_timeout_seconds: float = 30.0
     max_pending_jobs: int = 4
     preload: bool = False
+    workers: int = 1
+    ort_intra_op_threads: int = 0
+    ort_inter_op_threads: int = 0
 
 
 class FakeFaceEngine:
@@ -173,6 +176,112 @@ class FakeFaceEngine:
             model_meta=meta,
         )
 
+    def analyze_frame(
+        self,
+        bgr_image: np.ndarray,
+        *,
+        det_size: int = 640,
+        max_faces: int = 20,
+    ) -> dict[str, Any]:
+        if not self.loaded:
+            self.load()
+
+        from ai_engine.face_detection.detector import DetectedFace
+
+        spec = self._handler(bgr_image) if self._handler is not None else {}
+        if "raise_error" in spec:
+            raise spec["raise_error"]
+
+        raw_faces = spec.get("faces")
+        if raw_faces is None:
+            h, w = bgr_image.shape[:2]
+            cx, cy = w / 2.0, h / 2.0
+            raw_faces = [
+                {
+                    "bbox": (cx - 70, cy - 70, cx + 70, cy + 70),
+                    "det_score": 0.92,
+                    "landmarks": [
+                        (cx - 24, cy - 20),
+                        (cx + 24, cy - 20),
+                        (cx, cy + 4),
+                        (cx - 20, cy + 32),
+                        (cx + 20, cy + 32),
+                    ],
+                }
+            ]
+
+        detected: list[DetectedFace] = []
+        vecs_by_key: dict[tuple[float, float, float, float], np.ndarray] = {}
+        default_dim = int(spec.get("dimension", self.dimension))
+        default_vec = spec.get("embedding")
+        for f in raw_faces:
+            x1, y1, x2, y2 = f["bbox"]
+            bw, bh = max(0.0, x2 - x1), max(0.0, y2 - y1)
+            bbox_t = (float(x1), float(y1), float(x2), float(y2))
+            detected.append(
+                DetectedFace(
+                    bbox=bbox_t,
+                    det_score=float(f["det_score"]),
+                    landmarks=[(float(px), float(py)) for px, py in f["landmarks"]],
+                    face_px=min(bw, bh),
+                    area=bw * bh,
+                )
+            )
+            f_vec = f.get("embedding", default_vec)
+            if f_vec is not None:
+                vecs_by_key[bbox_t] = np.asarray(f_vec, dtype=np.float32)
+
+        detected.sort(key=lambda item: item.area, reverse=True)
+
+        class _FakeDet:
+            @staticmethod
+            def detect(_img: np.ndarray, *, input_size: tuple[int, int] | None = None) -> list[DetectedFace]:
+                _ = input_size
+                return detected
+
+        class _FakeRec:
+            @staticmethod
+            def align_and_extract(img: np.ndarray, landmarks: list[tuple[float, float]]) -> tuple[np.ndarray, np.ndarray]:
+                import cv2
+
+                crop = cv2.resize(img, (112, 112), interpolation=cv2.INTER_AREA)
+                if vecs_by_key:
+                    # Match closest landmark centroid to bbox
+                    lx = sum(p[0] for p in landmarks) / max(len(landmarks), 1)
+                    ly = sum(p[1] for p in landmarks) / max(len(landmarks), 1)
+                    best_b = min(
+                        vecs_by_key.keys(),
+                        key=lambda b: ((b[0] + b[2]) / 2.0 - lx) ** 2 + ((b[1] + b[3]) / 2.0 - ly) ** 2,
+                    )
+                    return crop, vecs_by_key[best_b]
+                vec = np.zeros(default_dim, dtype=np.float32)
+                vec[0] = 0.8
+                vec[1] = 0.6
+                return crop, vec
+
+        meta = {
+            "model_name": spec.get("model_name", self.model_name),
+            "model_version": spec.get("model_version", self.model_version),
+            "dimension": default_dim,
+            "detector_name": spec.get("detector_name", self.detector_name),
+            "detector_version": spec.get("detector_version", self.detector_version),
+            "device": "cpu",
+            "providers_in_use": ["CPUExecutionProvider"],
+        }
+        out = run_frame_analysis(
+            bgr_image=bgr_image,
+            detector=_FakeDet(),
+            recognizer=_FakeRec(),
+            model_meta=meta,
+            det_size=det_size,
+            max_faces=max_faces,
+        )
+        if spec.get("alignment_spec") is not None:
+            out["engine"]["alignment_spec"] = spec["alignment_spec"]
+        if spec.get("embedding_normalization") is not None:
+            out["engine"]["embedding_normalization"] = spec["embedding_normalization"]
+        return out
+
 
 def _select_providers(device: str, available: list[str]) -> tuple[list[str], str, int]:
     mode = (device or "auto").lower()
@@ -203,12 +312,23 @@ def _load_real_models(cfg: FaceEngineConfig) -> tuple[Any, Any, dict[str, Any]]:
     direct_dir = model_dir / cfg.model_name
     load_target = str(direct_dir) if direct_dir.is_dir() else cfg.model_name
 
-    app = FaceAnalysis(
-        name=load_target,
-        root=str(model_dir),
-        allowed_modules=["detection", "recognition"],
-        providers=providers,
-    )
+    intra_threads = max(0, int(getattr(cfg, "ort_intra_op_threads", 0) or 0))
+    inter_threads = max(0, int(getattr(cfg, "ort_inter_op_threads", 0) or 0))
+    face_kwargs: dict[str, Any] = {
+        "name": load_target,
+        "root": str(model_dir),
+        "allowed_modules": ["detection", "recognition"],
+        "providers": providers,
+    }
+    if intra_threads > 0 or inter_threads > 0:
+        sess_options = ort.SessionOptions()
+        if intra_threads > 0:
+            sess_options.intra_op_num_threads = intra_threads
+        if inter_threads > 0:
+            sess_options.inter_op_num_threads = inter_threads
+        face_kwargs["sess_options"] = sess_options
+
+    app = FaceAnalysis(**face_kwargs)
     det_floor = min(0.40, max(0.15, cfg.min_det_score * 0.5))
     app.prepare(ctx_id=ctx_id, det_thresh=det_floor, det_size=(cfg.det_size, cfg.det_size))
 
@@ -234,6 +354,8 @@ def _load_real_models(cfg: FaceEngineConfig) -> tuple[Any, Any, dict[str, Any]]:
         "detector_version": detector.detector_version,
         "device": actual_device,
         "providers_in_use": providers_in_use,
+        "ort_intra_op_threads": intra_threads,
+        "ort_inter_op_threads": inter_threads,
         "last_error": None,
     }
     return detector, recognizer, meta
@@ -280,6 +402,18 @@ def _worker_main(conn: Any, cfg_dict: dict[str, Any]) -> None:
                         model_meta={k: v for k, v in status_meta.items() if k != "last_error" and k != "state"},
                     )
                     conn.send({"ok": True, "status": status_meta, "result": result})
+                elif cmd == "analyze_frame":
+                    status_meta = _ensure_loaded()
+                    bgr = np.frombuffer(req["bgr_bytes"], dtype=np.uint8).reshape(req["shape"])
+                    result = run_frame_analysis(
+                        bgr_image=bgr,
+                        detector=detector,
+                        recognizer=recognizer,
+                        model_meta={k: v for k, v in status_meta.items() if k != "last_error" and k != "state"},
+                        det_size=req.get("det_size"),
+                        max_faces=int(req.get("max_faces") or 20),
+                    )
+                    conn.send({"ok": True, "status": status_meta, "result": result})
                 else:
                     conn.send({"ok": False, "code": "ENGINE_ERROR", "message": f"Unknown worker command: {cmd}"})
             except Exception as exc:
@@ -314,10 +448,14 @@ class FaceEngineClient:
         self._worker_target = worker_target or _worker_main
         self._ctx = multiprocessing.get_context("spawn")
 
-        self._proc: Any = None
-        self._conn: Any = None
+        self._worker_count = max(1, int(getattr(self.config, "workers", 1) or 1))
+        self._slots: list[dict[str, Any]] = [
+            {"proc": None, "conn": None, "lock": threading.Lock()}
+            for _ in range(self._worker_count)
+        ]
+        self._rr_lock = threading.Lock()
+        self._rr_index = 0
         self._counter_lock = threading.Lock()
-        self._exec_lock = threading.Lock()
         self._pending_jobs = 0
 
         self._state = "not_loaded"
@@ -330,7 +468,25 @@ class FaceEngineClient:
             "detector_version": None,
             "device": self.config.device,
             "providers_in_use": [],
+            "ort_intra_op_threads": int(self.config.ort_intra_op_threads),
+            "ort_inter_op_threads": int(self.config.ort_inter_op_threads),
         }
+
+    @property
+    def _proc(self) -> Any:
+        return self._slots[0]["proc"]
+
+    @_proc.setter
+    def _proc(self, value: Any) -> None:
+        self._slots[0]["proc"] = value
+
+    @property
+    def _conn(self) -> Any:
+        return self._slots[0]["conn"]
+
+    @_conn.setter
+    def _conn(self, value: Any) -> None:
+        self._slots[0]["conn"] = value
 
     def status(self) -> dict[str, Any]:
         return {
@@ -343,6 +499,9 @@ class FaceEngineClient:
             "device": self._meta.get("device"),
             "providers_in_use": list(self._meta.get("providers_in_use") or []),
             "preload": self.config.preload,
+            "workers": self._worker_count,
+            "ort_intra_op_threads": int(self._meta.get("ort_intra_op_threads", self.config.ort_intra_op_threads)),
+            "ort_inter_op_threads": int(self._meta.get("ort_inter_op_threads", self.config.ort_inter_op_threads)),
             "last_error": self._last_error,
         }
 
@@ -352,10 +511,19 @@ class FaceEngineClient:
             self.warmup()
 
     def close(self) -> None:
-        with self._exec_lock:
-            self._terminate_worker()
+        for slot in self._slots:
+            with slot["lock"]:
+                self._terminate_slot(slot)
 
-    def _spawn_worker(self) -> None:
+    def _next_slot(self) -> dict[str, Any]:
+        if len(self._slots) == 1:
+            return self._slots[0]
+        with self._rr_lock:
+            slot = self._slots[self._rr_index % len(self._slots)]
+            self._rr_index += 1
+            return slot
+
+    def _spawn_slot(self, slot: dict[str, Any]) -> None:
         parent_conn, child_conn = self._ctx.Pipe(duplex=True)
         cfg_dict = {
             "model_name": self.config.model_name,
@@ -366,17 +534,20 @@ class FaceEngineClient:
             "job_timeout_seconds": self.config.job_timeout_seconds,
             "max_pending_jobs": self.config.max_pending_jobs,
             "preload": self.config.preload,
+            "workers": self._worker_count,
+            "ort_intra_op_threads": int(self.config.ort_intra_op_threads),
+            "ort_inter_op_threads": int(self.config.ort_inter_op_threads),
         }
         proc = self._ctx.Process(target=self._worker_target, args=(child_conn, cfg_dict), daemon=True)
         proc.start()
         child_conn.close()
-        self._proc = proc
-        self._conn = parent_conn
+        slot["proc"] = proc
+        slot["conn"] = parent_conn
 
-    def _terminate_worker(self, *, force: bool = False) -> None:
-        conn, proc = self._conn, self._proc
-        self._conn = None
-        self._proc = None
+    def _terminate_slot(self, slot: dict[str, Any], *, force: bool = False) -> None:
+        conn, proc = slot["conn"], slot["proc"]
+        slot["conn"] = None
+        slot["proc"] = None
 
         if conn is not None:
             if not force and proc is not None and proc.is_alive():
@@ -401,7 +572,10 @@ class FaceEngineClient:
             except Exception:
                 pass
 
-    def _run_with_limits(self, runner: Callable[[], dict[str, Any]]) -> dict[str, Any]:
+    def _terminate_worker(self, *, force: bool = False) -> None:
+        self._terminate_slot(self._slots[0], force=force)
+
+    def _run_with_limits(self, runner: Callable[[dict[str, Any]], dict[str, Any]], *, slot: dict[str, Any] | None = None) -> dict[str, Any]:
         with self._counter_lock:
             if self._pending_jobs >= self.config.max_pending_jobs:
                 raise FaceEngineError(
@@ -411,34 +585,36 @@ class FaceEngineClient:
                 )
             self._pending_jobs += 1
 
+        chosen = slot or self._next_slot()
         try:
-            with self._exec_lock:
-                return runner()
+            with chosen["lock"]:
+                return runner(chosen)
         finally:
             with self._counter_lock:
                 self._pending_jobs -= 1
 
-    def _send_ipc(self, payload: dict[str, Any]) -> dict[str, Any]:
+    def _send_ipc(self, payload: dict[str, Any], slot: dict[str, Any] | None = None) -> dict[str, Any]:
+        target = slot or self._slots[0]
         for attempt in range(2):
-            if self._proc is None or not self._proc.is_alive() or self._conn is None:
-                self._terminate_worker(force=True)
-                self._spawn_worker()
+            if target["proc"] is None or not target["proc"].is_alive() or target["conn"] is None:
+                self._terminate_slot(target, force=True)
+                self._spawn_slot(target)
 
             if self._state in {"not_loaded", "error"}:
                 self._state = "loading"
 
             try:
-                self._conn.send(payload)
-                if not self._conn.poll(self.config.job_timeout_seconds):
-                    self._terminate_worker(force=True)
+                target["conn"].send(payload)
+                if not target["conn"].poll(self.config.job_timeout_seconds):
+                    self._terminate_slot(target, force=True)
                     self._state = "error"
                     self._last_error = f"Face engine job timed out after {self.config.job_timeout_seconds:.0f}s."
                     raise FaceEngineError("ENGINE_TIMEOUT", self._last_error, http_status=504)
-                resp = self._conn.recv()
+                resp = target["conn"].recv()
             except FaceEngineError:
                 raise
             except (EOFError, BrokenPipeError, OSError) as exc:
-                self._terminate_worker(force=True)
+                self._terminate_slot(target, force=True)
                 if attempt == 0:
                     logger.warning("Face engine worker crashed (%s); recreating once and retrying.", type(exc).__name__)
                     continue
@@ -468,6 +644,8 @@ class FaceEngineClient:
                     "detector_version": status_meta.get("detector_version"),
                     "device": status_meta.get("device"),
                     "providers_in_use": status_meta.get("providers_in_use") or [],
+                    "ort_intra_op_threads": int(status_meta.get("ort_intra_op_threads", self.config.ort_intra_op_threads)),
+                    "ort_inter_op_threads": int(status_meta.get("ort_inter_op_threads", self.config.ort_inter_op_threads)),
                 }
             )
             return resp
@@ -476,7 +654,7 @@ class FaceEngineClient:
 
     def warmup(self) -> dict[str, Any]:
         if self._testing_fake is not None:
-            def _fake_warm() -> dict[str, Any]:
+            def _fake_warm(_slot: dict[str, Any]) -> dict[str, Any]:
                 if os.environ.get("TESTING") != "1":
                     raise RuntimeError("FakeFaceEngine disabled outside TESTING=1.")
                 self._state = "loading"
@@ -495,16 +673,17 @@ class FaceEngineClient:
                 self._meta.update(meta)
                 return self.status()
 
-            return self._run_with_limits(_fake_warm)
+            return self._run_with_limits(_fake_warm, slot=self._slots[0])
 
-        self._run_with_limits(lambda: self._send_ipc({"cmd": "warmup"}))
+        for slot in self._slots:
+            self._run_with_limits(lambda sl: self._send_ipc({"cmd": "warmup"}, slot=sl), slot=slot)
         return self.status()
 
     def analyze_rgb(self, rgb_image: np.ndarray, thresholds: QualityThresholds) -> dict[str, Any]:
         bgr_image = rgb_to_bgr(rgb_image)
 
         if self._testing_fake is not None:
-            def _fake_run() -> dict[str, Any]:
+            def _fake_run(_slot: dict[str, Any]) -> dict[str, Any]:
                 if os.environ.get("TESTING") != "1":
                     raise RuntimeError("FakeFaceEngine disabled outside TESTING=1.")
                 if not self._testing_fake.loaded:
@@ -525,7 +704,7 @@ class FaceEngineClient:
             return self._run_with_limits(_fake_run)
 
         resp = self._run_with_limits(
-            lambda: self._send_ipc(
+            lambda sl: self._send_ipc(
                 {
                     "cmd": "analyze",
                     "bgr_bytes": bgr_image.tobytes(),
@@ -539,7 +718,57 @@ class FaceEngineClient:
                         "brightness_max": thresholds.brightness_max,
                         "max_yaw_ratio": thresholds.max_yaw_ratio,
                     },
-                }
+                },
+                slot=sl,
+            )
+        )
+        return resp["result"]
+
+    def analyze_frame(
+        self,
+        bgr_image: np.ndarray,
+        *,
+        det_size: int | None = None,
+        max_faces: int = 20,
+    ) -> dict[str, Any]:
+        if not isinstance(bgr_image, np.ndarray) or bgr_image.ndim != 3 or bgr_image.shape[2] != 3:
+            raise ValueError("analyze_frame requires an (H, W, 3) uint8 BGR numpy array.")
+        frame_u8 = np.ascontiguousarray(bgr_image, dtype=np.uint8)
+        eff_det_size = int(det_size or self.config.det_size)
+
+        if self._testing_fake is not None:
+            def _fake_frame(_slot: dict[str, Any]) -> dict[str, Any]:
+                if os.environ.get("TESTING") != "1":
+                    raise RuntimeError("FakeFaceEngine disabled outside TESTING=1.")
+                if not self._testing_fake.loaded:
+                    self._state = "loading"
+                    try:
+                        meta = self._testing_fake.load()
+                    except FaceEngineError as exc:
+                        self._state = "error"
+                        self._last_error = exc.message
+                        raise
+                    self._meta.update(meta)
+                result = self._testing_fake.analyze_frame(
+                    frame_u8, det_size=eff_det_size, max_faces=max_faces
+                )
+                self._state = "ready"
+                self._last_error = None
+                self._meta.update(result["engine"])
+                return result
+
+            return self._run_with_limits(_fake_frame)
+
+        resp = self._run_with_limits(
+            lambda sl: self._send_ipc(
+                {
+                    "cmd": "analyze_frame",
+                    "bgr_bytes": frame_u8.tobytes(),
+                    "shape": tuple(frame_u8.shape),
+                    "det_size": eff_det_size,
+                    "max_faces": int(max_faces),
+                },
+                slot=sl,
             )
         )
         return resp["result"]

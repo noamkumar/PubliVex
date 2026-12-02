@@ -4,6 +4,8 @@ from camera_engine.mobile.gateway import (
     MobileGatewayConfig,
     MobileStreamManager,
     StreamEvent,
+    check_webrtc_available,
+    sanitize_webrtc_error,
 )
 from camera_engine.mobile.sdp_validation import SdpValidationError, ValidatedSdpInfo, validate_sdp_offer
 from camera_engine.mobile.stats import SlidingWindowStats
@@ -18,5 +20,7 @@ __all__ = [
     "SlidingWindowStats",
     "StreamEvent",
     "ValidatedSdpInfo",
+    "check_webrtc_available",
+    "sanitize_webrtc_error",
     "validate_sdp_offer",
 ]

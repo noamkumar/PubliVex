@@ -184,8 +184,17 @@ def run_cctv_live_ingestion(
     sample_interval = 1.0 / float(sample_fps)
     reconnect_deadline: float | None = None
     backoff = 1.0
+    last_hb_mono = time.monotonic()
+
+    def _maybe_heartbeat() -> None:
+        nonlocal last_hb_mono
+        now_m = time.monotonic()
+        if (now_m - last_hb_mono) >= 1.0:
+            last_hb_mono = now_m
+            emit({"event": "heartbeat", "camera_id": camera_id, "session_id": session_id})
 
     while not _poll_stop(0.0):
+        _maybe_heartbeat()
         auth_url, res_code, res_msg = _resolve_target_url()
         if auth_url is None:
             now = time.monotonic()
@@ -211,14 +220,15 @@ def run_cctv_live_ingestion(
                     "camera_id": camera_id,
                     "session_id": session_id,
                     "status": "reconnecting",
-                    "camera_status": "reconnecting",
+                    "camera_status": "offline",
                     "reconnect_count": reconnect_count,
-                    "message": res_msg or "Reconnecting to camera...",
+                    "message": "Reconnecting",
                 }
             )
             sleep_until = min(reconnect_deadline, time.monotonic() + backoff)
             while not stop_requested and time.monotonic() < sleep_until:
                 _poll_stop(min(0.05, sleep_until - time.monotonic()))
+                _maybe_heartbeat()
             backoff = min(10.0, backoff * 2.0)
             continue
 
@@ -267,14 +277,15 @@ def run_cctv_live_ingestion(
                     "camera_id": camera_id,
                     "session_id": session_id,
                     "status": "reconnecting",
-                    "camera_status": "reconnecting",
+                    "camera_status": "offline",
                     "reconnect_count": reconnect_count,
-                    "message": msg,
+                    "message": "Reconnecting",
                 }
             )
             sleep_until = min(reconnect_deadline, time.monotonic() + backoff)
             while not stop_requested and time.monotonic() < sleep_until:
                 _poll_stop(min(0.05, sleep_until - time.monotonic()))
+                _maybe_heartbeat()
             backoff = min(10.0, backoff * 2.0)
             continue
 
@@ -399,14 +410,15 @@ def run_cctv_live_ingestion(
                 "camera_id": camera_id,
                 "session_id": session_id,
                 "status": "reconnecting",
-                "camera_status": "reconnecting",
+                "camera_status": "offline",
                 "reconnect_count": reconnect_count,
-                "message": safe_msg,
+                "message": "Reconnecting",
             }
         )
         sleep_until = min(reconnect_deadline, time.monotonic() + backoff)
         while not stop_requested and time.monotonic() < sleep_until:
             _poll_stop(min(0.05, sleep_until - time.monotonic()))
+            _maybe_heartbeat()
         backoff = min(10.0, backoff * 2.0)
 
     emit(

@@ -10,6 +10,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
+from app.database.backend import write_with_retry as run_with_sqlite_retry
 from app.database.base import to_utc_iso, utc_now
 from app.errors import AppError
 from app.models.camera import Camera
@@ -267,15 +268,18 @@ def record_signaling_rejection(
     reason: str,
 ) -> None:
     """Audit signaling rejection using code/reason only (never SDP, JWT, or WS tickets)."""
-    record_audit_log(
-        db,
-        user_id=user_id,
-        action="SIGNALING_REJECTED",
-        entity_type="camera" if camera_id is not None else "signaling",
-        entity_id=camera_id,
-        details={"code": code, "reason": reason},
-    )
-    db.commit()
+    def _write(session: Session) -> None:
+        record_audit_log(
+            session,
+            user_id=user_id,
+            action="SIGNALING_REJECTED",
+            entity_type="camera" if camera_id is not None else "signaling",
+            entity_id=camera_id,
+            details={"code": code, "reason": reason},
+        )
+        session.flush()
+
+    run_with_sqlite_retry(db, _write, immediate=True)
 
 
 def record_ws_ticket_issued(
@@ -286,15 +290,18 @@ def record_ws_ticket_issued(
     session_id: str | None,
 ) -> None:
     """Audit WS ticket issuance using purpose and session_id only (never ticket secret)."""
-    record_audit_log(
-        db,
-        user_id=user_id,
-        action="WS_TICKET_ISSUED",
-        entity_type="ws_ticket",
-        entity_id=session_id or purpose,
-        details={"purpose": purpose, "session_id": session_id},
-    )
-    db.commit()
+    def _write(session: Session) -> None:
+        record_audit_log(
+            session,
+            user_id=user_id,
+            action="WS_TICKET_ISSUED",
+            entity_type="ws_ticket",
+            entity_id=session_id or purpose,
+            details={"purpose": purpose, "session_id": session_id},
+        )
+        session.flush()
+
+    run_with_sqlite_retry(db, _write, immediate=True)
 
 
 def persist_gateway_event_sync(
@@ -302,7 +309,7 @@ def persist_gateway_event_sync(
     event: StreamEvent,
 ) -> None:
     """Persist stream lifecycle transitions and camera status cleanly in a short transaction."""
-    with session_factory() as db:
+    def _tx(db: Session) -> None:
         cam = db.scalar(select(Camera).where(Camera.id == event.camera_id))
         sess = db.scalar(select(StreamSession).where(StreamSession.id == event.session_id))
         now = utc_now()
@@ -342,7 +349,7 @@ def persist_gateway_event_sync(
                 entity_id=cam.camera_code if cam else str(event.camera_id),
                 details={"session_id": event.session_id, "facing_mode": facing_mode},
             )
-            db.commit()
+            db.flush()
             return
 
         if event.event_type == "resumed":
@@ -363,7 +370,7 @@ def persist_gateway_event_sync(
                 entity_id=cam.camera_code if cam else str(event.camera_id),
                 details={"session_id": event.session_id, "reconnect_count": reconnect_count},
             )
-            db.commit()
+            db.flush()
             return
 
         if event.event_type == "state_changed":
@@ -389,8 +396,8 @@ def persist_gateway_event_sync(
                     cam.last_tested_at = now
                     cam.last_test_message = f"Mobile stream live ({summary.get('fps', 0.0)} fps)"
                 elif event.state == "reconnecting":
-                    cam.status = "reconnecting"
-                    cam.last_test_message = f"Mobile stream interrupted ({event.reason or 'reconnecting'})"
+                    cam.status = "offline"
+                    cam.last_test_message = "Reconnecting"
                 cam.updated_at = now
 
             if event.state == "connected" and first_connect:
@@ -411,7 +418,7 @@ def persist_gateway_event_sync(
                     entity_id=cam.camera_code if cam else str(event.camera_id),
                     details={"session_id": event.session_id, "reason": event.reason},
                 )
-            db.commit()
+            db.flush()
             return
 
         if event.event_type == "session_ended":
@@ -449,50 +456,56 @@ def persist_gateway_event_sync(
                     "reconnect_count": reconnect_count,
                 },
             )
-            db.commit()
+            db.flush()
+
+    with session_factory() as db:
+        run_with_sqlite_retry(db, _tx, immediate=True)
 
 
 def reconcile_stale_streams_sync(db: Session, *, reason: str = "server_restart") -> int:
     """Close any stale active stream sessions and reset mobile camera statuses on startup/shutdown."""
-    now = utc_now()
-    stale_sessions = list(
-        db.scalars(
-            select(StreamSession).where(
-                StreamSession.status.in_(["connecting", "connected", "reconnecting"])
-            )
-        ).all()
-    )
-    for sess in stale_sessions:
-        sess.status = "ended"
-        sess.ended_at = now
-        sess.end_reason = reason
-
-    stale_cameras = list(
-        db.scalars(
-            select(Camera).where(
-                Camera.source_type == "MOBILE",
-                Camera.source_mode == "LIVE",
-                Camera.status.in_(["online", "connecting", "reconnecting"]),
-            )
-        ).all()
-    )
-    for cam in stale_cameras:
-        cam.status = "disabled" if not cam.is_enabled else "offline"
-        cam.last_test_message = f"Mobile stream reset ({reason})"
-        cam.updated_at = now
-
-    if stale_sessions or stale_cameras:
-        record_audit_log(
-            db,
-            user_id=None,
-            action="MOBILE_STREAMS_RECONCILED",
-            entity_type="system",
-            entity_id="mobile_gateway",
-            details={
-                "reason": reason,
-                "ended_sessions": len(stale_sessions),
-                "reset_cameras": len(stale_cameras),
-            },
+    def _tx(session: Session) -> int:
+        now = utc_now()
+        stale_sessions = list(
+            session.scalars(
+                select(StreamSession).where(
+                    StreamSession.status.in_(["connecting", "connected", "reconnecting"])
+                )
+            ).all()
         )
-        db.commit()
-    return len(stale_sessions)
+        for sess in stale_sessions:
+            sess.status = "ended"
+            sess.ended_at = now
+            sess.end_reason = reason
+
+        stale_cameras = list(
+            session.scalars(
+                select(Camera).where(
+                    Camera.source_type == "MOBILE",
+                    Camera.source_mode == "LIVE",
+                    Camera.status.in_(["online", "connecting", "reconnecting"]),
+                )
+            ).all()
+        )
+        for cam in stale_cameras:
+            cam.status = "disabled" if not cam.is_enabled else "offline"
+            cam.last_test_message = f"Mobile stream reset ({reason})"
+            cam.updated_at = now
+
+        if stale_sessions or stale_cameras:
+            record_audit_log(
+                session,
+                user_id=None,
+                action="MOBILE_STREAMS_RECONCILED",
+                entity_type="system",
+                entity_id="mobile_gateway",
+                details={
+                    "reason": reason,
+                    "ended_sessions": len(stale_sessions),
+                    "reset_cameras": len(stale_cameras),
+                },
+            )
+        session.flush()
+        return len(stale_sessions)
+
+    return run_with_sqlite_retry(db, _tx, immediate=True)

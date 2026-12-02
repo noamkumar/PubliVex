@@ -6,7 +6,7 @@ export function StreamStatusBadge({ camera }) {
   const processing = camera.processing
   const effectiveStatus = camera.status
   const isProcActive = Boolean(
-    processing && ['starting', 'running', 'reconnecting'].includes(processing.state),
+    processing && ['starting', 'running', 'reconnecting', 'waiting_for_source'].includes(processing.state),
   )
 
   return (

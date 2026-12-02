@@ -45,7 +45,7 @@ export function Sidebar({ mobileOpen = false, onClose }) {
           </div>
           <div>
             <p className="text-base font-bold tracking-tight text-white">PubliVex</p>
-            <p className="text-[11px] font-medium text-amber-400 uppercase tracking-wider">Phase 5 Active</p>
+            <p className="text-[11px] font-medium text-amber-400 uppercase tracking-wider">Phase 8 Active</p>
           </div>
         </div>
         {onClose && (
@@ -85,9 +85,10 @@ export function Sidebar({ mobileOpen = false, onClose }) {
       </nav>
 
       <div className="border-t border-slate-800 px-4 py-3 text-xs text-slate-400">
-        <p className="font-semibold text-slate-300">Phase 5 Scope</p>
+        <p className="font-semibold text-slate-300">Phase 8 Scope</p>
         <p className="mt-0.5 leading-relaxed">
-          Camera registry, mobile streaming, face enrollment and video ingestion are active. Matching and alerts are still DEMO.
+          Camera registry, mobile streaming, face enrollment, video ingestion, face matching, within-camera tracking,
+          sighting timeline and persistent SQLite storage/retention are active. Alerts and reports are still DEMO.
         </p>
       </div>
     </div>

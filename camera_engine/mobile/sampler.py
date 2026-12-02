@@ -32,6 +32,7 @@ class MobileSlotSampler:
         gateway: MobileStreamManager,
         frame_bus: FrameBus,
         on_status: Callable[[dict[str, Any]], Awaitable[None]],
+        on_frame_sampled: Callable[[int, float], None] | None = None,
     ) -> None:
         self.camera_id = camera_id
         self.camera_code = camera_code
@@ -41,6 +42,7 @@ class MobileSlotSampler:
         self._gateway = gateway
         self._frame_bus = frame_bus
         self._on_status = on_status
+        self._on_frame_sampled = on_frame_sampled
 
         self._stop_event = asyncio.Event()
         self._task: asyncio.Task[Any] | None = None
@@ -70,18 +72,9 @@ class MobileSlotSampler:
 
     async def _run_loop(self) -> None:
         interval = 1.0 / max(0.2, self.sample_fps)
+        last_slot_obj: Any = None
         last_slot_seq = 0
-        last_state: str | None = None
-
-        await self._on_status(
-            {
-                "event": "status",
-                "camera_id": self.camera_id,
-                "session_id": self.session_id,
-                "status": "running",
-                "message": "Mobile live slot sampler started",
-            }
-        )
+        last_reported_state: str | None = None
 
         try:
             while not self._stop_event.is_set():
@@ -90,36 +83,60 @@ class MobileSlotSampler:
                 slot = self._gateway.get_frame_slot(self.camera_id)
 
                 if sess_info is None or slot is None:
-                    self._end_reason = "mobile_stream_ended"
-                    await self._on_status(
-                        {
-                            "event": "stopped",
-                            "camera_id": self.camera_id,
-                            "session_id": self.session_id,
-                            "reason": "mobile_stream_ended",
-                            "frames_decoded": self.frames_decoded,
-                            "frames_sampled": self.frames_sampled,
-                            "timestamp_anomalies": 0,
-                        }
-                    )
-                    return
+                    last_slot_obj = None
+                    last_slot_seq = 0
+                    if last_reported_state != "waiting_for_source":
+                        last_reported_state = "waiting_for_source"
+                        await self._on_status(
+                            {
+                                "event": "status",
+                                "camera_id": self.camera_id,
+                                "session_id": self.session_id,
+                                "status": "waiting_for_source",
+                                "message": "Waiting for mobile camera publisher...",
+                            }
+                        )
+                    try:
+                        await asyncio.wait_for(self._stop_event.wait(), timeout=min(0.2, interval))
+                    except asyncio.TimeoutError:
+                        pass
+                    continue
+
+                if slot is not last_slot_obj:
+                    last_slot_obj = slot
+                    last_slot_seq = 0
 
                 gw_state = sess_info.get("state")
                 self.frames_decoded = int(sess_info.get("frames_received") or self.frames_decoded)
 
-                if gw_state != last_state:
-                    last_state = gw_state
-                    if gw_state == "reconnecting":
+                if gw_state == "reconnecting":
+                    if last_reported_state != "reconnecting":
+                        last_reported_state = "reconnecting"
                         await self._on_status(
                             {
                                 "event": "status",
                                 "camera_id": self.camera_id,
                                 "session_id": self.session_id,
                                 "status": "reconnecting",
-                                "message": "Mobile publisher reconnecting...",
+                                "camera_status": "offline",
+                                "message": "Reconnecting",
                             }
                         )
-                    elif gw_state == "connected":
+                elif gw_state == "connecting":
+                    if last_reported_state != "waiting_for_source":
+                        last_reported_state = "waiting_for_source"
+                        await self._on_status(
+                            {
+                                "event": "status",
+                                "camera_id": self.camera_id,
+                                "session_id": self.session_id,
+                                "status": "waiting_for_source",
+                                "message": "Waiting for mobile camera frames...",
+                            }
+                        )
+                elif gw_state == "connected":
+                    if last_reported_state != "running":
+                        last_reported_state = "running"
                         await self._on_status(
                             {
                                 "event": "status",
@@ -138,6 +155,9 @@ class MobileSlotSampler:
                         normalize_bgr_frame, bgr_raw, max_side=self.max_frame_side
                     )
                     self.frames_sampled += 1
+                    sample_mono = time.monotonic()
+                    if self._on_frame_sampled is not None:
+                        self._on_frame_sampled(self.frames_sampled, sample_mono)
                     pkt = FramePacket(
                         camera_id=self.camera_id,
                         camera_code=self.camera_code,
@@ -156,6 +176,7 @@ class MobileSlotSampler:
                         timestamp_source="server_receive",
                         read_at=snap.captured_at_utc,
                         received_at=utc_now(),
+                        sampled_mono=sample_mono,
                     )
                     await self._frame_bus.publish(pkt)
 

@@ -14,6 +14,8 @@ vi.mock('../services/api', async (importOriginal) => {
     getSystemHealth: vi.fn(),
     warmupEngine: vi.fn(),
     getPersons: vi.fn(),
+    getMatchingSettings: vi.fn(),
+    getDetectionReviewStats: vi.fn(),
   }
 })
 
@@ -25,6 +27,35 @@ describe('Authentication, Login Validation, and Role Route Access (Phase 4)', ()
     api.getCameras.mockResolvedValue([])
     api.getFacilities.mockResolvedValue([])
     api.getPersons.mockResolvedValue({ items: [], total: 0, page: 1, page_size: 1 })
+    api.getMatchingSettings.mockResolvedValue({
+      settings: {
+        match_threshold: 0.55,
+        ambiguity_margin: 0.05,
+        uncertain_margin: 0.05,
+        probe_min_det_score: 0.6,
+        probe_min_face_px: 50,
+        dedup_window_seconds: 30,
+        settings_version: 1,
+        updated_by: 'admin',
+        updated_at: null,
+      },
+      calibration: {
+        calibrated: false,
+        recorded_at: null,
+        genuine_comparisons: 0,
+        impostor_comparisons: 0,
+        zero_fa_threshold: null,
+        eer_threshold: null,
+        far_95_upper_bound: null,
+        note: 'NOT CALIBRATED',
+      },
+    })
+    api.getDetectionReviewStats.mockResolvedValue({
+      bands: [],
+      total_reviewed: 0,
+      since: null,
+      note: 'Small numbers are not statistically meaningful.',
+    })
     const readyEngine = {
       state: 'ready',
       model_name: 'buffalo_l/w600k_r50',
@@ -70,7 +101,7 @@ describe('Authentication, Login Validation, and Role Route Access (Phase 4)', ()
 
     expect(
       screen.getByText(
-        'Camera registry, mobile streaming, face enrollment and video ingestion are real (Phases 2-5). Detection, alerts, tracking and reports are still DEMO data.',
+        'Camera registry, mobile streaming, face enrollment, video ingestion, face matching, within-camera tracking, sighting timeline and SQLite/storage retention & erasure are real (Phases 2-8). Alerts and reports are still DEMO data. Matches are candidates that need human review.',
       ),
     ).toBeInTheDocument()
     expect(screen.queryByText(/DEMO Credentials/i)).not.toBeInTheDocument()

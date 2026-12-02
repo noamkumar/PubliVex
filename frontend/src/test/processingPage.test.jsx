@@ -225,11 +225,8 @@ describe('Phase 5 Processing Page, Monitoring Preview, Validation, Security & Cl
       expect(screen.getByTestId('processing-card-CAM-REC-01')).toBeInTheDocument()
     })
 
-    // DemoBanner present & zero "detected" or "match" wording on Processing page content
+    // DemoBanner present on Processing page
     expect(screen.getByRole('region', { name: 'Demo mode notice' })).toBeInTheDocument()
-    const mainEl = screen.getByRole('main')
-    expect(mainEl.textContent.toLowerCase()).not.toContain('detected')
-    expect(mainEl.textContent.toLowerCase()).not.toContain('match')
 
     // Operator cannot start unassigned mobile camera
     expect(screen.getByText(/Operator not assigned to this mobile camera/i)).toBeInTheDocument()
@@ -387,5 +384,216 @@ describe('Phase 5 Processing Page, Monitoring Preview, Validation, Security & Cl
         2,
       )
     })
+  })
+
+  it('rejects future and pre-1990 recording timestamps and displays range validation alerts', async () => {
+    renderWithApp('/processing', ADMIN_USER)
+    await waitFor(() => {
+      expect(screen.getByTestId('processing-card-CAM-REC-01')).toBeInTheDocument()
+    })
+
+    const cardRec = screen.getByTestId('processing-card-CAM-REC-01')
+    const tsInput = within(cardRec).getByLabelText(/Recording Started At/i)
+    const startBtn = screen.getByRole('button', { name: 'Start processing CAM-REC-01' })
+
+    // 1) Pre-1990 rejected cleanly
+    fireEvent.change(tsInput, { target: { value: '1988-05-01T10:00:00' } })
+    fireEvent.click(startBtn)
+    await waitFor(() => {
+      expect(within(cardRec).getByRole('alert')).toHaveTextContent(
+        'Recording start time must be on or after 1990-01-01.',
+      )
+    })
+
+    // 2) >5 minutes in future rejected cleanly
+    fireEvent.change(tsInput, { target: { value: '2099-01-01T12:00:00' } })
+    fireEvent.click(startBtn)
+    await waitFor(() => {
+      expect(within(cardRec).getByRole('alert')).toHaveTextContent(
+        'Recording start time cannot be more than 5 minutes in the future.',
+      )
+    })
+    expect(api.startCameraProcessing).not.toHaveBeenCalled()
+  })
+
+  it('allows operator and admin to open /processing and redirects unauthenticated user to /login', async () => {
+    // 1) Operator allowed
+    renderWithApp('/processing', OPERATOR_USER)
+    await waitFor(() => {
+      expect(screen.getByText(/Video Ingestion & Face Matching Pipelines/i)).toBeInTheDocument()
+    })
+    cleanup()
+
+    // 2) Admin allowed
+    renderWithApp('/processing', ADMIN_USER)
+    await waitFor(() => {
+      expect(screen.getByText(/Video Ingestion & Face Matching Pipelines/i)).toBeInTheDocument()
+    })
+    cleanup()
+
+    // 3) Unauthenticated user redirected to /login
+    window.sessionStorage.clear()
+    renderWithApp('/processing', null)
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /^Sign In$/i })).toBeInTheDocument()
+    })
+  })
+
+  it('renders state badges for all 7 session states and shows recorded progress bar', async () => {
+    const recCompleted = {
+      ...SAMPLE_CAMERAS[1],
+      processing: {
+        state: 'completed',
+        session_id: 's-comp',
+        frames_decoded: 100,
+        frames_sampled: 20,
+        frames_dropped: 0,
+        actual_fps: 0,
+        last_video_pts_ms: 10000,
+      },
+    }
+    const camRunning = {
+      ...SAMPLE_CAMERAS[0],
+      id: 10,
+      camera_id: 'CAM-ST-RUN',
+      processing: { state: 'running', frames_decoded: 10, frames_sampled: 4, frames_dropped: 0, actual_fps: 4.0 },
+    }
+    const camWaiting = {
+      ...SAMPLE_CAMERAS[0],
+      id: 11,
+      camera_id: 'CAM-ST-WAIT',
+      processing: { state: 'waiting_for_source', frames_decoded: 5, frames_sampled: 2, frames_dropped: 0, actual_fps: 0 },
+    }
+    const camReconn = {
+      ...SAMPLE_CAMERAS[0],
+      id: 12,
+      camera_id: 'CAM-ST-RECON',
+      processing: { state: 'reconnecting', frames_decoded: 5, frames_sampled: 2, frames_dropped: 0, actual_fps: 0 },
+    }
+    api.getCameras.mockResolvedValue([recCompleted, camRunning, camWaiting, camReconn])
+    api.getProcessingSessions.mockResolvedValue([
+      {
+        id: 'h-comp',
+        camera_id: 2,
+        camera_code: 'CAM-REC-01',
+        source_type: 'CCTV',
+        source_mode: 'RECORDED',
+        status: 'completed',
+        sample_fps: 4,
+        max_frame_side: 640,
+        frames_decoded: 100,
+        frames_sampled: 20,
+        frames_dropped: 0,
+        started_at: '2026-11-30T05:00:00Z',
+        end_reason: 'eof',
+      },
+      {
+        id: 'h-cwe',
+        camera_id: 2,
+        camera_code: 'CAM-REC-02',
+        source_type: 'CCTV',
+        source_mode: 'RECORDED',
+        status: 'completed_with_errors',
+        sample_fps: 4,
+        max_frame_side: 640,
+        frames_decoded: 30,
+        frames_sampled: 5,
+        frames_dropped: 0,
+        started_at: '2026-11-30T05:00:00Z',
+        end_reason: 'TRUNCATED_OR_CORRUPT',
+      },
+      {
+        id: 'h-fail',
+        camera_id: 2,
+        camera_code: 'CAM-REC-03',
+        source_type: 'CCTV',
+        source_mode: 'RECORDED',
+        status: 'failed',
+        sample_fps: 4,
+        max_frame_side: 640,
+        frames_decoded: 0,
+        frames_sampled: 0,
+        frames_dropped: 0,
+        started_at: '2026-11-30T05:00:00Z',
+        end_reason: 'CORRUPT_VIDEO',
+      },
+      {
+        id: 'h-stop',
+        camera_id: 2,
+        camera_code: 'CAM-REC-04',
+        source_type: 'CCTV',
+        source_mode: 'RECORDED',
+        status: 'stopped',
+        sample_fps: 4,
+        max_frame_side: 640,
+        frames_decoded: 12,
+        frames_sampled: 3,
+        frames_dropped: 0,
+        started_at: '2026-11-30T05:00:00Z',
+        end_reason: 'user_stopped',
+      },
+    ])
+
+    renderWithApp('/processing', ADMIN_USER)
+    await waitFor(() => {
+      expect(screen.getByTestId('processing-card-CAM-REC-01')).toBeInTheDocument()
+    })
+
+    for (const badge of [
+      'running',
+      'reconnecting',
+      'waiting_for_source',
+      'completed',
+      'completed_with_errors',
+      'failed',
+      'stopped',
+    ]) {
+      expect(screen.getAllByText(badge).length).toBeGreaterThanOrEqual(1)
+    }
+
+    const bar = screen.getByRole('progressbar', { name: 'Progress CAM-REC-01' })
+    expect(bar).toHaveAttribute('aria-valuenow', '100')
+    expect(screen.getByText('100%')).toBeInTheDocument()
+  })
+
+  it('shows stalled/reconnecting label with greyed last frame and shows SAMPLE VIDEO without camera identity in unassigned local mode', async () => {
+    window.WebSocket = FakePairedFrameWs
+    const reconnectingCam = {
+      ...SAMPLE_CAMERAS[0],
+      status: 'offline',
+      processing: {
+        state: 'reconnecting',
+        session_id: 'proc-reconn',
+        frames_decoded: 20,
+        frames_sampled: 7,
+        frames_dropped: 0,
+        actual_fps: 0,
+        error_message: 'Reconnecting',
+      },
+    }
+    api.getCameras.mockResolvedValue([reconnectingCam])
+
+    renderWithApp('/monitoring', OPERATOR_USER)
+
+    await waitFor(() => {
+      expect(screen.getByAltText(/Ingested frame 8 from CAM-001/i)).toBeInTheDocument()
+    })
+
+    expect(screen.getByTestId('panel-ingest-badge-1')).toHaveTextContent('RECONNECTING')
+    expect(screen.getByText(/Stalled \/ Reconnecting: Reconnecting/i)).toBeInTheDocument()
+    const img = screen.getByAltText(/Ingested frame 8 from CAM-001/i)
+    expect(img.className).toContain('grayscale')
+    expect(img.className).toContain('opacity-50')
+
+    // Panel 2 in unassigned/local mode shows SAMPLE VIDEO badge and no camera identity
+    const panel2 = screen.getByRole('region', { name: 'Monitoring panel 2' })
+    const fileInput2 = within(panel2).getByLabelText('Choose local MP4 file for panel 2')
+    const localMp4 = new File([new Uint8Array([0, 0, 0, 1])], 'local_demo.mp4', { type: 'video/mp4' })
+    fireEvent.change(fileInput2, { target: { files: [localMp4] } })
+    expect(within(panel2).getByText('Unassigned Panel')).toBeInTheDocument()
+    expect(within(panel2).getByText('SAMPLE VIDEO - NOT A LIVE CCTV FEED')).toBeInTheDocument()
+    expect(within(panel2).getByText('Local sample - not stored')).toBeInTheDocument()
+    expect(within(panel2).getByLabelText('Registered Camera:').value).toBe('')
+    expect(within(panel2).queryByText(/CAM-001 •/)).not.toBeInTheDocument()
   })
 })

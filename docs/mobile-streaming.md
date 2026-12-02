@@ -1,10 +1,27 @@
-# Mobile Camera WebRTC Live Streaming (Phase 3)
+# Mobile Camera WebRTC Live Streaming (Phase 3–6)
 
 ## Overview
 
-Phase 3 enables authorized operators to stream live **video-only** feeds from a smartphone browser (`/mobile-camera`) to registered `MOBILE + LIVE` cameras in PubliVex, terminate and track those feeds inside the FastAPI backend via `aiortc` (`PyAV`), and relay decoded video to desktop operators on **Live Monitoring** (`/monitoring`).
+Phase 3 enables authorized operators to stream live **video-only** feeds from a smartphone browser (`/mobile-camera`) to registered `MOBILE + LIVE` cameras in PubliVex, terminate and track those feeds inside the FastAPI backend via `aiortc` (`PyAV`), and relay decoded video to desktop operators on **Live Monitoring** (`/monitoring`). In Phase 5–6, active `MOBILE + LIVE` streams also feed normalized `FramePacket` frames through `MobileSlotSampler` into `FrameBus` / `AnalysisScheduler` for live face matching.
 
-Detections, face enrollment/matching, tracking timelines, alerts, and reports remain **DEMO DATA** until later phases. No video frames are recorded to disk or written to the database in Phase 3.
+---
+
+## Guarded WebRTC Imports & Degraded Mode
+
+All imports of `av` and `aiortc` inside `camera_engine/mobile/gateway.py` (as well as signaling routes and WebRTC integration tests/tools) are **lazily imported and guarded** via `check_webrtc_available()`.
+
+If native PyAV (`av`) or `aiortc` libraries fail to load (for example blocked DLLs or missing native runtime dependencies):
+1. FastAPI startup, authentication, camera registry, **CCTV (`LIVE` / `RECORDED`)**, **`MOBILE + RECORDED` uploads**, face enrollment, and **Phase 6 face matching** continue to start and operate normally.
+2. `GET /api/system/health` reports `mobile_gateway.aiortc_importable: false` and a concise, single-line sanitized `mobile_gateway.error` string.
+3. WebRTC/mobile-live signaling and start endpoints (`POST /api/cameras/{id}/mobile/offer`, `POST /api/cameras/{id}/viewer/offer`, and `POST /api/cameras/{id}/processing/start` for `MOBILE + LIVE`) fail closed with **HTTP 503** (`code: "WEBRTC_UNAVAILABLE"`).
+4. Both `/mobile-camera` and `MOBILE + LIVE` panels on `/monitoring` check `/api/system/health` (and handle HTTP 503) to display **"Mobile streaming is unavailable on this server"** cleanly.
+
+To verify whether `av` and `aiortc` load cleanly in `PubliVex\backend`:
+
+```powershell
+.\.venv\Scripts\python.exe -c "import av, aiortc; print(av.__version__, aiortc.__version__)"
+.\.venv\Scripts\python.exe -m pytest -v -m webrtc
+```
 
 ---
 

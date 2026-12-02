@@ -997,3 +997,180 @@ export async function updateCameraProcessingSettings(cameraId, payload) {
     body: JSON.stringify(payload),
   })
 }
+
+// ============================================================
+// Phase 6 Real Backend Endpoints (Detections, Human Review, Matching Settings)
+// ============================================================
+
+export async function getRealDetections(filters = {}) {
+  const params = new URLSearchParams()
+  if (filters.q) params.set('q', String(filters.q))
+  if (filters.person && filters.person !== 'all') params.set('person', String(filters.person))
+  if (filters.camera_id && filters.camera_id !== 'all') params.set('camera_id', String(filters.camera_id))
+  if (filters.date_from) params.set('date_from', String(filters.date_from))
+  if (filters.date_to) params.set('date_to', String(filters.date_to))
+  if (filters.min_score !== '' && filters.min_score !== null && filters.min_score !== undefined) {
+    params.set('min_score', String(filters.min_score))
+  }
+  if (filters.max_score !== '' && filters.max_score !== null && filters.max_score !== undefined) {
+    params.set('max_score', String(filters.max_score))
+  }
+  if (filters.review_status && filters.review_status !== 'all') params.set('review_status', String(filters.review_status))
+  if (filters.session_id) params.set('session_id', String(filters.session_id))
+  if (filters.ambiguous === true) params.set('ambiguous', 'true')
+  if (filters.uncertain === true) params.set('uncertain', 'true')
+  if (filters.sort) params.set('sort', String(filters.sort))
+  if (filters.page) params.set('page', String(filters.page))
+  if (filters.page_size) params.set('page_size', String(filters.page_size))
+  const qs = params.toString()
+  return apiRequest(`/api/detections${qs ? `?${qs}` : ''}`)
+}
+
+export async function getDetectionDetail(detectionId) {
+  return apiRequest(`/api/detections/${detectionId}`)
+}
+
+export async function fetchDetectionEvidenceBlob(detectionId) {
+  if (simulateError) {
+    throw new ApiError(500, 'SIMULATED_ERROR', 'Simulated error toggle is active.')
+  }
+  const token = getStoredToken()
+  const headers = new Headers()
+  if (token) {
+    headers.set('Authorization', `Bearer ${token}`)
+  }
+  const response = await fetch(`${API_BASE}/api/detections/${detectionId}/evidence`, { headers })
+  if (!response.ok) {
+    if (response.status === 401) {
+      clearStoredAuth()
+      if (unauthorizedHandler) unauthorizedHandler()
+    }
+    throw new ApiError(response.status, `HTTP_${response.status}`, 'Unable to load evidence image.')
+  }
+  return response.blob()
+}
+
+export async function reviewRealDetection(detectionId, payload) {
+  return apiRequest(`/api/detections/${detectionId}/review`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function getDetectionReviewStats(since = null) {
+  const qs = since ? `?since=${encodeURIComponent(since)}` : ''
+  return apiRequest(`/api/detections/review-stats${qs}`)
+}
+
+export async function getDetectionsSummary() {
+  return apiRequest('/api/detections/summary')
+}
+
+export async function getMatchingSettings() {
+  return apiRequest('/api/settings/matching')
+}
+
+export async function updateMatchingSettings(payload) {
+  return apiRequest('/api/settings/matching', {
+    method: 'PATCH',
+    body: JSON.stringify(payload),
+  })
+}
+
+// ============================================================
+// Phase 7 Real Backend Endpoints (Camera Clock & Chronological Person Timeline)
+// ============================================================
+
+export async function updateCameraClock(cameraId, payload) {
+  return apiRequest(`/api/cameras/${cameraId}/clock`, {
+    method: 'PATCH',
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function getTimelinePersons(filters = {}) {
+  const params = new URLSearchParams()
+  if (filters.q) params.set('q', String(filters.q))
+  if (filters.case_type && filters.case_type !== 'all') params.set('case_type', String(filters.case_type))
+  if (filters.status && filters.status !== 'all') params.set('status', String(filters.status))
+  if (filters.with_events_only === true) params.set('with_events_only', 'true')
+  const qs = params.toString()
+  return apiRequest(`/api/timeline/persons${qs ? `?${qs}` : ''}`)
+}
+
+export async function getPersonTimeline(personId, filters = {}) {
+  const params = new URLSearchParams()
+  if (filters.status_filter) params.set('status_filter', String(filters.status_filter))
+  if (filters.from_ts) params.set('from_ts', String(filters.from_ts))
+  if (filters.to_ts) params.set('to_ts', String(filters.to_ts))
+  if (filters.camera_id && filters.camera_id !== 'all') params.set('camera_id', String(filters.camera_id))
+  const qs = params.toString()
+  return apiRequest(`/api/persons/${personId}/timeline${qs ? `?${qs}` : ''}`)
+}
+
+export async function getTimelineCameras() {
+  return apiRequest('/api/timeline/cameras')
+}
+
+// ============================================================
+// Phase 8 Real Backend Endpoints (Storage, Retention, Erasure, Integrity, Backups)
+// ============================================================
+
+export async function getRetentionOverview() {
+  return apiRequest('/api/admin/retention')
+}
+
+export async function updateRetentionPolicy(payload) {
+  return apiRequest('/api/admin/retention', {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function runRetentionDryRun() {
+  return apiRequest('/api/admin/retention/dry-run', { method: 'POST' })
+}
+
+export async function executeRetention(confirmPhrase) {
+  return apiRequest('/api/admin/retention/execute', {
+    method: 'POST',
+    body: JSON.stringify({ confirm_phrase: confirmPhrase }),
+  })
+}
+
+export async function getAdminStorageSummary() {
+  return apiRequest('/api/admin/storage/summary')
+}
+
+export async function getIntegrityStatus() {
+  return apiRequest('/api/admin/integrity')
+}
+
+export async function runIntegrityCheck(payload = { deep: false, mark_missing: false }) {
+  return apiRequest('/api/admin/integrity/check', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function runDbMaintenance(payload = { checkpoint_only: false }) {
+  return apiRequest('/api/admin/db/maintenance', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function getBackupInventory() {
+  return apiRequest('/api/admin/backups')
+}
+
+export async function getPersonErasurePreview(personId) {
+  return apiRequest(`/api/persons/${personId}/erase/preview`)
+}
+
+export async function erasePersonData(personId, payload) {
+  return apiRequest(`/api/persons/${personId}/erase`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+}

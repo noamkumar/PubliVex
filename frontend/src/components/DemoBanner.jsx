@@ -13,8 +13,9 @@ export function DemoBanner() {
       <div className="flex items-center gap-2">
         <AlertTriangle className="h-4 w-4 shrink-0" />
         <span>
-          Camera registry, mobile streaming, face enrollment and video ingestion are real (Phases 2-5). Detection, alerts, tracking and
-          reports are still DEMO data.
+          Camera registry, mobile streaming, face enrollment, video ingestion, face matching, within-camera tracking,
+          sighting timeline and SQLite/storage retention & erasure are real (Phases 2-8). Alerts and reports are still
+          DEMO data. Matches are candidates that need human review.
         </span>
       </div>
       <button

@@ -2,10 +2,10 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import BigInteger, Boolean, DateTime, Float, ForeignKey, Integer, String, Text
+from sqlalchemy import BigInteger, Boolean, CheckConstraint, Float, ForeignKey, Index, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from app.database.base import Base, utc_now
+from app.database.base import Base, UTCTimestamp, utc_now
 
 
 class ProtectedConfig(Base):
@@ -13,11 +13,24 @@ class ProtectedConfig(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     ciphertext: Mapped[str] = mapped_column(Text, nullable=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
+    created_at: Mapped[datetime] = mapped_column(UTCTimestamp(), nullable=False, default=utc_now)
 
 
 class MediaObject(Base):
     __tablename__ = "media_objects"
+    __table_args__ = (
+        CheckConstraint(
+            "media_type IN ('video', 'reference_face', 'person_reference', 'detection_evidence', 'detected_face_crop', 'report')",
+            name="ck_media_objects_media_type",
+        ),
+        CheckConstraint(
+            "delete_state IN ('active', 'pending', 'purged', 'failed')",
+            name="ck_media_objects_delete_state",
+        ),
+        CheckConstraint("size_bytes >= 0", name="ck_media_objects_size_nonneg"),
+        Index("ix_media_objects_delete_state", "delete_state", "deleted_at"),
+        Index("ix_media_objects_type_state_created", "media_type", "delete_state", "created_at"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     storage_key: Mapped[str] = mapped_column(String(128), unique=True, nullable=False, index=True)
@@ -29,11 +42,26 @@ class MediaObject(Base):
     duration_seconds: Mapped[float | None] = mapped_column(Float, nullable=True)
     is_encrypted: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
+    delete_state: Mapped[str] = mapped_column(String(16), nullable=False, default="active")
+    deleted_at: Mapped[datetime | None] = mapped_column(UTCTimestamp(), nullable=True)
+    purge_reason: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(UTCTimestamp(), nullable=False, default=utc_now)
 
 
 class Camera(Base):
     __tablename__ = "cameras"
+    __table_args__ = (
+        CheckConstraint("source_type IN ('CCTV', 'MOBILE')", name="ck_cameras_source_type"),
+        CheckConstraint("source_mode IN ('LIVE', 'RECORDED')", name="ck_cameras_source_mode"),
+        CheckConstraint(
+            "status IN ('configured', 'online', 'offline', 'error', 'disabled', 'connecting', 'reconnecting')",
+            name="ck_cameras_status",
+        ),
+        CheckConstraint(
+            "clock_offset_seconds >= -86400 AND clock_offset_seconds <= 86400",
+            name="ck_cameras_clock_offset",
+        ),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     camera_code: Mapped[str] = mapped_column(String(32), unique=True, nullable=False, index=True)
@@ -45,10 +73,12 @@ class Camera(Base):
     )
     is_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     status: Mapped[str] = mapped_column(String(16), nullable=False, default="configured")
-    last_tested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_tested_at: Mapped[datetime | None] = mapped_column(UTCTimestamp(), nullable=True)
     last_test_message: Mapped[str | None] = mapped_column(String(500), nullable=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
+    clock_offset_seconds: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    clock_note: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(UTCTimestamp(), nullable=False, default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(UTCTimestamp(), nullable=False, default=utc_now)
 
     location = relationship("Location", back_populates="cameras")
     video_source: Mapped["VideoSource | None"] = relationship(
@@ -67,6 +97,9 @@ class Camera(Base):
 
 class VideoSource(Base):
     __tablename__ = "video_sources"
+    __table_args__ = (
+        CheckConstraint("protocol IN ('RTSP', 'ONVIF', 'WEBRTC', 'UPLOAD', 'FILE')", name="ck_video_sources_protocol"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     camera_id: Mapped[int] = mapped_column(

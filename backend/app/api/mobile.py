@@ -20,7 +20,7 @@ from app.schemas.mobile import (
 )
 from app.services import camera_service, mobile_service
 from app.services.runtime import MobileRuntime, get_mobile_runtime
-from camera_engine.mobile.gateway import GatewayError
+from camera_engine.mobile.gateway import GatewayError, check_webrtc_available
 
 router = APIRouter(tags=["mobile-streaming"])
 
@@ -93,11 +93,28 @@ async def publisher_webrtc_offer(
         )
         raise
 
+    webrtc_ok, webrtc_err = check_webrtc_available()
+    if not webrtc_ok:
+        msg = f"Mobile WebRTC streaming is unavailable on this server ({webrtc_err})."
+        mobile_service.record_signaling_rejection(
+            db,
+            user_id=current_user.id,
+            camera_id=camera_id,
+            code="WEBRTC_UNAVAILABLE",
+            reason=msg,
+        )
+        raise AppError(503, "WEBRTC_UNAVAILABLE", msg)
+
+    current_user_id = current_user.id
+    current_username = current_user.username
+    if db.in_transaction():
+        db.commit()
+
     try:
         result = await runtime.gateway.accept_publisher_offer(
             camera_id=camera_id,
-            user_id=current_user.id,
-            username=current_user.username,
+            user_id=current_user_id,
+            username=current_username,
             sdp=payload.sdp,
             sdp_type=payload.type,
             facing_mode=payload.facing_mode,
@@ -106,7 +123,7 @@ async def publisher_webrtc_offer(
     except GatewayError as exc:
         mobile_service.record_signaling_rejection(
             db,
-            user_id=current_user.id,
+            user_id=current_user_id,
             camera_id=camera_id,
             code=exc.code,
             reason=exc.message,
@@ -125,16 +142,20 @@ async def publisher_webrtc_stop(
     runtime: MobileRuntime = Depends(get_mobile_runtime),
 ) -> MobileStopResponse:
     cam = mobile_service.get_camera_or_404(db, camera_id)
+    current_user_id = current_user.id
+    if db.in_transaction():
+        db.commit()
     try:
         res = await runtime.gateway.stop_publisher(
             camera_id,
-            user_id=current_user.id,
+            user_id=current_user_id,
             session_id=payload.session_id if payload else None,
         )
     except GatewayError as exc:
         raise AppError(exc.http_status, exc.code, exc.message) from exc
 
-    db.refresh(cam)
+    db.expire_all()
+    cam = mobile_service.get_camera_or_404(db, camera_id)
     return MobileStopResponse(
         camera_id=camera_id,
         session_id=res["session_id"],

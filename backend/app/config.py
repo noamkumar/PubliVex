@@ -80,21 +80,111 @@ class Settings(BaseSettings):
     RTSP_TRANSPORT: str = "tcp"
     RECORDED_CREDITS: int = 8
     CHILD_STOP_TIMEOUT_SECONDS: float = 5.0
+    CHILD_SILENCE_TIMEOUT_SECONDS: float = 15.0
+    RECORDING_START_MAX_FUTURE_MINUTES: int = 5
+
+    # Phase 6: Face matching & candidate identification (PROVISIONAL / UNCALIBRATED defaults)
+    ANALYSIS_ENABLED_DEFAULT: bool = True
+    MATCH_THRESHOLD: float = 0.55
+    AMBIGUITY_MARGIN: float = 0.05
+    UNCERTAIN_MARGIN: float = 0.05
+    PROBE_MIN_DET_SCORE: float = 0.60
+    PROBE_MIN_FACE_PX: int = 50
+    ANALYSIS_DET_SIZE: int = 640
+    MAX_FACES_PER_FRAME: int = 20
+    FACE_WORKERS: int = 1
+    DEDUP_WINDOW_SECONDS: float = 30.0
+    EVIDENCE_REPLACE_MIN_GAIN: float = 0.03
+    MAX_EVIDENCE_REPLACEMENTS: int = 5
+    EVIDENCE_CROP_MARGIN: float = 0.4
+    EVIDENCE_MAX_SIDE: int = 512
+    EVIDENCE_JPEG_QUALITY: int = 90
+    EVENT_WRITE_QUEUE_MAX: int = 100
+    ANALYSIS_MAILBOX_RECORDED: int = 1
+    COVERAGE_WARN: float = 0.5
+    FACE_ORT_INTRA_OP_THREADS: int = 0
+    FACE_ORT_INTER_OP_THREADS: int = 0
+
+    # Phase 7: Within-camera ByteTrack & cross-camera timeline
+    TRACKING_ENABLED: bool = True
+    TRACK_HIGH_SCORE: float = 0.60
+    TRACK_LOW_SCORE: float = 0.10
+    TRACK_MATCH_IOU: float = 0.30
+    TRACK_LOST_SECONDS: float = 3.0
+    TRACK_RESET_GAP_SECONDS: float = 10.0
+    TRACK_MIN_CONSECUTIVE: int = 1
+    TRACK_MAX_ACTIVE_PER_CAMERA: int = 64
+    TRACK_EVENT_MAX_SECONDS: float = 600.0
+    TIMELINE_MAX_EVENTS: int = 1000
+
+    # Phase 8: SQLite hardening, storage abstraction, retention & backup
+    STORAGE_BACKEND: str = "local"
+    STORAGE_ROOT: str = "./storage"
+    BACKUP_DIR: str = "./backups"
+    SQLITE_WAL_AUTOCHECKPOINT: int = 1000
+    SQLITE_BUSY_TIMEOUT_MS: int = 5000
+    SQLITE_SYNCHRONOUS: str = "NORMAL"
+    SQLITE_WRITE_RETRIES: int = 3
+    DB_VACUUM_ON_UPGRADE: bool = True
+    RETENTION_EVIDENCE_UNVERIFIED_DAYS: int = 30
+    RETENTION_EVIDENCE_VERIFIED_DAYS: int = 180
+    RETENTION_EVIDENCE_REJECTED_DAYS: int = 7
+    RETENTION_UPLOADED_VIDEO_DAYS: int = 14
+    RETENTION_AUDIT_LOG_DAYS: int = 365
+    RETENTION_AUTORUN: bool = False
+    RETENTION_INTERVAL_HOURS: int = 24
+    RETENTION_PURGE_INTERVAL_SECONDS: int = 60
+    BACKUP_RETENTION_COUNT: int = 7
+    BACKUP_MAX_AGE_HOURS: int = 48
+
+    @staticmethod
+    def _resolve_relative(raw: str, anchor: Path) -> Path:
+        p = Path(raw)
+        return p if p.is_absolute() else (anchor / p).resolve()
+
+    @property
+    def storage_root_path(self) -> Path:
+        raw = (self.STORAGE_ROOT or "").strip()
+        if raw and raw != "./storage":
+            return self._resolve_relative(raw, REPO_ROOT)
+        if self.STORAGE_DIR:
+            p = Path(self.STORAGE_DIR)
+            return p.parent if p.name == "videos" else p
+        if self.BIOMETRIC_STORAGE_DIR:
+            p = Path(self.BIOMETRIC_STORAGE_DIR)
+            return p.parent if p.name in {"reference_faces", "detected_faces"} else p
+        return (REPO_ROOT / "storage").resolve()
 
     @property
     def storage_videos_dir(self) -> Path:
+        raw = (self.STORAGE_ROOT or "").strip()
+        if raw and raw != "./storage":
+            return self.storage_root_path / "videos"
         if self.STORAGE_DIR:
             return Path(self.STORAGE_DIR)
-        return REPO_ROOT / "storage" / "videos"
+        return self.storage_root_path / "videos"
 
     @property
     def storage_reference_faces_dir(self) -> Path:
+        raw = (self.STORAGE_ROOT or "").strip()
+        if raw and raw != "./storage":
+            return self.storage_root_path / "reference_faces"
         if self.BIOMETRIC_STORAGE_DIR:
             return Path(self.BIOMETRIC_STORAGE_DIR)
-        if self.STORAGE_DIR:
-            p = Path(self.STORAGE_DIR)
-            return (p.parent if p.name == "videos" else p) / "reference_faces"
-        return REPO_ROOT / "storage" / "reference_faces"
+        return self.storage_root_path / "reference_faces"
+
+    @property
+    def storage_detected_faces_dir(self) -> Path:
+        return self.storage_root_path / "detected_faces"
+
+    @property
+    def storage_reports_dir(self) -> Path:
+        return self.storage_root_path / "reports"
+
+    @property
+    def backup_dir_path(self) -> Path:
+        raw = (self.BACKUP_DIR or "").strip() or "./backups"
+        return self._resolve_relative(raw, BACKEND_DIR)
 
     @property
     def face_model_dir_path(self) -> Path:
@@ -223,6 +313,96 @@ def validate_security_settings(settings: Settings) -> None:
         raise RuntimeError("RECORDED_CREDITS must be at least 1.")
     if settings.CHILD_STOP_TIMEOUT_SECONDS < 0.5:
         raise RuntimeError("CHILD_STOP_TIMEOUT_SECONDS must be at least 0.5.")
+    if settings.CHILD_SILENCE_TIMEOUT_SECONDS < 0.5:
+        raise RuntimeError("CHILD_SILENCE_TIMEOUT_SECONDS must be at least 0.5.")
+    if not (0 <= settings.RECORDING_START_MAX_FUTURE_MINUTES <= 1440):
+        raise RuntimeError("RECORDING_START_MAX_FUTURE_MINUTES must be between 0 and 1440.")
+
+    if not (0.20 <= settings.MATCH_THRESHOLD <= 0.95):
+        raise RuntimeError("MATCH_THRESHOLD must be between 0.20 and 0.95.")
+    if not (0.0 <= settings.AMBIGUITY_MARGIN <= 0.30):
+        raise RuntimeError("AMBIGUITY_MARGIN must be between 0.0 and 0.30.")
+    if not (0.0 <= settings.UNCERTAIN_MARGIN <= 0.30):
+        raise RuntimeError("UNCERTAIN_MARGIN must be between 0.0 and 0.30.")
+    if not (0.30 <= settings.PROBE_MIN_DET_SCORE <= 0.95):
+        raise RuntimeError("PROBE_MIN_DET_SCORE must be between 0.30 and 0.95.")
+    if not (20 <= settings.PROBE_MIN_FACE_PX <= 300):
+        raise RuntimeError("PROBE_MIN_FACE_PX must be between 20 and 300.")
+    if settings.ANALYSIS_DET_SIZE < 128 or settings.ANALYSIS_DET_SIZE > 2048 or settings.ANALYSIS_DET_SIZE % 32 != 0:
+        raise RuntimeError("ANALYSIS_DET_SIZE must be a multiple of 32 between 128 and 2048.")
+    if not (1 <= settings.MAX_FACES_PER_FRAME <= 100):
+        raise RuntimeError("MAX_FACES_PER_FRAME must be between 1 and 100.")
+    if not (1 <= settings.FACE_WORKERS <= 4):
+        raise RuntimeError("FACE_WORKERS must be between 1 and 4.")
+    if not (0.0 <= settings.DEDUP_WINDOW_SECONDS <= 600.0):
+        raise RuntimeError("DEDUP_WINDOW_SECONDS must be between 0 and 600.")
+    if not (0.0 <= settings.EVIDENCE_REPLACE_MIN_GAIN <= 0.50):
+        raise RuntimeError("EVIDENCE_REPLACE_MIN_GAIN must be between 0.0 and 0.50.")
+    if not (0 <= settings.MAX_EVIDENCE_REPLACEMENTS <= 50):
+        raise RuntimeError("MAX_EVIDENCE_REPLACEMENTS must be between 0 and 50.")
+    if not (0.0 <= settings.EVIDENCE_CROP_MARGIN <= 2.0):
+        raise RuntimeError("EVIDENCE_CROP_MARGIN must be between 0.0 and 2.0.")
+    if not (64 <= settings.EVIDENCE_MAX_SIDE <= 2048):
+        raise RuntimeError("EVIDENCE_MAX_SIDE must be between 64 and 2048.")
+    if not (40 <= settings.EVIDENCE_JPEG_QUALITY <= 95):
+        raise RuntimeError("EVIDENCE_JPEG_QUALITY must be between 40 and 95.")
+    if not (1 <= settings.EVENT_WRITE_QUEUE_MAX <= 2000):
+        raise RuntimeError("EVENT_WRITE_QUEUE_MAX must be between 1 and 2000.")
+    if not (1 <= settings.ANALYSIS_MAILBOX_RECORDED <= 32):
+        raise RuntimeError("ANALYSIS_MAILBOX_RECORDED must be between 1 and 32.")
+    if not (0.05 <= settings.COVERAGE_WARN <= 1.0):
+        raise RuntimeError("COVERAGE_WARN must be between 0.05 and 1.0.")
+    if not (0 <= settings.FACE_ORT_INTRA_OP_THREADS <= 128):
+        raise RuntimeError("FACE_ORT_INTRA_OP_THREADS must be between 0 and 128.")
+    if not (0 <= settings.FACE_ORT_INTER_OP_THREADS <= 128):
+        raise RuntimeError("FACE_ORT_INTER_OP_THREADS must be between 0 and 128.")
+    if not (0.10 <= settings.TRACK_HIGH_SCORE <= 0.99):
+        raise RuntimeError("TRACK_HIGH_SCORE must be between 0.10 and 0.99.")
+    if not (0.0 <= settings.TRACK_LOW_SCORE < settings.TRACK_HIGH_SCORE):
+        raise RuntimeError("TRACK_LOW_SCORE must be non-negative and less than TRACK_HIGH_SCORE.")
+    if not (0.05 <= settings.TRACK_MATCH_IOU <= 0.95):
+        raise RuntimeError("TRACK_MATCH_IOU must be between 0.05 and 0.95.")
+    if not (0.1 <= settings.TRACK_LOST_SECONDS <= 60.0):
+        raise RuntimeError("TRACK_LOST_SECONDS must be between 0.1 and 60.0.")
+    if not (settings.TRACK_LOST_SECONDS <= settings.TRACK_RESET_GAP_SECONDS <= 600.0):
+        raise RuntimeError("TRACK_RESET_GAP_SECONDS must be between TRACK_LOST_SECONDS and 600.0.")
+    if not (1 <= settings.TRACK_MIN_CONSECUTIVE <= 20):
+        raise RuntimeError("TRACK_MIN_CONSECUTIVE must be between 1 and 20.")
+    if not (4 <= settings.TRACK_MAX_ACTIVE_PER_CAMERA <= 512):
+        raise RuntimeError("TRACK_MAX_ACTIVE_PER_CAMERA must be between 4 and 512.")
+    if not (10.0 <= settings.TRACK_EVENT_MAX_SECONDS <= 86400.0):
+        raise RuntimeError("TRACK_EVENT_MAX_SECONDS must be between 10.0 and 86400.0.")
+    if not (10 <= settings.TIMELINE_MAX_EVENTS <= 50000):
+        raise RuntimeError("TIMELINE_MAX_EVENTS must be between 10 and 50000.")
+
+    if (settings.STORAGE_BACKEND or "").lower() != "local":
+        raise RuntimeError("STORAGE_BACKEND must be 'local' in Phase 8 (S3/MinIO is not supported).")
+    if not (100 <= settings.SQLITE_WAL_AUTOCHECKPOINT <= 100_000):
+        raise RuntimeError("SQLITE_WAL_AUTOCHECKPOINT must be between 100 and 100000.")
+    if not (500 <= settings.SQLITE_BUSY_TIMEOUT_MS <= 60_000):
+        raise RuntimeError("SQLITE_BUSY_TIMEOUT_MS must be between 500 and 60000.")
+    if (settings.SQLITE_SYNCHRONOUS or "").upper() not in {"NORMAL", "FULL", "EXTRA"}:
+        raise RuntimeError("SQLITE_SYNCHRONOUS must be NORMAL, FULL, or EXTRA.")
+    if not (0 <= settings.SQLITE_WRITE_RETRIES <= 20):
+        raise RuntimeError("SQLITE_WRITE_RETRIES must be between 0 and 20.")
+    if settings.RETENTION_EVIDENCE_UNVERIFIED_DAYS < 1:
+        raise RuntimeError("RETENTION_EVIDENCE_UNVERIFIED_DAYS must be at least 1.")
+    if settings.RETENTION_EVIDENCE_VERIFIED_DAYS < 1:
+        raise RuntimeError("RETENTION_EVIDENCE_VERIFIED_DAYS must be at least 1.")
+    if settings.RETENTION_EVIDENCE_REJECTED_DAYS < 1:
+        raise RuntimeError("RETENTION_EVIDENCE_REJECTED_DAYS must be at least 1.")
+    if settings.RETENTION_UPLOADED_VIDEO_DAYS < 1:
+        raise RuntimeError("RETENTION_UPLOADED_VIDEO_DAYS must be at least 1.")
+    if settings.RETENTION_AUDIT_LOG_DAYS < 30:
+        raise RuntimeError("RETENTION_AUDIT_LOG_DAYS must be at least 30.")
+    if not (1 <= settings.RETENTION_INTERVAL_HOURS <= 720):
+        raise RuntimeError("RETENTION_INTERVAL_HOURS must be between 1 and 720.")
+    if not (5 <= settings.RETENTION_PURGE_INTERVAL_SECONDS <= 86_400):
+        raise RuntimeError("RETENTION_PURGE_INTERVAL_SECONDS must be between 5 and 86400.")
+    if not (1 <= settings.BACKUP_RETENTION_COUNT <= 365):
+        raise RuntimeError("BACKUP_RETENTION_COUNT must be between 1 and 365.")
+    if not (1 <= settings.BACKUP_MAX_AGE_HOURS <= 8760):
+        raise RuntimeError("BACKUP_MAX_AGE_HOURS must be between 1 and 8760.")
 
 
 @lru_cache

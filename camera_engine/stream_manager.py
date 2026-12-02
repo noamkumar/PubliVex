@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict, deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import inspect
@@ -44,17 +45,18 @@ class IngestConfig:
     rtsp_transport: str = "tcp"
     recorded_credits: int = 8
     child_stop_timeout_seconds: float = 5.0
+    child_silence_timeout_seconds: float = 15.0
 
 
 @dataclass(slots=True)
 class IngestStatusEvent:
-    event: str  # status | completed | stopped | error | stats
+    event: str  # status | completed | completed_with_errors | stopped | error | stats
     camera_id: int
     camera_code: str
     session_id: str
     source_type: str
     source_mode: str
-    status: str  # starting | running | reconnecting | stopping | completed | stopped | error
+    status: str  # starting | running | reconnecting | waiting_for_source | stopping | completed | completed_with_errors | stopped | failed
     camera_status: str | None = None
     reason: str | None = None
     error_message: str | None = None
@@ -84,6 +86,7 @@ class _ActiveIngestSession:
     state: str = "starting"
     frames_decoded: int = 0
     frames_sampled: int = 0
+    pre_bus_drops: int = 0
     timestamp_anomalies: int = 0
     reconnect_count: int = 0
     worker_pid: int | None = None
@@ -97,39 +100,72 @@ class _ActiveIngestSession:
     msg_queue: asyncio.Queue[dict[str, Any] | None] | None = None
     reader_thread: threading.Thread | None = None
     pump_task: asyncio.Task[Any] | None = None
+    watchdog_task: asyncio.Task[Any] | None = None
     mobile_sampler: MobileSlotSampler | None = None
+    start_payload: dict[str, Any] = field(default_factory=dict)
+    last_child_msg_mono: float = 0.0
+    reconnect_started_mono: float | None = None
     stop_evt: threading.Event = field(default_factory=threading.Event)
     terminal_sent: bool = False
     stop_reason: str | None = None
     last_stats_emit_mono: float = 0.0
+    sample_times_mono: deque[float] = field(default_factory=lambda: deque(maxlen=4096))
 
 
-def _enqueue_live_from_thread(q: asyncio.Queue[dict[str, Any] | None], msg: dict[str, Any] | None) -> None:
+def _enqueue_live_from_thread(
+    q: asyncio.Queue[dict[str, Any] | None],
+    msg: dict[str, Any] | None,
+    sess: _ActiveIngestSession | None = None,
+    sample_mono: float | None = None,
+) -> None:
     if msg is None:
         while q.full():
             try:
-                q.get_nowait()
+                popped = q.get_nowait()
                 q.task_done()
+                if popped is not None and popped.get("event") == "frame" and sess is not None:
+                    sess.pre_bus_drops += 1
             except asyncio.QueueEmpty:
                 break
         q.put_nowait(None)
         return
 
-    if msg.get("event") == "frame" and q.full():
-        try:
-            q.get_nowait()
-            q.task_done()
-        except asyncio.QueueEmpty:
-            pass
+    if msg.get("event") == "frame":
+        ts_mono = float(sample_mono if sample_mono is not None else time.monotonic())
+        msg["sampled_mono"] = ts_mono
+        if sess is not None:
+            seq_val = int(msg.get("frames_sampled") or msg.get("seq") or (sess.frames_sampled + 1))
+            sess.frames_sampled = max(sess.frames_sampled, seq_val)
+            sess.sample_times_mono.append(ts_mono)
+        if q.full():
+            temp: list[dict[str, Any] | None] = []
+            evicted_frame = False
+            while not q.empty():
+                item = q.get_nowait()
+                q.task_done()
+                if not evicted_frame and item is not None and item.get("event") == "frame":
+                    evicted_frame = True
+                    continue
+                temp.append(item)
+            for item in temp:
+                if not q.full():
+                    q.put_nowait(item)
+            if not evicted_frame:
+                if sess is not None:
+                    sess.pre_bus_drops += 1
+                return
+            if sess is not None:
+                sess.pre_bus_drops += 1
         try:
             q.put_nowait(msg)
         except asyncio.QueueFull:
-            pass
+            if sess is not None:
+                sess.pre_bus_drops += 1
         return
 
     if q.full():
         # Evict oldest frame if queue is full with frames so control messages never get dropped
-        temp: list[dict[str, Any] | None] = []
+        temp = []
         evicted_frame = False
         while not q.empty():
             item = q.get_nowait()
@@ -141,6 +177,8 @@ def _enqueue_live_from_thread(q: asyncio.Queue[dict[str, Any] | None], msg: dict
         for item in temp:
             if not q.full():
                 q.put_nowait(item)
+        if evicted_frame and sess is not None:
+            sess.pre_bus_drops += 1
     try:
         q.put_nowait(msg)
     except asyncio.QueueFull:
@@ -172,6 +210,28 @@ class StreamManager:
         self._ctx = multiprocessing.get_context("spawn")
         self._sessions: dict[int, _ActiveIngestSession] = {}
         self._camera_locks: dict[int, asyncio.Lock] = {}
+        self._ended_ingest_counts: OrderedDict[str, dict[str, Any]] = OrderedDict()
+
+    def _archive_ingestion_counts(self, sess: _ActiveIngestSession) -> None:
+        mob_sampled = sess.mobile_sampler.frames_sampled if sess.mobile_sampler else 0
+        self._ended_ingest_counts[sess.session_id] = {
+            "frames_sampled": max(sess.frames_sampled, mob_sampled),
+            "pre_bus_drops": sess.pre_bus_drops,
+            "sample_times_mono": deque(sess.sample_times_mono, maxlen=4096),
+        }
+        while len(self._ended_ingest_counts) > 256:
+            self._ended_ingest_counts.popitem(last=False)
+
+    def get_session_ingestion_counts(self, session_id: str) -> dict[str, Any] | None:
+        for sess in self._sessions.values():
+            if sess.session_id == session_id:
+                mob_sampled = sess.mobile_sampler.frames_sampled if sess.mobile_sampler else 0
+                return {
+                    "frames_sampled": max(sess.frames_sampled, mob_sampled),
+                    "pre_bus_drops": sess.pre_bus_drops,
+                    "sample_times_mono": sess.sample_times_mono,
+                }
+        return self._ended_ingest_counts.get(session_id)
 
     def _lock_for(self, camera_id: int) -> asyncio.Lock:
         lock = self._camera_locks.get(camera_id)
@@ -214,12 +274,15 @@ class StreamManager:
                 "actual_fps": 0.0,
                 "latency_p50_ms": None,
                 "latency_p95_ms": None,
+                "last_video_pts_ms": None,
                 "last_frame_at": None,
                 "width": None,
                 "height": None,
                 "error_message": None,
             }
         stats = self.stats_consumer.get_session_stats(sess.session_id)
+        mob_sampled = sess.mobile_sampler.frames_sampled if sess.mobile_sampler else 0
+        mob_decoded = sess.mobile_sampler.frames_decoded if sess.mobile_sampler else 0
         return {
             "state": sess.state,
             "session_id": sess.session_id,
@@ -227,14 +290,15 @@ class StreamManager:
             "sample_fps": sess.sample_fps,
             "max_frame_side": sess.max_frame_side,
             "playback_speed": sess.playback_speed,
-            "frames_decoded": sess.frames_decoded,
-            "frames_sampled": sess.frames_sampled,
-            "frames_dropped": self.frame_bus.get_session_drops(sess.session_id),
+            "frames_decoded": max(sess.frames_decoded, mob_decoded),
+            "frames_sampled": max(sess.frames_sampled, mob_sampled),
+            "frames_dropped": sess.pre_bus_drops + self.frame_bus.get_session_drops(sess.session_id),
             "timestamp_anomalies": sess.timestamp_anomalies,
             "reconnect_count": sess.reconnect_count,
             "actual_fps": stats["actual_fps"],
             "latency_p50_ms": stats.get("latency_p50_ms"),
             "latency_p95_ms": stats.get("latency_p95_ms"),
+            "last_video_pts_ms": stats.get("last_video_pts_ms"),
             "last_frame_at": stats["last_captured_at"]
             or (sess.last_frame_at_utc.isoformat() if sess.last_frame_at_utc else None),
             "width": stats["width"] or sess.width,
@@ -318,6 +382,10 @@ class StreamManager:
                 async def _on_mobile_status(msg: dict[str, Any]) -> None:
                     await self._handle_session_control_msg(sess, msg)
 
+                def _on_mobile_sampled(count: int, ts_mono: float) -> None:
+                    sess.frames_sampled = max(sess.frames_sampled, count)
+                    sess.sample_times_mono.append(ts_mono)
+
                 sampler = MobileSlotSampler(
                     camera_id=camera_id,
                     camera_code=camera_code,
@@ -327,6 +395,7 @@ class StreamManager:
                     gateway=self.mobile_gateway,
                     frame_bus=self.frame_bus,
                     on_status=_on_mobile_status,
+                    on_frame_sampled=_on_mobile_sampled,
                 )
                 sess.mobile_sampler = sampler
                 self._sessions[camera_id] = sess
@@ -335,18 +404,8 @@ class StreamManager:
 
             # Child worker path (CCTV_LIVE, CCTV_RECORDED, MOBILE_RECORDED)
             q_maxsize = 2 if source_mode == "RECORDED" else 8
-            msg_queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue(maxsize=q_maxsize)
-            parent_conn, child_conn = self._ctx.Pipe(duplex=True)
-            proc = self._ctx.Process(
-                target=self._worker_target,
-                args=(child_conn,),
-                name=f"publivex-ingest-{camera_id}",
-                daemon=True,
-            )
-            proc.start()
-            child_conn.close()
-
-            start_payload: dict[str, Any] = {
+            sess.msg_queue = asyncio.Queue(maxsize=q_maxsize)
+            sess.start_payload = {
                 "cmd": "start",
                 "camera_id": camera_id,
                 "camera_code": camera_code,
@@ -372,55 +431,114 @@ class StreamManager:
                 "recording_time_unknown": recording_time_unknown,
                 "session_started_at": started_at_utc.isoformat(),
             }
-            try:
-                parent_conn.send(start_payload)
-            except Exception as exc:
-                try:
-                    proc.terminate()
-                    proc.join(timeout=1.0)
-                except Exception:
-                    pass
-                parent_conn.close()
-                raise StreamManagerError(
-                    "WORKER_LAUNCH_FAILED",
-                    f"Failed to send configuration to ingestion worker: {scrub_sensitive_text(str(exc), raw_url=url, username=username, password=password)}",
-                    http_status=500,
-                ) from exc
-
-            sess.proc = proc
-            sess.worker_pid = proc.pid
-            sess.parent_conn = parent_conn
-            sess.msg_queue = msg_queue
-            loop = asyncio.get_running_loop()
-
-            reader = threading.Thread(
-                target=self._pipe_reader_loop,
-                args=(sess, loop),
-                name=f"ingest-reader-{camera_id}",
-                daemon=True,
-            )
-            sess.reader_thread = reader
+            sess.last_child_msg_mono = self._clock()
+            await self._spawn_worker_for_session(sess)
             self._sessions[camera_id] = sess
             sess.pump_task = asyncio.create_task(self._session_pump(sess))
-            reader.start()
+            sess.watchdog_task = asyncio.create_task(self._watchdog_loop(sess))
             return self.get_camera_processing_summary(camera_id)
+
+    async def _spawn_worker_for_session(self, sess: _ActiveIngestSession) -> None:
+        parent_conn, child_conn = self._ctx.Pipe(duplex=True)
+        proc = self._ctx.Process(
+            target=self._worker_target,
+            args=(child_conn,),
+            name=f"publivex-ingest-{sess.camera_id}",
+            daemon=True,
+        )
+        proc.start()
+        child_conn.close()
+
+        payload = sess.start_payload
+        try:
+            parent_conn.send(payload)
+        except Exception as exc:
+            try:
+                proc.terminate()
+                proc.join(timeout=1.0)
+            except Exception:
+                pass
+            parent_conn.close()
+            raise StreamManagerError(
+                "WORKER_LAUNCH_FAILED",
+                f"Failed to send configuration to ingestion worker: {scrub_sensitive_text(str(exc), raw_url=payload.get('url'), username=payload.get('username'), password=payload.get('password'))}",
+                http_status=500,
+            ) from exc
+
+        sess.proc = proc
+        sess.worker_pid = proc.pid
+        sess.parent_conn = parent_conn
+        sess.last_child_msg_mono = self._clock()
+        loop = asyncio.get_running_loop()
+        reader = threading.Thread(
+            target=self._pipe_reader_loop,
+            args=(sess, loop),
+            name=f"ingest-reader-{sess.camera_id}",
+            daemon=True,
+        )
+        sess.reader_thread = reader
+        reader.start()
+
+    async def _watchdog_loop(self, sess: _ActiveIngestSession) -> None:
+        timeout_s = float(self.config.child_silence_timeout_seconds)
+        poll_s = min(0.25, max(0.05, timeout_s / 4.0))
+        try:
+            while not sess.stop_evt.is_set() and not sess.terminal_sent:
+                await asyncio.sleep(poll_s)
+                if sess.stop_evt.is_set() or sess.terminal_sent:
+                    break
+                proc = sess.proc
+                if proc is None or not proc.is_alive():
+                    continue
+                if (self._clock() - sess.last_child_msg_mono) >= timeout_s:
+                    logger.warning(
+                        "Ingestion worker silent for >=%.2fs; terminating camera_id=%s pid=%s",
+                        timeout_s,
+                        sess.camera_id,
+                        sess.worker_pid,
+                    )
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                    sess.last_child_msg_mono = self._clock()
+        except asyncio.CancelledError:
+            raise
 
     def _pipe_reader_loop(self, sess: _ActiveIngestSession, loop: asyncio.AbstractEventLoop) -> None:
         conn = sess.parent_conn
+        proc = sess.proc
         q = sess.msg_queue
         if conn is None or q is None:
             return
         try:
             while not sess.stop_evt.is_set():
                 try:
+                    ready = conn.poll(0.1)
+                except (EOFError, OSError, ValueError):
+                    break
+
+                if not ready:
+                    # On Windows, TerminateProcess/proc.kill() does not always wake a blocking
+                    # ReadFile immediately if pipe handles overlap; poll process liveness explicitly.
+                    if proc is not None and not proc.is_alive():
+                        try:
+                            if not conn.poll(0.05):
+                                break
+                        except (EOFError, OSError, ValueError):
+                            break
+                    else:
+                        continue
+
+                try:
                     msg = conn.recv()
-                except (EOFError, OSError):
+                except (EOFError, OSError, ValueError):
                     break
 
                 if sess.source_mode == "LIVE":
                     if loop.is_closed():
                         break
-                    loop.call_soon_threadsafe(_enqueue_live_from_thread, q, msg)
+                    loop.call_soon_threadsafe(_enqueue_live_from_thread, q, msg, sess, self._clock())
                 else:
                     if loop.is_closed():
                         break
@@ -437,7 +555,7 @@ class StreamManager:
             if not loop.is_closed():
                 try:
                     if sess.source_mode == "LIVE":
-                        loop.call_soon_threadsafe(_enqueue_live_from_thread, q, None)
+                        loop.call_soon_threadsafe(_enqueue_live_from_thread, q, None, sess, None)
                     else:
                         asyncio.run_coroutine_threadsafe(q.put(None), loop).result(timeout=1.0)
                 except Exception:
@@ -461,9 +579,71 @@ class StreamManager:
                 msg = await q.get()
                 try:
                     if msg is None:
+                        proc_ref = sess.proc
+                        await self._cleanup_child_resources(sess)
+                        exitcode = proc_ref.exitcode if proc_ref is not None else None
+                        if not sess.terminal_sent and not sess.stop_evt.is_set():
+                            if sess.source_mode == "LIVE":
+                                now_m = self._clock()
+                                if sess.reconnect_started_mono is None:
+                                    sess.reconnect_started_mono = now_m
+                                if (now_m - sess.reconnect_started_mono) < float(self.config.live_reconnect_max_seconds):
+                                    sess.reconnect_count += 1
+                                    sess.state = "reconnecting"
+                                    sess.last_error = "Reconnecting"
+                                    await self._emit(
+                                        self._build_event(
+                                            sess,
+                                            event="status",
+                                            status="reconnecting",
+                                            camera_status="offline",
+                                            reason="worker_respawning",
+                                            error_message="Reconnecting",
+                                        )
+                                    )
+                                    await asyncio.sleep(min(0.25, float(self.config.live_reconnect_max_seconds) / 4.0))
+                                    if not sess.stop_evt.is_set():
+                                        try:
+                                            await self._spawn_worker_for_session(sess)
+                                            continue
+                                        except Exception as spawn_exc:
+                                            logger.warning("Failed respawning live worker: %s", spawn_exc)
+                            # Recorded child crash or live reconnect budget exhausted
+                            sess.state = "failed"
+                            term_reason = (
+                                "child_crashed"
+                                if (sess.source_mode == "RECORDED" or (exitcode is not None and exitcode != 0))
+                                else "RTSP_UNREACHABLE"
+                            )
+                            sess.last_error = (
+                                f"Ingestion worker process exited unexpectedly (code={exitcode})."
+                                if exitcode is not None and exitcode != 0
+                                else "Ingestion worker ended unexpectedly."
+                            )
+                            self._archive_ingestion_counts(sess)
+                            sess.terminal_sent = True
+                            await self.frame_bus.notify_session_ended(
+                                sess.session_id, sess.camera_id, term_reason, clear_queued=True
+                            )
+                            self._sessions.pop(sess.camera_id, None)
+                            await self._emit(
+                                self._build_event(
+                                    sess,
+                                    event="error",
+                                    status="failed",
+                                    camera_status=("offline" if sess.source_mode == "LIVE" else None),
+                                    reason=term_reason,
+                                    error_message=sess.last_error,
+                                )
+                            )
                         break
+
+                    sess.last_child_msg_mono = self._clock()
                     ev = msg.get("event")
+                    if ev == "heartbeat":
+                        continue
                     if ev == "frame":
+                        sess.reconnect_started_mono = None
                         arr = np.frombuffer(msg["bgr_bytes"], dtype=np.uint8).reshape(msg["shape"]).copy()
                         captured_at = datetime.fromisoformat(msg["captured_at_iso"]).astimezone(timezone.utc)
                         read_at_raw = msg.get("read_at_iso")
@@ -473,6 +653,10 @@ class StreamManager:
                             else captured_at
                         )
                         received_at_dt = utc_now()
+                        sample_mono = msg.get("sampled_mono")
+                        if sample_mono is None:
+                            sample_mono = self._clock()
+                            sess.sample_times_mono.append(float(sample_mono))
                         pkt = FramePacket(
                             camera_id=sess.camera_id,
                             camera_code=sess.camera_code,
@@ -491,9 +675,10 @@ class StreamManager:
                             timestamp_source=str(msg.get("timestamp_source") or "server_receive"),
                             read_at=read_at_dt,
                             received_at=received_at_dt,
+                            sampled_mono=float(sample_mono),
                         )
                         sess.frames_decoded = int(msg.get("frames_decoded") or sess.frames_decoded)
-                        sess.frames_sampled = int(msg.get("frames_sampled") or pkt.seq)
+                        sess.frames_sampled = max(sess.frames_sampled, int(msg.get("frames_sampled") or pkt.seq))
                         sess.timestamp_anomalies = int(msg.get("timestamp_anomalies") or sess.timestamp_anomalies)
                         sess.last_frame_at_utc = captured_at
                         sess.width = pkt.width
@@ -510,37 +695,17 @@ class StreamManager:
                             await self._emit(self._build_event(sess, event="stats", status=sess.state))
                     else:
                         await self._handle_session_control_msg(sess, msg)
-                        if ev in {"completed", "stopped", "error"}:
+                        if ev in {"completed", "completed_with_errors", "stopped", "error", "failed"}:
                             break
                 finally:
                     q.task_done()
         except asyncio.CancelledError:
             raise
         finally:
+            if sess.watchdog_task is not None and sess.watchdog_task is not asyncio.current_task():
+                sess.watchdog_task.cancel()
+                sess.watchdog_task = None
             await self._cleanup_child_resources(sess)
-            if not sess.terminal_sent and not sess.stop_evt.is_set():
-                # Unexpected pipe EOF (e.g., child crashed/killed)
-                exitcode = sess.proc.exitcode if sess.proc is not None else None
-                sess.state = "error"
-                sess.last_error = (
-                    f"Ingestion worker process exited unexpectedly (code={exitcode})."
-                    if exitcode is not None and exitcode != 0
-                    else "Ingestion worker ended unexpectedly."
-                )
-                sess.terminal_sent = True
-                await self.frame_bus.notify_session_ended(
-                    sess.session_id, sess.camera_id, "worker_crashed", clear_queued=True
-                )
-                self._sessions.pop(sess.camera_id, None)
-                await self._emit(
-                    self._build_event(
-                        sess,
-                        event="error",
-                        status="error",
-                        reason="worker_crashed",
-                        error_message=sess.last_error,
-                    )
-                )
 
     async def _handle_session_control_msg(self, sess: _ActiveIngestSession, msg: dict[str, Any]) -> None:
         ev = msg.get("event")
@@ -569,10 +734,11 @@ class StreamManager:
 
         if ev == "completed":
             sess.frames_decoded = int(msg.get("frames_decoded") or sess.frames_decoded)
-            sess.frames_sampled = int(msg.get("frames_sampled") or sess.frames_sampled)
+            sess.frames_sampled = max(sess.frames_sampled, int(msg.get("frames_sampled") or sess.frames_sampled))
             sess.timestamp_anomalies = int(msg.get("timestamp_anomalies") or sess.timestamp_anomalies)
             await self.frame_bus.drain_session(sess.session_id, timeout=10.0)
-            drops = self.frame_bus.get_session_drops(sess.session_id)
+            self._archive_ingestion_counts(sess)
+            drops = sess.pre_bus_drops + self.frame_bus.get_session_drops(sess.session_id)
             sess.state = "completed"
             sess.terminal_sent = True
             await self.frame_bus.notify_session_ended(
@@ -591,11 +757,40 @@ class StreamManager:
             )
             return
 
+        if ev == "completed_with_errors":
+            sess.frames_decoded = int(msg.get("frames_decoded") or sess.frames_decoded)
+            sess.frames_sampled = max(sess.frames_sampled, int(msg.get("frames_sampled") or sess.frames_sampled))
+            sess.timestamp_anomalies = int(msg.get("timestamp_anomalies") or sess.timestamp_anomalies)
+            await self.frame_bus.drain_session(sess.session_id, timeout=10.0)
+            self._archive_ingestion_counts(sess)
+            drops = sess.pre_bus_drops + self.frame_bus.get_session_drops(sess.session_id)
+            sess.state = "completed_with_errors"
+            warn_code = str(msg.get("warning") or msg.get("reason") or "TRUNCATED_OR_CORRUPT")
+            sess.last_error = str(msg.get("message") or warn_code)
+            sess.terminal_sent = True
+            await self.frame_bus.notify_session_ended(
+                sess.session_id, sess.camera_id, warn_code, clear_queued=False
+            )
+            self._sessions.pop(sess.camera_id, None)
+            await self._emit(
+                self._build_event(
+                    sess,
+                    event="completed_with_errors",
+                    status="completed_with_errors",
+                    camera_status=cam_status,
+                    reason=warn_code,
+                    error_message=sess.last_error,
+                    frames_dropped_override=drops,
+                )
+            )
+            return
+
         if ev == "stopped":
             sess.frames_decoded = int(msg.get("frames_decoded") or sess.frames_decoded)
-            sess.frames_sampled = int(msg.get("frames_sampled") or sess.frames_sampled)
+            sess.frames_sampled = max(sess.frames_sampled, int(msg.get("frames_sampled") or sess.frames_sampled))
             sess.timestamp_anomalies = int(msg.get("timestamp_anomalies") or sess.timestamp_anomalies)
-            drops = self.frame_bus.get_session_drops(sess.session_id)
+            self._archive_ingestion_counts(sess)
+            drops = sess.pre_bus_drops + self.frame_bus.get_session_drops(sess.session_id)
             reason = sess.stop_reason or str(msg.get("reason") or "user_stopped")
             sess.state = "stopped"
             sess.terminal_sent = True
@@ -615,9 +810,10 @@ class StreamManager:
             )
             return
 
-        if ev == "error":
-            drops = self.frame_bus.get_session_drops(sess.session_id)
-            sess.state = "error"
+        if ev in {"error", "failed"}:
+            self._archive_ingestion_counts(sess)
+            drops = sess.pre_bus_drops + self.frame_bus.get_session_drops(sess.session_id)
+            sess.state = "failed"
             sess.last_error = str(msg.get("message") or "Ingestion error")
             sess.terminal_sent = True
             await self.frame_bus.notify_session_ended(
@@ -628,7 +824,7 @@ class StreamManager:
                 self._build_event(
                     sess,
                     event="error",
-                    status="error",
+                    status="failed",
                     camera_status=cam_status,
                     reason=str(msg.get("code") or "RTSP_UNREACHABLE"),
                     error_message=sess.last_error,
@@ -683,19 +879,32 @@ class StreamManager:
     async def _cleanup_child_resources(self, sess: _ActiveIngestSession) -> None:
         proc = sess.proc
         conn = sess.parent_conn
-        sess.proc = None
-        sess.parent_conn = None
 
+        if proc is not None:
+            try:
+                await asyncio.to_thread(self._reap_process, proc, self.config.child_stop_timeout_seconds)
+            finally:
+                if sess.proc is proc:
+                    sess.proc = None
+        if sess.reader_thread is not None:
+            await asyncio.to_thread(sess.reader_thread.join, 0.5)
+            if sess.reader_thread.is_alive() and conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                if sess.parent_conn is conn:
+                    sess.parent_conn = None
+                conn = None
+                await asyncio.to_thread(sess.reader_thread.join, 1.0)
+            sess.reader_thread = None
         if conn is not None:
             try:
                 conn.close()
             except Exception:
                 pass
-        if sess.reader_thread is not None:
-            await asyncio.to_thread(sess.reader_thread.join, 1.5)
-            sess.reader_thread = None
-        if proc is not None:
-            await asyncio.to_thread(self._reap_process, proc, self.config.child_stop_timeout_seconds)
+            if sess.parent_conn is conn:
+                sess.parent_conn = None
 
     @staticmethod
     def _reap_process(proc: Any, stop_timeout: float) -> None:
@@ -736,6 +945,7 @@ class StreamManager:
                     "timestamp_anomalies": 0,
                 }
 
+            proc_to_reap = sess.proc
             sess.stop_evt.set()
             self._send_child_cmd(sess, {"cmd": "stop"})
 
@@ -748,10 +958,19 @@ class StreamManager:
                     except asyncio.QueueEmpty:
                         break
 
-            proc = sess.proc
+            if sess.watchdog_task is not None:
+                sess.watchdog_task.cancel()
+                try:
+                    await sess.watchdog_task
+                except asyncio.CancelledError:
+                    pass
+                sess.watchdog_task = None
+
+            proc = sess.proc or proc_to_reap
             if proc is not None:
                 await asyncio.to_thread(self._reap_process, proc, self.config.child_stop_timeout_seconds)
-                sess.proc = None
+                if sess.proc is proc:
+                    sess.proc = None
 
             if sess.pump_task is not None:
                 sess.pump_task.cancel()
@@ -761,11 +980,28 @@ class StreamManager:
                     pass
                 sess.pump_task = None
 
+            if sess.msg_queue is not None:
+                while not sess.msg_queue.empty():
+                    try:
+                        rem = sess.msg_queue.get_nowait()
+                        sess.msg_queue.task_done()
+                        if rem is not None and rem.get("event") == "frame":
+                            sess.pre_bus_drops += 1
+                    except asyncio.QueueEmpty:
+                        break
+
             await self._cleanup_child_resources(sess)
+            if proc_to_reap is not None:
+                await asyncio.to_thread(self._reap_process, proc_to_reap, self.config.child_stop_timeout_seconds)
+                try:
+                    proc_to_reap.close()
+                except Exception:
+                    pass
+            self._archive_ingestion_counts(sess)
             self._sessions.pop(camera_id, None)
 
+            bus_and_pre_drops = sess.pre_bus_drops + self.frame_bus.get_session_drops(sess.session_id)
             if not sess.terminal_sent:
-                drops = self.frame_bus.get_session_drops(sess.session_id)
                 sess.state = "stopped"
                 sess.terminal_sent = True
                 await self.frame_bus.notify_session_ended(
@@ -777,15 +1013,15 @@ class StreamManager:
                         event="stopped",
                         status="stopped",
                         reason=reason,
-                        frames_dropped_override=drops,
+                        frames_dropped_override=bus_and_pre_drops,
                     )
                 )
 
             return {
                 "session_id": sess.session_id,
-                "frames_decoded": sess.frames_decoded,
-                "frames_sampled": sess.frames_sampled,
-                "frames_dropped": self.frame_bus.get_session_drops(sess.session_id),
+                "frames_decoded": max(sess.frames_decoded, sess.mobile_sampler.frames_decoded if sess.mobile_sampler else 0),
+                "frames_sampled": max(sess.frames_sampled, sess.mobile_sampler.frames_sampled if sess.mobile_sampler else 0),
+                "frames_dropped": bus_and_pre_drops,
                 "timestamp_anomalies": sess.timestamp_anomalies,
                 "reconnect_count": sess.reconnect_count,
             }
@@ -803,5 +1039,6 @@ class StreamManager:
             "running_sessions": sum(1 for s in active if s.state == "running"),
             "starting_sessions": sum(1 for s in active if s.state == "starting"),
             "reconnecting_sessions": sum(1 for s in active if s.state == "reconnecting"),
+            "waiting_for_source_sessions": sum(1 for s in active if s.state == "waiting_for_source"),
             "frame_bus": self.frame_bus.health_snapshot(),
         }

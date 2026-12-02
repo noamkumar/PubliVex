@@ -7,7 +7,7 @@ import { ErrorState } from '../components/ErrorState'
 import { LoadingSpinner } from '../components/LoadingSpinner'
 import { useAsyncData } from '../hooks/useAsyncData'
 import { useStreamStatus } from '../hooks/useStreamStatus'
-import { getCameras } from '../services/api'
+import { getCameras, getSystemHealth } from '../services/api'
 import { MAX_MONITORED_CAMERAS } from '../utils/validators'
 
 export function MonitoringPage() {
@@ -17,7 +17,23 @@ export function MonitoringPage() {
 
   const [panelOverrides, setPanelOverrides] = useState([undefined, undefined, undefined, undefined])
   const [localFiles, setLocalFiles] = useState([null, null, null, null])
+  const [webrtcUnavailable, setWebrtcUnavailable] = useState(false)
   const createdUrlsRef = useRef(new Set())
+
+  useEffect(() => {
+    let cancelled = false
+    Promise.resolve()
+      .then(() => getSystemHealth())
+      .then((health) => {
+        if (!cancelled && health?.mobile_gateway?.aiortc_importable === false) {
+          setWebrtcUnavailable(true)
+        }
+      })
+      .catch(() => {})
+    return () => {
+      cancelled = true
+    }
+  }, [])
 
   useEffect(() => {
     const urls = createdUrlsRef.current
@@ -91,8 +107,8 @@ export function MonitoringPage() {
             <DemoBadge label="LOCAL SAMPLES SUPPORTED FOR IDLE SLOTS" />
           </div>
           <p className="mt-0.5 text-xs text-slate-500">
-            Mobile LIVE streams use WebRTC (Phase 3); active CCTV and Recorded cameras preview normalized frames
-            over /ws/frames (Phase 5). Analytics overlays arrive in Phase 6.
+            Mobile LIVE streams use WebRTC; active CCTV and Recorded cameras stream normalized frames and face-analysis
+            overlays over /ws/frames when face analysis is enabled.
           </p>
         </div>
 
@@ -132,6 +148,7 @@ export function MonitoringPage() {
             onSelectLocalFile={(file) => handleSelectLocalFile(idx, file)}
             onClearLocalFile={() => handleClearLocalFile(idx)}
             onRefreshCameras={reload}
+            webrtcUnavailable={webrtcUnavailable}
           />
         ))}
       </div>

@@ -2,36 +2,66 @@ import { useEffect, useRef, useState } from 'react'
 import { getStoredToken } from '../services/api'
 import { connectAuthenticatedWs } from '../services/ws'
 
+const FRAME_FIFO_CAP = 8
+const ANALYSIS_MAP_CAP = 24
+
+function safeRevokeUrl(url) {
+  if (!url) return
+  try {
+    URL.revokeObjectURL(url)
+  } catch {
+    // Ignore revoke errors
+  }
+}
+
 /**
- * Subscribe to /ws/frames/{cameraId} using paired text JSON (`frame_meta`) + binary JPEG messages.
- * Revokes prior object URLs immediately on replacement and on unmount/socket cleanup.
+ * Subscribe to /ws/frames/{cameraId} using paired text JSON (`frame_meta`) + binary JPEG messages
+ * plus optional Phase 6 `analysis_result` JSON messages keyed by `seq`.
+ *
+ * When `analysisEnabled` is false (Phase 5 raw ingestion mode), holds only 1 active ObjectURL
+ * and revokes the previous URL immediately on the next frame.
+ * When `analysisEnabled` is true (Phase 6), retains a FIFO cache of up to 8 frames by `seq`
+ * (revoking ObjectURLs as evicted or on cleanup) so the image and bounding boxes always match
+ * identically by `seq`.
  */
-export function useFramePreview(cameraId, enabled = false) {
+export function useFramePreview(cameraId, enabled = false, options = {}) {
+  const analysisEnabled = Boolean(options?.analysisEnabled)
+  const analysisEnabledRef = useRef(analysisEnabled)
+  analysisEnabledRef.current = analysisEnabled
+
   const activeUrlRef = useRef(null)
   const pendingMetaRef = useRef(null)
+  const frameCacheRef = useRef([])
+  const analysisCacheRef = useRef(new Map())
 
   const [state, setState] = useState({
     cameraId: null,
     connected: false,
     latestFrame: null,
+    matchedFrame: null,
+    latestAnalysis: null,
+    recentCandidates: [],
     processing: null,
     error: '',
   })
 
   useEffect(() => {
-    const revokeActiveUrl = () => {
+    const clearAllUrls = () => {
       if (activeUrlRef.current) {
-        try {
-          URL.revokeObjectURL(activeUrlRef.current)
-        } catch {
-          // Ignore
-        }
+        safeRevokeUrl(activeUrlRef.current)
         activeUrlRef.current = null
       }
+      if (frameCacheRef.current.length > 0) {
+        for (const entry of frameCacheRef.current) {
+          safeRevokeUrl(entry.dataUrl)
+        }
+        frameCacheRef.current = []
+      }
+      analysisCacheRef.current.clear()
     }
 
     if (!enabled || !cameraId || typeof window === 'undefined' || typeof window.WebSocket !== 'function') {
-      revokeActiveUrl()
+      clearAllUrls()
       return undefined
     }
     if (!getStoredToken()) {
@@ -70,6 +100,19 @@ export function useFramePreview(cameraId, enabled = false) {
       }, delay)
     }
 
+    const findBestMatchedEntry = () => {
+      const cache = frameCacheRef.current
+      const analyses = analysisCacheRef.current
+      for (let i = cache.length - 1; i >= 0; i -= 1) {
+        const frameEntry = cache[i]
+        const hit = analyses.get(frameEntry.seq)
+        if (hit) {
+          return { frame: frameEntry, analysis: hit }
+        }
+      }
+      return null
+    }
+
     const handlePairedBinary = (rawData) => {
       const meta = pendingMetaRef.current
       pendingMetaRef.current = null
@@ -80,18 +123,73 @@ export function useFramePreview(cameraId, enabled = false) {
           ? rawData
           : new Blob([rawData], { type: 'image/jpeg' })
       const objectUrl = URL.createObjectURL(blob)
-      revokeActiveUrl()
-      activeUrlRef.current = objectUrl
+      const frameObj = { ...meta, dataUrl: objectUrl }
 
+      if (!analysisEnabledRef.current) {
+        if (activeUrlRef.current) {
+          safeRevokeUrl(activeUrlRef.current)
+        }
+        activeUrlRef.current = objectUrl
+        setState((prev) => ({
+          ...prev,
+          cameraId,
+          error: '',
+          latestFrame: frameObj,
+          matchedFrame: null,
+        }))
+        return
+      }
+
+      if (activeUrlRef.current) {
+        safeRevokeUrl(activeUrlRef.current)
+        activeUrlRef.current = null
+      }
+      frameCacheRef.current.push(frameObj)
+      while (frameCacheRef.current.length > FRAME_FIFO_CAP) {
+        const evicted = frameCacheRef.current.shift()
+        safeRevokeUrl(evicted?.dataUrl)
+      }
+      const matched = findBestMatchedEntry()
       setState((prev) => ({
         ...prev,
         cameraId,
         error: '',
-        latestFrame: {
-          ...meta,
-          dataUrl: objectUrl,
-        },
+        latestFrame: frameObj,
+        matchedFrame: matched || prev.matchedFrame,
       }))
+    }
+
+    const handleAnalysisResult = (msg) => {
+      const seq = Number(msg.seq)
+      if (!Number.isFinite(seq)) return
+      analysisCacheRef.current.set(seq, msg)
+      while (analysisCacheRef.current.size > ANALYSIS_MAP_CAP) {
+        const oldestKey = analysisCacheRef.current.keys().next().value
+        analysisCacheRef.current.delete(oldestKey)
+      }
+
+      const matched = findBestMatchedEntry()
+      const candidateFaces = (msg.faces || []).filter((f) => f.kind === 'candidate')
+      setState((prev) => {
+        let nextRecent = prev.recentCandidates
+        if (candidateFaces.length > 0) {
+          const stamped = candidateFaces.map((f, idx) => ({
+            key: `${msg.session_id || 's'}-${seq}-${idx}`,
+            seq,
+            case_ref: f.case_ref || '',
+            score: f.score ?? null,
+            analyzed_at: msg.analyzed_at || null,
+          }))
+          nextRecent = [...stamped, ...prev.recentCandidates].slice(0, 6)
+        }
+        return {
+          ...prev,
+          cameraId,
+          latestAnalysis: msg,
+          matchedFrame: matched || prev.matchedFrame,
+          recentCandidates: nextRecent,
+        }
+      })
     }
 
     const connect = async () => {
@@ -134,6 +232,8 @@ export function useFramePreview(cameraId, enabled = false) {
               const msg = JSON.parse(event.data)
               if (msg?.type === 'frame_meta') {
                 pendingMetaRef.current = msg
+              } else if (msg?.type === 'analysis_result') {
+                handleAnalysisResult(msg)
               } else if (msg?.type === 'processing_status') {
                 setState((prev) => ({
                   ...prev,
@@ -169,7 +269,7 @@ export function useFramePreview(cameraId, enabled = false) {
       cancelled = true
       if (retryTimer) clearTimeout(retryTimer)
       cleanup()
-      revokeActiveUrl()
+      clearAllUrls()
     }
   }, [cameraId, enabled])
 
@@ -177,6 +277,9 @@ export function useFramePreview(cameraId, enabled = false) {
     return {
       connected: false,
       latestFrame: null,
+      matchedFrame: null,
+      latestAnalysis: null,
+      recentCandidates: [],
       processing: null,
       error: '',
     }

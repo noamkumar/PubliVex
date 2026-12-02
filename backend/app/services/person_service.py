@@ -28,6 +28,10 @@ from ai_engine.face_matching.similarity import (
 from ai_engine.feature_extraction.pipeline import QualityThresholds
 from ai_engine.worker import FaceEngineClient, FaceEngineError
 from app.config import Settings
+from app.database.backend import (
+    begin_write as immediate_transaction,
+    casefold_search as unicode_casefold_contains,
+)
 from app.database.base import to_utc_iso, utc_now
 from app.errors import AppError
 from app.models.biometric import FaceEmbedding, Person
@@ -48,21 +52,12 @@ from app.services.biometric_crypto import (
     encrypt_biometric_bytes,
     encrypt_embedding_vector,
 )
+from app.storage import InvalidStorageKeyError, MediaStorageError, build_media_store
 from app.services.image_intake import ProcessedFaceImage
 from app.services.mobile_service import SignalingRateLimiter
 
 logger = logging.getLogger(__name__)
 _person_write_lock = threading.Lock()
-
-
-def _begin_sqlite_immediate(db: Session) -> None:
-    bind = db.get_bind()
-    if bind is not None and bind.dialect.name == "sqlite":
-        db.execute(text("BEGIN IMMEDIATE"))
-
-
-def _escape_like(needle: str) -> str:
-    return needle.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 def build_quality_thresholds(settings: Settings) -> QualityThresholds:
@@ -395,8 +390,7 @@ def create_person_profile_only(
     settings: Settings,
     face_engine: FaceEngineClient,
 ) -> PersonDetailOut:
-    with _person_write_lock:
-        _begin_sqlite_immediate(db)
+    with _person_write_lock, immediate_transaction(db, auto_commit=False):
         dup = db.scalar(select(Person).where(func.lower(Person.case_ref) == payload.case_ref.lower()))
         if dup is not None:
             db.rollback()
@@ -579,25 +573,16 @@ def register_or_enroll_sync(
     enc_image_bytes = encrypt_biometric_bytes(processed.jpeg_bytes, settings)
     enc_vector_bytes = encrypt_embedding_vector(emb_bytes, dimension, settings)
 
-    storage_dir = settings.storage_reference_faces_dir
-    storage_dir.mkdir(parents=True, exist_ok=True)
-    storage_key = f"{uuid.uuid4().hex}.bin"
-    temp_path = storage_dir / f".tmp-{uuid.uuid4().hex}"
-    final_path = storage_dir / storage_key
-
-    # Atomic persistence order: write temp encrypted file -> single DB txn -> rename & commit
+    # Atomic persistence order: atomic write via MediaStore -> single DB txn -> cleanup file on DB error
+    store = build_media_store(settings)
     try:
-        with temp_path.open("wb") as handle:
-            handle.write(enc_image_bytes)
-            handle.flush()
-    except OSError as exc:
-        temp_path.unlink(missing_ok=True)
+        stored_media = store.put_bytes("reference_face", enc_image_bytes, ext="bin")
+    except (MediaStorageError, OSError) as exc:
         raise AppError(500, "BIOMETRIC_STORAGE_ERROR", "Unable to write encrypted biometric image.") from exc
 
     persisted_person_id: int | None = None
     try:
-        with _person_write_lock:
-            _begin_sqlite_immediate(db)
+        with _person_write_lock, immediate_transaction(db, auto_commit=False):
             now = utc_now()
             was_reenrollment = False
             replaced_old_embedding_id: int | None = None
@@ -646,10 +631,10 @@ def register_or_enroll_sync(
             persisted_person_id = person.id
 
             media = MediaObject(
-                storage_key=storage_key,
+                storage_key=stored_media.storage_key,
                 media_type="reference_face",
                 mime_type="application/octet-stream",
-                size_bytes=len(enc_image_bytes),
+                size_bytes=stored_media.size_bytes,
                 checksum=processed.sha256,
                 original_filename=None,
                 duration_seconds=None,
@@ -733,17 +718,20 @@ def register_or_enroll_sync(
                     },
                 )
 
-            temp_path.replace(final_path)
             db.commit()
     except IntegrityError as exc:
         db.rollback()
-        temp_path.unlink(missing_ok=True)
-        final_path.unlink(missing_ok=True)
+        try:
+            store.delete("reference_face", stored_media.storage_key)
+        except OSError:
+            pass
         raise AppError(409, "DUPLICATE_CASE_REF", "Profile conflicts with an existing record.") from exc
     except Exception:
         db.rollback()
-        temp_path.unlink(missing_ok=True)
-        final_path.unlink(missing_ok=True)
+        try:
+            store.delete("reference_face", stored_media.storage_key)
+        except OSError:
+            pass
         raise
 
     db.expire_all()
@@ -793,12 +781,10 @@ def list_persons_sync(
     if case_type and case_type != "all":
         stmt = stmt.where(Person.case_type == case_type)
     if q and q.strip():
-        escaped = _escape_like(q.strip().lower())
-        pattern = f"%{escaped}%"
         stmt = stmt.where(
             or_(
-                func.lower(Person.display_name).like(pattern, escape="\\"),
-                func.lower(Person.case_ref).like(pattern, escape="\\"),
+                unicode_casefold_contains(Person.display_name, q),
+                unicode_casefold_contains(Person.case_ref, q),
             )
         )
 
@@ -870,8 +856,7 @@ def update_person_sync(
     settings: Settings,
     face_engine: FaceEngineClient,
 ) -> PersonDetailOut:
-    with _person_write_lock:
-        _begin_sqlite_immediate(db)
+    with _person_write_lock, immediate_transaction(db, auto_commit=False):
         person = _load_person_or_404(db, person_id)
         if payload.case_ref is not None and payload.case_ref.strip().lower() != person.case_ref.lower():
             db.rollback()
@@ -921,8 +906,7 @@ def set_person_status_sync(
     face_engine: FaceEngineClient,
 ) -> PersonDetailOut:
     """Deactivate or reactivate a person profile without altering stored biometric assets."""
-    with _person_write_lock:
-        _begin_sqlite_immediate(db)
+    with _person_write_lock, immediate_transaction(db, auto_commit=False):
         person = _load_person_or_404(db, person_id)
         person.status = "active" if active else "inactive"
         person.updated_at = utc_now()
@@ -954,11 +938,13 @@ def get_decrypted_reference_image_sync(
     if active_emb is None or active_emb.source_media is None or not active_emb.source_media.is_active:
         raise AppError(404, "REFERENCE_IMAGE_NOT_FOUND", "No active reference image for this person.")
 
-    file_path = settings.storage_reference_faces_dir / active_emb.source_media.storage_key
-    if not file_path.is_file():
-        raise AppError(404, "REFERENCE_IMAGE_NOT_FOUND", "Encrypted reference image file is missing from storage.")
+    store = build_media_store(settings)
+    try:
+        enc_bytes = store.get_bytes("reference_face", active_emb.source_media.storage_key)
+    except (FileNotFoundError, InvalidStorageKeyError, MediaStorageError) as exc:
+        raise AppError(404, "MEDIA_MISSING", "Encrypted reference image file is missing from storage.") from exc
 
-    plaintext_jpeg = decrypt_biometric_bytes(file_path.read_bytes(), settings)
+    plaintext_jpeg = decrypt_biometric_bytes(enc_bytes, settings)
 
     if audit_view:
         record_audit_log(
@@ -985,15 +971,13 @@ def make_thumbnail_jpeg(jpeg_bytes: bytes, max_px: int = 128) -> bytes:
 
 def check_biometric_storage_integrity(db: Session, settings: Settings) -> dict[str, Any]:
     """Read-only storage audit: detect missing encrypted files and orphaned files without deleting anything."""
-    storage_dir = settings.storage_reference_faces_dir
+    store = build_media_store(settings)
     rows = list(
         db.scalars(select(MediaObject).where(MediaObject.media_type == "reference_face")).all()
     )
     expected_keys = {row.storage_key: row.id for row in rows}
 
-    disk_files = []
-    if storage_dir.is_dir():
-        disk_files = [p.name for p in storage_dir.iterdir() if p.is_file()]
+    disk_files = store.list_keys("reference_face")
     disk_set = set(disk_files)
 
     missing_files = [

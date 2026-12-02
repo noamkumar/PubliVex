@@ -7,6 +7,7 @@ from pydantic import ValidationError
 
 from ai_engine.worker import FaceEngineError
 from app.auth.security import get_current_user, require_admin
+from app.database.session import get_db
 from app.errors import AppError
 from app.models.user import User
 from app.schemas.biometric import (
@@ -21,10 +22,20 @@ from app.schemas.biometric import (
 )
 from app.services import person_service
 from app.services.audit_service import record_audit_log
+from app.services.erasure_service import erase_person_sync, get_person_erasure_preview_sync
 from app.services.image_intake import intake_uploaded_face_image
 from app.services.runtime import MobileRuntime, get_mobile_runtime
+from app.storage import build_media_store
+from pydantic import BaseModel, Field
+from sqlalchemy.orm import Session
 
 router = APIRouter(tags=["biometrics"])
+
+
+class PersonEraseRequest(BaseModel):
+    confirm_case_ref: str = Field(..., min_length=1, max_length=64)
+    reason_category: str = Field(..., min_length=1, max_length=32)
+    reason: str = Field(..., min_length=10, max_length=500)
 
 
 def _validate_person_create_form(
@@ -127,6 +138,8 @@ async def register_person_with_photo(
             )
 
     detail, analysis = await asyncio.to_thread(_run)
+    if runtime.gallery_cache is not None:
+        runtime.gallery_cache.invalidate()
     return PersonRegisterResponse(person=detail, analysis=FaceAnalysisResponse(**analysis))
 
 
@@ -160,6 +173,8 @@ async def enroll_existing_person(
             )
 
     detail, analysis = await asyncio.to_thread(_run)
+    if runtime.gallery_cache is not None:
+        runtime.gallery_cache.invalidate()
     return PersonRegisterResponse(person=detail, analysis=FaceAnalysisResponse(**analysis))
 
 
@@ -250,7 +265,10 @@ async def deactivate_person(
                 face_engine=runtime.face_engine,
             )
 
-    return await asyncio.to_thread(_run)
+    detail = await asyncio.to_thread(_run)
+    if runtime.gallery_cache is not None:
+        runtime.gallery_cache.invalidate()
+    return detail
 
 
 @router.post("/api/persons/{person_id}/reactivate", response_model=PersonDetailOut)
@@ -271,7 +289,10 @@ async def reactivate_person(
                 face_engine=runtime.face_engine,
             )
 
-    return await asyncio.to_thread(_run)
+    detail = await asyncio.to_thread(_run)
+    if runtime.gallery_cache is not None:
+        runtime.gallery_cache.invalidate()
+    return detail
 
 
 @router.get("/api/persons/{person_id}/reference-image")
@@ -371,3 +392,34 @@ async def warmup_face_engine(
 
     await asyncio.to_thread(_audit_ok)
     return EngineHealthOut(**status_dict, license_note_url="/docs/face-model-license.md")
+
+
+@router.get("/api/persons/{person_id}/erase/preview")
+def preview_person_erasure(
+    person_id: int,
+    _admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+) -> dict:
+    return get_person_erasure_preview_sync(db, person_id)
+
+
+@router.post("/api/persons/{person_id}/erase")
+def erase_person_data(
+    person_id: int,
+    payload: PersonEraseRequest,
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+    runtime: MobileRuntime = Depends(get_mobile_runtime),
+) -> dict:
+    store = runtime.media_store or build_media_store(runtime.settings)
+    return erase_person_sync(
+        db,
+        person_id=person_id,
+        confirm_case_ref=payload.confirm_case_ref,
+        reason_category=payload.reason_category,
+        reason=payload.reason,
+        actor=admin,
+        settings=runtime.settings,
+        store=store,
+        gallery_cache=runtime.gallery_cache,
+    )

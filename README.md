@@ -1,8 +1,8 @@
 # PubliVex
 
 Public-safety monitoring console.
-**Current status:** Phase 5 (Camera Registry, Mobile WebRTC Streaming, Face Enrollment, and Normalized Video Ingestion across all 4 source types).
-Detections, matching/alerts, tracking timelines, and reports remain **DEMO DATA** until later phases.
+**Current status:** Phase 8 (Camera Registry & Clock Skew Offsets, Mobile WebRTC Streaming, Face Enrollment, Normalized Video Ingestion, Face Matching & Verification, Within-Camera ByteTrack, Cross-Camera Chronological Sighting Timeline, and Persistent SQLite WAL Storage, Retention, Admin Erasure, Integrity Verification, and Encrypted Backup/Restore).
+Alerts and reports remain **DEMO DATA** until Phase 9.
 
 ---
 
@@ -49,12 +49,13 @@ pip install -r requirements.txt
 
 PubliVex uses InsightFace (`buffalo_l`: `det_10g` + `w600k_r50`) by default inside an isolated spawned worker process. The web server never downloads model weights at runtime.
 1. Ensure `buffalo_l` ONNX files exist under `backend/models/models/buffalo_l/` (offline manual placement or `insightface.utils.storage.download('models', 'buffalo_l', root='./models')`).
-2. Verify offline readiness and encrypted storage integrity:
+2. Verify offline readiness, biometric storage integrity, and guarded WebRTC import status:
    ```powershell
    .\.venv\Scripts\python.exe -m app.cli face-engine-check
    .\.venv\Scripts\python.exe -m app.cli check-biometric-storage
+   .\.venv\Scripts\python.exe -c "import av, aiortc; print(av.__version__, aiortc.__version__)"
    ```
-   *(Note: InsightFace states its pretrained model weights are for non-commercial research use only — see [docs/face-model-license.md](docs/face-model-license.md), [docs/face-enrollment.md](docs/face-enrollment.md), and [docs/face-quality-thresholds.md](docs/face-quality-thresholds.md).)*
+   *(If `av`/`aiortc` cannot load on a host, FastAPI startup, CCTV/recorded video ingestion, enrollment, and Phase 6 face matching still run; `GET /api/system/health` reports `mobile_gateway.aiortc_importable: false` and mobile live signaling returns `503 WEBRTC_UNAVAILABLE`. See [docs/face-matching.md](docs/face-matching.md), [docs/matching-thresholds.md](docs/matching-thresholds.md), [docs/face-model-license.md](docs/face-model-license.md), [docs/face-enrollment.md](docs/face-enrollment.md), and [docs/face-quality-thresholds.md](docs/face-quality-thresholds.md).)*
 
 ### Run Database Migrations & Start FastAPI (Single Worker Only)
 
@@ -81,18 +82,53 @@ python -m app.cli reset-password --username patrol1
 python -m app.cli deactivate-user --username patrol1
 ```
 
-### Run Backend Tests & Load Benchmark
+### Calibration, Benchmarks & Storage Operations CLI
+
+Run inside `PubliVex\backend`:
+
+#### SQLite Upgrades, Maintenance, Backups & Integrity (Phase 8)
 
 ```powershell
-pytest -v
-pytest -v -m model
+# Safe schema migration (creates pre-migration backup, verifies PRAGMA integrity, VACUUM)
+.\.venv\Scripts\python.exe -m app.cli db-upgrade
+
+# Online encrypted backup & verification (stop uvicorn before running restore!)
+.\.venv\Scripts\python.exe -m app.cli backup create
+.\.venv\Scripts\python.exe -m app.cli backup list
+.\.venv\Scripts\python.exe -m app.cli backup verify --backup backups\<BACKUP_ID>
+.\.venv\Scripts\python.exe -m app.cli backup prune --keep 7
+.\.venv\Scripts\python.exe -m app.cli restore --backup backups\<BACKUP_ID> --database-url sqlite:///./publivex.db --storage-root ./storage --force --allow-dev-overwrite
+
+# Integrity verification & WAL maintenance
+.\.venv\Scripts\python.exe -m app.cli check-integrity --deep --record
+.\.venv\Scripts\python.exe -m app.cli db-maintenance
+```
+
+See [docs/data-model.md](docs/data-model.md), [docs/storage-and-retention.md](docs/storage-and-retention.md), [docs/backup-restore.md](docs/backup-restore.md), [docs/sqlite-operations.md](docs/sqlite-operations.md), and [docs/phase8-test-coverage.md](docs/phase8-test-coverage.md).
+
+#### Calibration & Test / Load Suites
+
+Evaluate genuine/impostor similarity distributions (`<eval-dir>/<person_id>/{enroll,probe}` and `<eval-dir>/unknown`):
+
+```powershell
+.\.venv\Scripts\python.exe -m app.cli face-eval --eval-dir path\to\eval --csv scores.csv --record-calibration
+```
+
+Run backend tests and load/DB benchmarks inside `PubliVex\backend`:
+
+```powershell
+pytest -v -rs
+pytest -v -m model -rs
 pytest -v -m webrtc
 pytest -v -m rtsp
 python tools\mobile_load_test.py
 python tools\ingest_load_test.py
+python tools\analysis_load_test.py --cctv-only --ort-intra-threads 4 --ort-inter-threads 1
+python tools\make_synthetic_multicam.py
+python tools\phase8_benchmarks.py --rows 100000 --iterations 25 --contention-seconds 30
 ```
 
-*(Phase 5 live RTSP server integration tests require `mediamtx` via `MEDIAMTX_PATH` or `PATH`; see [docs/video-ingestion.md](docs/video-ingestion.md) and [docs/phase5-test-coverage.md](docs/phase5-test-coverage.md).)*
+*(Live RTSP server tests and CCTV load benchmarks use `mediamtx` via `MEDIAMTX_PATH` or `PATH`; see [docs/video-ingestion.md](docs/video-ingestion.md), [docs/face-matching.md](docs/face-matching.md), [docs/tracking-and-timeline.md](docs/tracking-and-timeline.md), [docs/matching-thresholds.md](docs/matching-thresholds.md), [docs/phase6-test-coverage.md](docs/phase6-test-coverage.md), and [docs/phase7-test-coverage.md](docs/phase7-test-coverage.md). For CPU deployments on 8–12+ logical CPUs, setting `FACE_ORT_INTRA_OP_THREADS=4` and `FACE_ORT_INTER_OP_THREADS=1` in `.env` is recommended; default `0` uses ONNX Runtime defaults.)*
 
 ---
 

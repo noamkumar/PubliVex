@@ -14,6 +14,7 @@ from app.config import Settings
 from app.services import mobile_service
 from app.services.session_guard import SessionGuard
 from app.services.status_hub import StatusHub
+from app.storage import MediaStore, build_media_store
 from camera_engine.mobile.gateway import MobileGatewayConfig, MobileStreamManager, StreamEvent
 
 logger = logging.getLogger(__name__)
@@ -52,7 +53,7 @@ class MobileRuntime:
             else (
                 "online"
                 if event.state == "connected"
-                else ("reconnecting" if event.state == "reconnecting" else "connecting")
+                else ("offline" if event.state == "reconnecting" else "connecting")
             )
         )
         await self.status_hub.broadcast_status(
@@ -104,7 +105,7 @@ class MobileRuntime:
 
 
 class AppRuntime(MobileRuntime):
-    """Extended runtime holding Phase 3-5 streaming, face-engine, and ingestion subsystems."""
+    """Extended runtime holding Phase 3-6 streaming, face-engine, ingestion, and matching subsystems."""
 
     def __init__(
         self,
@@ -114,6 +115,13 @@ class AppRuntime(MobileRuntime):
         stats_consumer: Any,
         preview_consumer: Any,
         stream_manager: Any,
+        media_store: MediaStore | None = None,
+        settings_manager: Any = None,
+        gallery_cache: Any = None,
+        event_writer: Any = None,
+        analysis_scheduler: Any = None,
+        face_match_consumer: Any = None,
+        retention_worker: Any = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
@@ -122,23 +130,80 @@ class AppRuntime(MobileRuntime):
         self.stats_consumer = stats_consumer
         self.preview_consumer = preview_consumer
         self.stream_manager = stream_manager
+        self.media_store = media_store
+        self.settings_manager = settings_manager
+        self.gallery_cache = gallery_cache
+        self.event_writer = event_writer
+        self.analysis_scheduler = analysis_scheduler
+        self.face_match_consumer = face_match_consumer
+        self.retention_worker = retention_worker
+
+    async def on_analysis_state_change(self, camera_id: int, analysis_summary: dict[str, Any]) -> None:
+        from app.services import processing_service
+
+        proc_summary = self.stream_manager.get_camera_processing_summary(camera_id)
+        session_id = proc_summary.get("session_id")
+        if session_id:
+            await asyncio.to_thread(
+                processing_service.persist_analysis_state_sync,
+                self.session_factory,
+                session_id,
+                analysis_summary,
+            )
+        proc_with_analysis = {**proc_summary, "analysis": analysis_summary}
+        payload = {
+            "type": "processing_state",
+            "event": "analysis_state",
+            "camera_id": camera_id,
+            "processing": proc_with_analysis,
+            "analysis": analysis_summary,
+            "error_message": analysis_summary.get("last_error"),
+        }
+        await self.status_hub.broadcast_status(payload)
+        await self.frame_hub.broadcast_status(
+            camera_id,
+            {
+                "type": "processing_status",
+                "event": "analysis_state",
+                "camera_id": camera_id,
+                "processing": proc_with_analysis,
+                "analysis": analysis_summary,
+                "error_message": analysis_summary.get("last_error"),
+            },
+        )
 
     async def on_ingest_event(self, event: Any) -> None:
         import asyncio
         from app.services import processing_service
 
+        is_terminal = event.event in {"completed", "completed_with_errors", "stopped", "error", "failed"}
+        if self.analysis_scheduler is not None:
+            if is_terminal:
+                analysis_summary = self.analysis_scheduler.finalize_session_summary(
+                    event.session_id, event.camera_id
+                )
+            else:
+                analysis_summary = self.analysis_scheduler.get_session_analysis_summary(event.session_id)
+        else:
+            analysis_summary = None
+
         await asyncio.to_thread(
             processing_service.persist_ingest_event_sync,
             self.session_factory,
             event,
+            analysis_summary,
         )
+        proc_summary = dict(event.summary or {})
+        if analysis_summary is not None:
+            proc_summary["analysis"] = analysis_summary
         payload = {
             "type": "processing_state",
             "event": event.event,
             "camera_id": event.camera_id,
             "camera_code": event.camera_code,
             "status": event.camera_status,
-            "processing": event.summary,
+            "processing": proc_summary,
+            "analysis": analysis_summary,
             "reason": event.reason,
             "error_message": event.error_message,
         }
@@ -152,7 +217,8 @@ class AppRuntime(MobileRuntime):
                     "type": "processing_status",
                     "event": event.event,
                     "camera_id": event.camera_id,
-                    "processing": event.summary,
+                    "processing": proc_summary,
+                    "analysis": analysis_summary,
                     "reason": event.reason,
                     "error_message": event.error_message,
                 },
@@ -167,7 +233,12 @@ def build_mobile_runtime(
     testing_fake_face_engine: FakeFaceEngine | None = None,
 ) -> AppRuntime:
     import asyncio
+    from app.services.analysis.event_writer import EventWriter
+    from app.services.analysis.gallery_cache import GalleryCache
+    from app.services.analysis.scheduler import AnalysisScheduler, FaceMatchConsumer
+    from app.services.analysis.settings_store import MatchingSettingsManager
     from app.services.frame_hub import FramePreviewHub
+    from app.services.retention_service import RetentionWorker
     from camera_engine.consumers import PreviewConsumer, StatsConsumer
     from camera_engine.frame_bus import FrameBus
     from camera_engine.stream_manager import IngestConfig, StreamManager
@@ -186,8 +257,18 @@ def build_mobile_runtime(
         job_timeout_seconds=settings.FACE_JOB_TIMEOUT_SECONDS,
         max_pending_jobs=settings.FACE_MAX_PENDING_JOBS,
         preload=settings.FACE_PRELOAD,
+        workers=settings.FACE_WORKERS,
+        ort_intra_op_threads=settings.FACE_ORT_INTRA_OP_THREADS,
+        ort_inter_op_threads=settings.FACE_ORT_INTER_OP_THREADS,
     )
     face_engine = FaceEngineClient(face_cfg, testing_fake=testing_fake_face_engine)
+
+    media_store = build_media_store(settings)
+    media_store.ensure_dirs()
+    settings_manager = MatchingSettingsManager(settings)
+    gallery_cache = GalleryCache(settings)
+    event_writer = EventWriter(settings=settings, session_factory=session_factory, media_store=media_store)
+    retention_worker = RetentionWorker(settings=settings, session_factory=session_factory, store=media_store)
 
     gw_config = MobileGatewayConfig(
         max_width=settings.MOBILE_VIDEO_MAX_WIDTH,
@@ -215,6 +296,10 @@ def build_mobile_runtime(
         assert runtime is not None
         await runtime.on_ingest_event(event)
 
+    async def _dispatch_analysis_state(cam_id: int, analysis_summary: dict[str, Any]) -> None:
+        assert runtime is not None
+        await runtime.on_analysis_state_change(cam_id, analysis_summary)
+
     gateway = MobileStreamManager(
         config=gw_config,
         on_event=_dispatch_event,
@@ -233,8 +318,22 @@ def build_mobile_runtime(
         on_preview_frame=frame_hub.broadcast_frame,
         jpeg_quality=settings.FRAME_JPEG_QUALITY,
     )
+    analysis_scheduler = AnalysisScheduler(
+        settings=settings,
+        session_factory=session_factory,
+        face_engine=face_engine,
+        gallery_cache=gallery_cache,
+        settings_manager=settings_manager,
+        event_writer=event_writer,
+        frame_bus=frame_bus,
+        on_analysis_result=frame_hub.broadcast_analysis_result,
+        on_state_change=_dispatch_analysis_state,
+    )
+    face_match_consumer = FaceMatchConsumer(analysis_scheduler)
+
     frame_bus.register_consumer(stats_consumer)
     frame_bus.register_consumer(preview_consumer)
+    frame_bus.register_consumer(face_match_consumer)
 
     ingest_cfg = IngestConfig(
         max_concurrent=settings.MAX_CONCURRENT_PROCESSING,
@@ -247,6 +346,7 @@ def build_mobile_runtime(
         rtsp_transport=settings.RTSP_TRANSPORT,
         recorded_credits=settings.RECORDED_CREDITS,
         child_stop_timeout_seconds=settings.CHILD_STOP_TIMEOUT_SECONDS,
+        child_silence_timeout_seconds=settings.CHILD_SILENCE_TIMEOUT_SECONDS,
     )
     stream_manager = StreamManager(
         config=ingest_cfg,
@@ -255,6 +355,7 @@ def build_mobile_runtime(
         mobile_gateway=gateway,
         on_event=_dispatch_ingest_event,
     )
+    analysis_scheduler.attach_pipeline(stream_manager=stream_manager, frame_bus=frame_bus)
     session_guard.attach_stream_manager(stream_manager)
 
     runtime = AppRuntime(
@@ -272,6 +373,13 @@ def build_mobile_runtime(
         stats_consumer=stats_consumer,
         preview_consumer=preview_consumer,
         stream_manager=stream_manager,
+        media_store=media_store,
+        settings_manager=settings_manager,
+        gallery_cache=gallery_cache,
+        event_writer=event_writer,
+        analysis_scheduler=analysis_scheduler,
+        face_match_consumer=face_match_consumer,
+        retention_worker=retention_worker,
     )
     return runtime
 

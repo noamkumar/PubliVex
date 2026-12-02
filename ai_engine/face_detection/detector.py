@@ -45,8 +45,18 @@ class SCRFDDetectorWrapper:
         except Exception:
             self.providers_in_use = []
 
-    def detect(self, bgr_image: np.ndarray) -> list[DetectedFace]:
-        bboxes, kpss = self._det_model.detect(bgr_image, max_num=0, metric="default")
+    def detect(
+        self,
+        bgr_image: np.ndarray,
+        *,
+        input_size: tuple[int, int] | None = None,
+    ) -> list[DetectedFace]:
+        if input_size is not None:
+            bboxes, kpss = self._det_model.detect(
+                bgr_image, input_size=input_size, max_num=0, metric="default"
+            )
+        else:
+            bboxes, kpss = self._det_model.detect(bgr_image, max_num=0, metric="default")
         if bboxes is None or len(bboxes) == 0:
             return []
 

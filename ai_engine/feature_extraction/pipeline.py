@@ -414,3 +414,91 @@ def _align_and_extract_safe(
         return aligned, vec, None
     except Exception as exc:
         return None, None, str(exc) or "Failed extracting facial feature vector."
+
+
+def run_frame_analysis(
+    *,
+    bgr_image: np.ndarray,
+    detector: Any,
+    recognizer: Any,
+    model_meta: dict[str, Any],
+    det_size: int | None = None,
+    max_faces: int = 20,
+) -> dict[str, Any]:
+    """Run multi-face detection + alignment + embedding extraction on a frame without enrollment rejections."""
+    import inspect
+
+    height, width = int(bgr_image.shape[0]), int(bgr_image.shape[1])
+    t0 = time.perf_counter()
+    if det_size is not None and "input_size" in inspect.signature(detector.detect).parameters:
+        faces: list[DetectedFace] = detector.detect(bgr_image, input_size=(int(det_size), int(det_size)))
+    else:
+        faces = detector.detect(bgr_image)
+    t_detect_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+
+    sorted_faces = sorted(faces, key=lambda item: item.area, reverse=True)
+    cap = max(1, int(max_faces))
+    kept_faces = sorted_faces[:cap]
+    faces_skipped_cap = max(0, len(sorted_faces) - len(kept_faces))
+    expected_dim = int(model_meta["dimension"])
+
+    t_embed_start = time.perf_counter()
+    face_results: list[dict[str, Any]] = []
+    for face in kept_faces:
+        x1, y1, x2, y2 = face.bbox
+        border_touch = bool(x1 <= 1.0 or y1 <= 1.0 or x2 >= (width - 2.0) or y2 >= (height - 2.0))
+        bbox_norm = {
+            "x": round(max(0.0, min(1.0, x1 / max(width, 1))), 6),
+            "y": round(max(0.0, min(1.0, y1 / max(height, 1))), 6),
+            "w": round(max(0.0, min(1.0, (x2 - x1) / max(width, 1))), 6),
+            "h": round(max(0.0, min(1.0, (y2 - y1) / max(height, 1))), 6),
+        }
+        landmarks_px = [[round(float(pt[0]), 2), round(float(pt[1]), 2)] for pt in face.landmarks]
+        landmarks_norm = [
+            {
+                "x": round(max(0.0, min(1.0, pt[0] / max(width, 1))), 6),
+                "y": round(max(0.0, min(1.0, pt[1] / max(height, 1))), 6),
+            }
+            for pt in face.landmarks
+        ]
+        _aligned_bgr, vector, embed_error = _align_and_extract_safe(
+            bgr_image=bgr_image,
+            primary=face,
+            recognizer=recognizer,
+            expected_dim=expected_dim,
+            skip_embedding=False,
+        )
+        emb_bytes: bytes | None = (
+            vector.astype("<f4", copy=False).tobytes()
+            if vector is not None and embed_error is None
+            else None
+        )
+        face_results.append(
+            {
+                "bbox": [round(float(x1), 2), round(float(y1), 2), round(float(x2), 2), round(float(y2), 2)],
+                "bbox_norm": bbox_norm,
+                "landmarks": landmarks_px,
+                "landmarks_norm": landmarks_norm,
+                "det_score": round(float(face.det_score), 4),
+                "face_px": round(float(face.face_px), 2),
+                "border_touch": border_touch,
+                "embedding_bytes": emb_bytes,
+                "embedding_error": embed_error,
+            }
+        )
+    t_embed_ms = round((time.perf_counter() - t_embed_start) * 1000.0, 2)
+    t_total_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+
+    return {
+        "engine": {
+            **model_meta,
+            "alignment_spec": ALIGNMENT_SPEC,
+            "embedding_normalization": EMBEDDING_NORMALIZATION,
+            "similarity_metric": SIMILARITY_METRIC,
+        },
+        "image": {"width": width, "height": height},
+        "faces_detected": len(sorted_faces),
+        "faces_skipped_cap": faces_skipped_cap,
+        "faces": face_results,
+        "timings_ms": {"detect": t_detect_ms, "embed": t_embed_ms, "total": t_total_ms},
+    }

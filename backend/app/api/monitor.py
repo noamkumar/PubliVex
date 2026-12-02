@@ -15,7 +15,7 @@ from app.schemas.mobile import (
 )
 from app.services import mobile_service
 from app.services.runtime import MobileRuntime, get_mobile_runtime
-from camera_engine.mobile.gateway import GatewayError
+from camera_engine.mobile.gateway import GatewayError, check_webrtc_available
 
 router = APIRouter(prefix="/api/cameras", tags=["monitoring-webrtc"])
 
@@ -52,17 +52,33 @@ async def viewer_webrtc_offer(
     if not cam.is_enabled:
         raise AppError(409, "CAMERA_DISABLED", "Camera is disabled.")
 
+    webrtc_ok, webrtc_err = check_webrtc_available()
+    if not webrtc_ok:
+        msg = f"Mobile WebRTC streaming is unavailable on this server ({webrtc_err})."
+        mobile_service.record_signaling_rejection(
+            db,
+            user_id=current_user.id,
+            camera_id=camera_id,
+            code="WEBRTC_UNAVAILABLE",
+            reason=msg,
+        )
+        raise AppError(503, "WEBRTC_UNAVAILABLE", msg)
+
+    current_user_id = current_user.id
+    if db.in_transaction():
+        db.commit()
+
     try:
         result = await runtime.gateway.accept_viewer_offer(
             camera_id=camera_id,
-            viewer_user_id=current_user.id,
+            viewer_user_id=current_user_id,
             sdp=payload.sdp,
             sdp_type=payload.type,
         )
     except GatewayError as exc:
         mobile_service.record_signaling_rejection(
             db,
-            user_id=current_user.id,
+            user_id=current_user_id,
             camera_id=camera_id,
             code=exc.code,
             reason=exc.message,

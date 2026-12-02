@@ -5,19 +5,48 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import inspect
 import logging
+import re
 import time
 from typing import Any, Awaitable, Callable
 from uuid import uuid4
-
-from aiortc import RTCConfiguration, RTCIceServer, RTCPeerConnection, RTCSessionDescription, VideoStreamTrack
-from aiortc.contrib.media import MediaRelay
-from aiortc.mediastreams import MediaStreamError
 
 from camera_engine.mobile.frame_slot import LatestFrameSlot
 from camera_engine.mobile.sdp_validation import SdpValidationError, count_ice_candidates, validate_sdp_offer
 from camera_engine.mobile.stats import SlidingWindowStats
 
 logger = logging.getLogger(__name__)
+
+
+def sanitize_webrtc_error(exc: BaseException) -> str:
+    """Return a concise single-line error description free of host filesystem paths."""
+    raw = str(exc) if str(exc) else type(exc).__name__
+    first_line = raw.splitlines()[0].strip() if raw.splitlines() else type(exc).__name__
+    first_line = re.sub(r"[A-Za-z]:\\[^\s'\"<>]+", "<path>", first_line)
+    first_line = re.sub(r"/[^\s'\"<>]+", "<path>", first_line)
+    return f"{type(exc).__name__}: {first_line}"[:200]
+
+
+def check_webrtc_available() -> tuple[bool, str | None]:
+    """Lazily verify whether av and aiortc can be imported without crashing app startup."""
+    try:
+        import av  # noqa: F401
+        import aiortc  # noqa: F401
+        from aiortc import (  # noqa: F401
+            RTCConfiguration,
+            RTCIceServer,
+            RTCPeerConnection,
+            RTCSessionDescription,
+            VideoStreamTrack,
+        )
+        from aiortc.contrib.media import MediaRelay  # noqa: F401
+        from aiortc.mediastreams import MediaStreamError  # noqa: F401
+
+        _ = av, aiortc
+        return True, None
+    except BaseException as exc:
+        if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+            raise
+        return False, sanitize_webrtc_error(exc)
 
 
 def _utc_now() -> datetime:
@@ -73,50 +102,69 @@ class StreamEvent:
     final_camera_status: str | None = None
 
 
-class LatestFrameRelaySourceTrack(VideoStreamTrack):
-    """Latest-frame track fed by the always-on publisher consumer loop.
+_RELAY_TRACK_CLS: type[Any] | None = None
 
-    Holds only the newest frame reference so MediaRelay subscribers with
-    buffered=False never build queues or stall behind slow viewers.
-    """
 
-    kind = "video"
+def create_relay_source_track() -> Any:
+    """Lazily construct a LatestFrameRelaySourceTrack inheriting from aiortc.VideoStreamTrack."""
+    global _RELAY_TRACK_CLS
+    if _RELAY_TRACK_CLS is None:
+        from aiortc import VideoStreamTrack
+        from aiortc.mediastreams import MediaStreamError
 
-    def __init__(self) -> None:
-        super().__init__()
-        self._frame: Any = None
-        self._latest_seq: int = 0
-        self._emitted_seq: int = 0
-        self._closed: bool = False
-        self._event: asyncio.Event = asyncio.Event()
+        class _LatestFrameRelaySourceTrack(VideoStreamTrack):
+            kind = "video"
 
-    def push(self, frame: Any, sequence: int) -> None:
-        if self._closed:
-            return
-        self._frame = frame
-        self._latest_seq = sequence
-        self._event.set()
+            def __init__(self) -> None:
+                super().__init__()
+                self._frame: Any = None
+                self._latest_seq: int = 0
+                self._emitted_seq: int = 0
+                self._closed: bool = False
+                self._event: asyncio.Event = asyncio.Event()
 
-    def stop(self) -> None:
-        if not self._closed:
-            self._closed = True
-            self._frame = None
-            self._event.set()
-        try:
-            super().stop()
-        except Exception:
-            pass
+            def push(self, frame: Any, sequence: int) -> None:
+                if self._closed:
+                    return
+                self._frame = frame
+                self._latest_seq = sequence
+                self._event.set()
 
-    async def recv(self) -> Any:
-        while not self._closed:
-            if self._frame is not None and self._latest_seq > self._emitted_seq:
-                self._emitted_seq = self._latest_seq
-                return self._frame
-            self._event.clear()
-            if not self._closed and self._frame is not None and self._latest_seq > self._emitted_seq:
-                continue
-            await self._event.wait()
-        raise MediaStreamError("Relay source track stopped")
+            def stop(self) -> None:
+                if not self._closed:
+                    self._closed = True
+                    self._frame = None
+                    self._event.set()
+                try:
+                    super().stop()
+                except Exception:
+                    pass
+
+            async def recv(self) -> Any:
+                while not self._closed:
+                    if self._frame is not None and self._latest_seq > self._emitted_seq:
+                        self._emitted_seq = self._latest_seq
+                        return self._frame
+                    self._event.clear()
+                    if not self._closed and self._frame is not None and self._latest_seq > self._emitted_seq:
+                        continue
+                    await self._event.wait()
+                raise MediaStreamError("Relay source track stopped")
+
+        _RELAY_TRACK_CLS = _LatestFrameRelaySourceTrack
+    return _RELAY_TRACK_CLS()
+
+
+def _create_media_relay() -> Any:
+    from aiortc.contrib.media import MediaRelay
+
+    return MediaRelay()
+
+
+def _make_rtc_session_description(sdp: str, sdp_type: str) -> Any:
+    from aiortc import RTCSessionDescription
+
+    return RTCSessionDescription(sdp=sdp, type=sdp_type)
 
 
 @dataclass(slots=True)
@@ -141,8 +189,8 @@ class _ActiveStreamSession:
     connect_started_mono: float
     stats: SlidingWindowStats
     frame_slot: LatestFrameSlot
-    relay: MediaRelay
-    relay_source: LatestFrameRelaySourceTrack
+    relay: Any
+    relay_source: Any
     connected_at_utc: datetime | None = None
     reconnecting_since_mono: float | None = None
     reconnect_count: int = 0
@@ -155,7 +203,9 @@ class _ActiveStreamSession:
     last_forwarded_pts: int | None = None
 
 
-def default_pc_factory(ice_servers: list[dict[str, Any]]) -> RTCPeerConnection:
+def default_pc_factory(ice_servers: list[dict[str, Any]]) -> Any:
+    from aiortc import RTCConfiguration, RTCIceServer, RTCPeerConnection
+
     rtc_servers = [RTCIceServer(urls=item["urls"]) for item in ice_servers if item.get("urls")]
     return RTCPeerConnection(configuration=RTCConfiguration(iceServers=rtc_servers))
 
@@ -266,6 +316,13 @@ class MobileStreamManager:
         user_agent: str | None = None,
     ) -> dict[str, Any]:
         """Validate a phone's WebRTC offer, enforce single-publisher rule, and return SDP answer."""
+        webrtc_ok, webrtc_err = check_webrtc_available()
+        if not webrtc_ok:
+            raise GatewayError(
+                "WEBRTC_UNAVAILABLE",
+                f"Mobile WebRTC streaming is unavailable on this server ({webrtc_err}).",
+                http_status=503,
+            )
         try:
             sdp_info = validate_sdp_offer(
                 sdp,
@@ -336,8 +393,8 @@ class MobileStreamManager:
                         clock=self._clock,
                     ),
                     frame_slot=LatestFrameSlot(),
-                    relay=MediaRelay(),
-                    relay_source=LatestFrameRelaySourceTrack(),
+                    relay=_create_media_relay(),
+                    relay_source=create_relay_source_track(),
                 )
                 previous_state = "idle"
                 self._sessions[camera_id] = session
@@ -348,7 +405,7 @@ class MobileStreamManager:
             self._wire_publisher_callbacks(session, pc, gen)
 
             try:
-                await pc.setRemoteDescription(RTCSessionDescription(sdp=sdp, type="offer"))
+                await pc.setRemoteDescription(_make_rtc_session_description(sdp=sdp, sdp_type="offer"))
                 answer = await pc.createAnswer()
                 await pc.setLocalDescription(answer)
                 await self._gather_ice_complete(pc, self.config.ice_gather_timeout_seconds)
@@ -520,6 +577,8 @@ class MobileStreamManager:
         track: Any,
         generation: int,
     ) -> None:
+        from aiortc.mediastreams import MediaStreamError
+
         try:
             while session.state != "ended" and session.generation == generation:
                 frame = await track.recv()
@@ -642,6 +701,13 @@ class MobileStreamManager:
         sdp_type: str,
     ) -> dict[str, Any]:
         """Validate a desktop viewer's recvonly SDP offer and attach an unbuffered relay track."""
+        webrtc_ok, webrtc_err = check_webrtc_available()
+        if not webrtc_ok:
+            raise GatewayError(
+                "WEBRTC_UNAVAILABLE",
+                f"Mobile WebRTC streaming is unavailable on this server ({webrtc_err}).",
+                http_status=503,
+            )
         try:
             sdp_info = validate_sdp_offer(
                 sdp,
@@ -686,7 +752,7 @@ class MobileStreamManager:
             self._wire_viewer_callbacks(camera_id, session.session_id, viewer_id, pc)
 
             try:
-                await pc.setRemoteDescription(RTCSessionDescription(sdp=sdp, type="offer"))
+                await pc.setRemoteDescription(_make_rtc_session_description(sdp=sdp, sdp_type="offer"))
                 answer = await pc.createAnswer()
                 await pc.setLocalDescription(answer)
                 await self._gather_ice_complete(pc, self.config.ice_gather_timeout_seconds)
@@ -1085,7 +1151,10 @@ class MobileStreamManager:
 
     def health_snapshot(self) -> dict[str, Any]:
         active = [s for s in self._sessions.values() if s.state != "ended"]
+        webrtc_ok, webrtc_err = check_webrtc_available()
         return {
+            "aiortc_importable": webrtc_ok,
+            "error": webrtc_err,
             "active_publishers": len(active),
             "connected_streams": sum(1 for s in active if s.state == "connected"),
             "connecting_streams": sum(1 for s in active if s.state == "connecting"),

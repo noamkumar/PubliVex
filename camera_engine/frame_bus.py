@@ -2,8 +2,10 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 import asyncio
+from collections import OrderedDict, deque
 from dataclasses import dataclass, field
 import logging
+import time
 from typing import Any, Awaitable, Callable, Literal
 
 from camera_engine.frame_packet import FramePacket
@@ -56,10 +58,18 @@ class FrameBus:
         self,
         *,
         on_drop: Callable[[str, int, str], Awaitable[None] | None] | None = None,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._consumers: dict[str, _ConsumerRegistration] = {}
         self._session_drops: dict[str, int] = {}
+        self._consumer_session_drops: dict[tuple[str, str], int] = {}
+        self._session_published: dict[str, int] = {}
+        self._session_sample_times: dict[str, deque[float]] = {}
+        self._ended_consumer_session_drops: OrderedDict[tuple[str, str], int] = OrderedDict()
+        self._ended_session_published: OrderedDict[str, int] = OrderedDict()
+        self._ended_session_sample_times: OrderedDict[str, deque[float]] = OrderedDict()
         self._on_drop = on_drop
+        self._clock = clock
         self._started: bool = False
 
     def register_consumer(self, consumer: FrameConsumer) -> None:
@@ -160,6 +170,16 @@ class FrameBus:
         if not self._started:
             await self.start()
 
+        now_mono = self._clock()
+        if packet.sampled_mono is None:
+            object.__setattr__(packet, "sampled_mono", now_mono)
+        self._session_published[packet.session_id] = self._session_published.get(packet.session_id, 0) + 1
+        stimes = self._session_sample_times.get(packet.session_id)
+        if stimes is None:
+            stimes = deque(maxlen=4096)
+            self._session_sample_times[packet.session_id] = stimes
+        stimes.append(float(packet.sampled_mono))
+
         drops_this_call = 0
         for reg in list(self._consumers.values()):
             self._start_consumer_task(reg)
@@ -177,6 +197,8 @@ class FrameBus:
                         q.task_done()
                         reg.drops_total += 1
                         self._session_drops[packet.session_id] = self._session_drops.get(packet.session_id, 0) + 1
+                        ck = (reg.consumer.name, packet.session_id)
+                        self._consumer_session_drops[ck] = self._consumer_session_drops.get(ck, 0) + 1
                         drops_this_call += 1
                     except asyncio.QueueEmpty:
                         pass
@@ -224,8 +246,26 @@ class FrameBus:
                         try:
                             q.get_nowait()
                             q.task_done()
+                            ck = (reg.consumer.name, session_id)
+                            self._consumer_session_drops[ck] = self._consumer_session_drops.get(ck, 0) + 1
+                            reg.drops_total += 1
                         except asyncio.QueueEmpty:
                             break
+        # Persist ended counters before consumer teardown / dict cleanup
+        if session_id in self._session_published:
+            self._ended_session_published[session_id] = self._session_published[session_id]
+            while len(self._ended_session_published) > 256:
+                self._ended_session_published.popitem(last=False)
+        if session_id in self._session_sample_times:
+            self._ended_session_sample_times[session_id] = deque(self._session_sample_times[session_id], maxlen=4096)
+            while len(self._ended_session_sample_times) > 256:
+                self._ended_session_sample_times.popitem(last=False)
+        for ck, dcount in list(self._consumer_session_drops.items()):
+            if ck[1] == session_id:
+                self._ended_consumer_session_drops[ck] = dcount
+                while len(self._ended_consumer_session_drops) > 512:
+                    self._ended_consumer_session_drops.popitem(last=False)
+
         for reg in list(self._consumers.values()):
             reg.queues.pop(session_id, None)
             if session_id in reg.queue_order:
@@ -235,10 +275,31 @@ class FrameBus:
                 await reg.consumer.on_session_ended(session_id, camera_id, reason)
             except Exception:
                 logger.exception("Consumer '%s' on_session_ended failed", reg.consumer.name)
+
         self._session_drops.pop(session_id, None)
+        self._session_published.pop(session_id, None)
+        self._session_sample_times.pop(session_id, None)
+        for ck in [k for k in self._consumer_session_drops if k[1] == session_id]:
+            self._consumer_session_drops.pop(ck, None)
 
     def get_session_drops(self, session_id: str) -> int:
         return self._session_drops.get(session_id, 0)
+
+    def get_consumer_session_drops(self, consumer_name: str, session_id: str) -> int:
+        ck = (consumer_name, session_id)
+        if ck in self._consumer_session_drops:
+            return self._consumer_session_drops[ck]
+        return self._ended_consumer_session_drops.get(ck, 0)
+
+    def get_session_published(self, session_id: str) -> int:
+        if session_id in self._session_published:
+            return self._session_published[session_id]
+        return self._ended_session_published.get(session_id, 0)
+
+    def get_session_sample_times(self, session_id: str) -> deque[float]:
+        if session_id in self._session_sample_times:
+            return self._session_sample_times[session_id]
+        return self._ended_session_sample_times.get(session_id, deque())
 
     def health_snapshot(self) -> dict[str, Any]:
         consumers_info: dict[str, Any] = {}

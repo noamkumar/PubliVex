@@ -6,7 +6,6 @@ from typing import Any
 from sqlalchemy import (
     Boolean,
     CheckConstraint,
-    DateTime,
     Float,
     ForeignKey,
     Index,
@@ -19,11 +18,15 @@ from sqlalchemy import (
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from app.database.base import Base, utc_now
+from app.database.base import Base, UTCTimestamp, utc_now
 
 
 class Person(Base):
     __tablename__ = "persons"
+    __table_args__ = (
+        CheckConstraint("case_type IN ('missing_child', 'criminal', 'other')", name="ck_persons_case_type"),
+        CheckConstraint("status IN ('active', 'inactive', 'archived', 'resolved')", name="ck_persons_status"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     case_ref: Mapped[str] = mapped_column(String(64), nullable=False)
@@ -34,8 +37,8 @@ class Person(Base):
     created_by: Mapped[int] = mapped_column(
         ForeignKey("users.id", ondelete="RESTRICT"), nullable=False, index=True
     )
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
+    created_at: Mapped[datetime] = mapped_column(UTCTimestamp(), nullable=False, default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(UTCTimestamp(), nullable=False, default=utc_now)
 
     creator = relationship("User", foreign_keys=[created_by])
     embeddings: Mapped[list["FaceEmbedding"]] = relationship(
@@ -50,6 +53,7 @@ class FaceEmbedding(Base):
     __tablename__ = "face_embeddings"
     __table_args__ = (
         CheckConstraint("authorization_confirmed", name="ck_face_embeddings_auth_confirmed"),
+        CheckConstraint("dimension > 0", name="ck_face_embeddings_dimension_pos"),
         Index("ix_face_embeddings_person_active", "person_id", "is_active"),
         Index(
             "uq_face_embeddings_one_active_per_person",
@@ -86,8 +90,8 @@ class FaceEmbedding(Base):
     warnings_acknowledged: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     replace_reason: Mapped[str | None] = mapped_column(String(500), nullable=True)
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
-    deactivated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(UTCTimestamp(), nullable=False, default=utc_now)
+    deactivated_at: Mapped[datetime | None] = mapped_column(UTCTimestamp(), nullable=True)
     deactivated_reason: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
     person: Mapped[Person] = relationship("Person", back_populates="embeddings")

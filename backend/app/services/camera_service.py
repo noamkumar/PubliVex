@@ -12,6 +12,10 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session, joinedload
 
 from app.config import Settings
+from app.database.backend import (
+    begin_write as immediate_transaction,
+    casefold_search as unicode_casefold_contains,
+)
 from app.database.base import to_utc_iso, utc_now
 from app.errors import AppError
 from app.models.camera import Camera, MediaObject, ProtectedConfig, VideoSource
@@ -19,6 +23,7 @@ from app.models.facility import Facility, Location
 from app.models.mobile import CameraAssignment
 from app.models.user import User
 from app.schemas.camera import (
+    CameraClockUpdate,
     CameraCreate,
     CameraOut,
     CameraTestResponse,
@@ -33,6 +38,7 @@ from app.schemas.mobile import AssignedOperatorOut, StreamSummaryOut
 from app.schemas.processing import ProcessingSummaryOut
 from app.services.audit_service import record_audit_log
 from app.services.facility_service import build_location_path
+from app.storage import InvalidStorageKeyError, MediaStorageError, MediaStore, build_media_store
 from app.services.secrets_service import (
     decrypt_secret_payload,
     encrypt_secret_payload,
@@ -49,12 +55,6 @@ UPLOAD_CHUNK_BYTES = 1024 * 1024
 _write_lock = threading.Lock()
 _test_registry_lock = threading.Lock()
 _active_camera_tests: set[int] = set()
-
-
-def _begin_sqlite_immediate(db: Session) -> None:
-    bind = db.get_bind()
-    if bind is not None and bind.dialect.name == "sqlite" and not db.in_transaction():
-        db.connection().exec_driver_sql("BEGIN IMMEDIATE")
 
 
 def _enforce_active_source_limit(
@@ -195,7 +195,7 @@ def serialize_camera(
         elif stream_out.state == "connecting":
             effective_status = "connecting"
         elif stream_out.state == "reconnecting":
-            effective_status = "reconnecting"
+            effective_status = "offline"
 
     processing_out: ProcessingSummaryOut | None = None
     if stream_manager is not None:
@@ -212,6 +212,8 @@ def serialize_camera(
         status=effective_status,
         last_tested_at=to_utc_iso(camera.last_tested_at),
         last_test_message=camera.last_test_message,
+        clock_offset_seconds=int(getattr(camera, "clock_offset_seconds", 0) or 0),
+        clock_note=getattr(camera, "clock_note", None),
         created_at=to_utc_iso(camera.created_at) or "",
         updated_at=to_utc_iso(camera.updated_at) or "",
         facility=FacilityRef(id=fac.id, name=fac.name, facility_type=fac.facility_type),
@@ -268,8 +270,12 @@ def list_cameras(
     if facility_id is not None:
         stmt = stmt.where(Location.facility_id == facility_id)
     if q and q.strip():
-        needle = f"%{q.strip().lower()}%"
-        stmt = stmt.where(or_(func.lower(Camera.camera_code).like(needle), func.lower(Camera.name).like(needle)))
+        stmt = stmt.where(
+            or_(
+                unicode_casefold_contains(Camera.camera_code, q),
+                unicode_casefold_contains(Camera.name, q),
+            )
+        )
 
     cameras = list(db.scalars(stmt.order_by(Camera.id.asc())).unique().all())
     assignments_map = _load_assignments_map(db, [cam.id for cam in cameras])
@@ -381,9 +387,7 @@ def create_camera(
     gateway: Any = None,
     stream_manager: Any = None,
 ) -> CameraOut:
-    with _write_lock:
-        _begin_sqlite_immediate(db)
-
+    with _write_lock, immediate_transaction(db, auto_commit=False):
         dup = db.scalar(select(Camera).where(func.upper(Camera.camera_code) == payload.camera_code))
         if dup:
             db.rollback()
@@ -430,6 +434,8 @@ def create_camera(
             status=initial_status,
             last_tested_at=None,
             last_test_message=initial_msg,
+            clock_offset_seconds=int(payload.clock_offset_seconds or 0),
+            clock_note=(payload.clock_note.strip() or None) if payload.clock_note else None,
         )
         db.add(camera)
         db.flush()
@@ -477,8 +483,7 @@ def update_camera(
     gateway: Any = None,
     stream_manager: Any = None,
 ) -> CameraOut:
-    with _write_lock:
-        _begin_sqlite_immediate(db)
+    with _write_lock, immediate_transaction(db, auto_commit=False):
         camera = _load_camera_or_404(db, camera_id)
 
         if payload.camera_code is not None and payload.camera_code.strip().upper() != camera.camera_code:
@@ -589,7 +594,30 @@ def update_camera(
             camera.last_tested_at = None
             camera.last_test_message = "No video uploaded" if (next_mode == "RECORDED" and not vs.upload_media_id) else None
 
+        old_clock_offset = int(getattr(camera, "clock_offset_seconds", 0) or 0)
+        old_clock_note = getattr(camera, "clock_note", None)
+        if "clock_offset_seconds" in payload.model_fields_set and payload.clock_offset_seconds is not None:
+            camera.clock_offset_seconds = int(payload.clock_offset_seconds)
+        if "clock_note" in payload.model_fields_set:
+            camera.clock_note = (payload.clock_note.strip() or None) if payload.clock_note else None
+
         camera.updated_at = utc_now()
+
+        if camera.clock_offset_seconds != old_clock_offset or camera.clock_note != old_clock_note:
+            record_audit_log(
+                db,
+                user_id=actor.id,
+                action="camera_clock_updated",
+                entity_type="camera",
+                entity_id=camera.camera_code,
+                details={
+                    "camera_id": camera.id,
+                    "old_offset_seconds": old_clock_offset,
+                    "new_offset_seconds": camera.clock_offset_seconds,
+                    "old_note": old_clock_note,
+                    "new_note": camera.clock_note,
+                },
+            )
 
         record_audit_log(
             db,
@@ -611,6 +639,41 @@ def update_camera(
     return get_camera(db, camera.id, current_user=actor, gateway=gateway, stream_manager=stream_manager)
 
 
+def update_camera_clock(
+    db: Session,
+    camera_id: int,
+    payload: CameraClockUpdate,
+    actor: User,
+    *,
+    gateway: Any = None,
+    stream_manager: Any = None,
+) -> CameraOut:
+    with _write_lock, immediate_transaction(db, auto_commit=False):
+        camera = _load_camera_or_404(db, camera_id)
+        old_offset = int(getattr(camera, "clock_offset_seconds", 0) or 0)
+        old_note = getattr(camera, "clock_note", None)
+        camera.clock_offset_seconds = int(payload.clock_offset_seconds)
+        camera.clock_note = payload.clock_note
+        camera.updated_at = utc_now()
+        record_audit_log(
+            db,
+            user_id=actor.id,
+            action="camera_clock_updated",
+            entity_type="camera",
+            entity_id=camera.camera_code,
+            details={
+                "camera_id": camera.id,
+                "old_offset_seconds": old_offset,
+                "new_offset_seconds": camera.clock_offset_seconds,
+                "old_note": old_note,
+                "new_note": camera.clock_note,
+            },
+        )
+        db.commit()
+
+    return get_camera(db, camera.id, current_user=actor, gateway=gateway, stream_manager=stream_manager)
+
+
 def set_camera_enabled(
     db: Session,
     camera_id: int,
@@ -621,8 +684,7 @@ def set_camera_enabled(
     gateway: Any = None,
     stream_manager: Any = None,
 ) -> CameraOut:
-    with _write_lock:
-        _begin_sqlite_immediate(db)
+    with _write_lock, immediate_transaction(db, auto_commit=False):
         camera = _load_camera_or_404(db, camera_id)
 
         if enabled and not camera.is_enabled:
@@ -689,8 +751,8 @@ def probe_mobile_live_summary(stream_summary: dict[str, Any] | None) -> ProbeRes
         )
     if state == "reconnecting":
         return ProbeResult(
-            status="reconnecting",
-            message="Mobile stream interrupted; waiting for operator reconnection.",
+            status="offline",
+            message="Reconnecting",
             latency_ms=0,
             details=None,
         )
@@ -772,7 +834,11 @@ def prepare_camera_test(db: Session, camera_id: int, settings: Settings) -> dict
 
         media_path: Path | None = None
         if vs and vs.upload_media and vs.upload_media.is_active:
-            media_path = settings.storage_videos_dir / vs.upload_media.storage_key
+            store = build_media_store(settings)
+            try:
+                media_path = store.resolve_path("video", vs.upload_media.storage_key)
+            except InvalidStorageKeyError:
+                media_path = None
 
         return {
             "camera_db_id": camera.id,
@@ -847,9 +913,16 @@ def validate_upload_preconditions(db: Session, camera_id: int, filename: str | N
     return camera, ext
 
 
-async def stream_upload_to_temp(file: UploadFile, dest_dir: Path, max_upload_mb: int) -> tuple[Path, int, str]:
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    temp_path = dest_dir / f".upload-{uuid.uuid4().hex}.tmp"
+async def stream_upload_to_temp(
+    file: UploadFile,
+    dest: MediaStore | Path,
+    max_upload_mb: int,
+) -> tuple[Path, int, str]:
+    if isinstance(dest, MediaStore):
+        temp_path = dest.allocate_temp_path("video", prefix=".upload-")
+    else:
+        dest.mkdir(parents=True, exist_ok=True)
+        temp_path = dest / f".upload-{uuid.uuid4().hex}.tmp"
     max_bytes = max(1, int(max_upload_mb)) * 1024 * 1024
     sha256 = hashlib.sha256()
     total_bytes = 0
@@ -897,58 +970,76 @@ def commit_uploaded_media(
     gateway: Any = None,
     stream_manager: Any = None,
 ) -> CameraOut:
-    storage_key = f"{uuid.uuid4().hex}{ext}"
-    final_path = settings.storage_videos_dir / storage_key
-    temp_path.replace(final_path)
+    store = build_media_store(settings)
+    try:
+        stored_media = store.commit_temp_file(
+            "video",
+            temp_path,
+            ext=ext,
+            size_bytes=size_bytes,
+            checksum=checksum,
+        )
+    except (MediaStorageError, OSError) as exc:
+        temp_path.unlink(missing_ok=True)
+        raise AppError(500, "VIDEO_STORAGE_ERROR", "Unable to store uploaded video file cleanly.") from exc
 
-    camera = _load_camera_or_404(db, camera_id)
-    vs = camera.video_source
-    if vs and vs.upload_media_id:
-        old_media = db.scalar(select(MediaObject).where(MediaObject.id == vs.upload_media_id))
-        if old_media:
-            old_media.is_active = False
+    try:
+        with _write_lock, immediate_transaction(db, auto_commit=False):
+            camera = _load_camera_or_404(db, camera_id)
+            vs = camera.video_source
+            if vs and vs.upload_media_id:
+                old_media = db.scalar(select(MediaObject).where(MediaObject.id == vs.upload_media_id))
+                if old_media:
+                    old_media.is_active = False
 
-    safe_name = _sanitize_client_filename(original_filename)
-    media = MediaObject(
-        storage_key=storage_key,
-        media_type="video",
-        mime_type=(mime_type or "video/mp4")[:64],
-        size_bytes=size_bytes,
-        checksum=checksum,
-        original_filename=safe_name,
-        duration_seconds=duration_seconds,
-        is_active=True,
-    )
-    db.add(media)
-    db.flush()
+            safe_name = _sanitize_client_filename(original_filename)
+            media = MediaObject(
+                storage_key=stored_media.storage_key,
+                media_type="video",
+                mime_type=(mime_type or "video/mp4")[:64],
+                size_bytes=stored_media.size_bytes,
+                checksum=stored_media.checksum,
+                original_filename=safe_name,
+                duration_seconds=duration_seconds,
+                is_active=True,
+            )
+            db.add(media)
+            db.flush()
 
-    if vs is None:
-        vs = VideoSource(camera_id=camera.id, protocol="UPLOAD", enabled=camera.is_enabled)
-        db.add(vs)
-    vs.protocol = "UPLOAD"
-    vs.upload_media = media
-    vs.upload_media_id = media.id
-    vs.masked_url = None
-    vs.has_credentials = False
+            if vs is None:
+                vs = VideoSource(camera_id=camera.id, protocol="UPLOAD", enabled=camera.is_enabled)
+                db.add(vs)
+            vs.protocol = "UPLOAD"
+            vs.upload_media = media
+            vs.upload_media_id = media.id
+            vs.masked_url = None
+            vs.has_credentials = False
 
-    camera.status = "configured" if camera.is_enabled else "disabled"
-    camera.last_tested_at = None
-    camera.last_test_message = "Video uploaded; run connectivity test to verify"
-    camera.updated_at = utc_now()
+            camera.status = "configured" if camera.is_enabled else "disabled"
+            camera.last_tested_at = None
+            camera.last_test_message = "Video uploaded; run connectivity test to verify"
+            camera.updated_at = utc_now()
 
-    record_audit_log(
-        db,
-        user_id=actor.id,
-        action="CAMERA_SOURCE_UPLOADED",
-        entity_type="camera",
-        entity_id=camera.camera_code,
-        details={
-            "media_id": media.id,
-            "original_filename": safe_name,
-            "size_bytes": size_bytes,
-            "duration_seconds": duration_seconds,
-        },
-    )
-    db.commit()
+            record_audit_log(
+                db,
+                user_id=actor.id,
+                action="CAMERA_SOURCE_UPLOADED",
+                entity_type="camera",
+                entity_id=camera.camera_code,
+                details={
+                    "media_id": media.id,
+                    "original_filename": safe_name,
+                    "size_bytes": stored_media.size_bytes,
+                    "duration_seconds": duration_seconds,
+                },
+            )
+            db.commit()
+    except Exception:
+        db.rollback()
+        try:
+            store.delete("video", stored_media.storage_key)
+        except OSError:
+            pass
+        raise
     db.expire_all()
     return get_camera(db, camera.id, current_user=actor, gateway=gateway, stream_manager=stream_manager)

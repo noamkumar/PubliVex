@@ -278,7 +278,7 @@ describe('Phase 2 Camera Management & Monitoring Integration', () => {
     })
 
     expect(screen.getAllByText('SAMPLE VIDEO - NOT A LIVE CCTV FEED')).toHaveLength(4)
-    expect(screen.getAllByText(/Analytics overlays arrive in Phase 6/i).length).toBeGreaterThan(0)
+    expect(screen.getAllByText(/face-analysis overlays/i).length).toBeGreaterThan(0)
     expect(screen.getAllByText(/Registry status \(from last connectivity test\):/i).length).toBeGreaterThan(0)
 
     const select1 = screen.getByLabelText('Registered Camera:', { selector: '#panel-select-1' })

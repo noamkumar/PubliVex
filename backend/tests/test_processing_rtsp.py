@@ -239,7 +239,11 @@ def test_real_rtsp_mediamtx_end_to_end_slow_consumer_reconnect_unreachable_and_c
             cam_id = cam["id"]
 
             # 1) Start live RTSP processing -> server_receive timestamps, camera status online, bounded slow consumer
-            st_resp = client.post(f"/api/cameras/{cam_id}/processing/start", headers=ah, json={})
+            st_resp = client.post(
+                f"/api/cameras/{cam_id}/processing/start",
+                headers=ah,
+                json={"analysis_enabled": False},
+            )
             assert st_resp.status_code == 200, st_resp.text
             sess_id = st_resp.json()["id"]
 
@@ -278,7 +282,10 @@ def test_real_rtsp_mediamtx_end_to_end_slow_consumer_reconnect_unreachable_and_c
                 s = client.get(f"/api/cameras/{cam_id}/processing/status", headers=ah).json()
                 if s["processing"]["state"] == "reconnecting":
                     saw_reconnecting = True
-                    assert s["camera_status"] == "reconnecting"
+                    assert s["camera_status"] == "offline"
+                    cam_row = client.get(f"/api/cameras/{cam_id}", headers=ah).json()
+                    assert cam_row["status"] == "offline"
+                    assert cam_row["last_test_message"] == "Reconnecting"
                     break
                 time.sleep(0.2)
             assert saw_reconnecting
@@ -343,7 +350,11 @@ def test_real_rtsp_mediamtx_end_to_end_slow_consumer_reconnect_unreachable_and_c
                     "child_stop_timeout_seconds": 3.0,
                 }
             )
-            r_dead = client.post(f"/api/cameras/{cam_closed['id']}/processing/start", headers=ah, json={})
+            r_dead = client.post(
+                f"/api/cameras/{cam_closed['id']}/processing/start",
+                headers=ah,
+                json={"analysis_enabled": False},
+            )
             assert r_dead.status_code == 200
             dead_id = r_dead.json()["id"]
 
@@ -352,7 +363,7 @@ def test_real_rtsp_mediamtx_end_to_end_slow_consumer_reconnect_unreachable_and_c
             while time.monotonic() < dead_deadline:
                 sess = client.get(f"/api/processing/sessions/{dead_id}", headers=ah).json()
                 cam_obj = client.get(f"/api/cameras/{cam_closed['id']}", headers=ah).json()
-                if sess["status"] == "error":
+                if sess["status"] == "failed":
                     dead_final = (sess, cam_obj)
                     break
                 time.sleep(0.25)

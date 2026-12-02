@@ -74,8 +74,10 @@ def upgrade() -> None:
         "processing_sessions",
         ["camera_id"],
         unique=True,
-        sqlite_where=sa.text("status IN ('starting', 'running', 'stopping')"),
-        postgresql_where=sa.text("status IN ('starting', 'running', 'stopping')"),
+        sqlite_where=sa.text("status IN ('starting', 'running', 'reconnecting', 'waiting_for_source', 'stopping')"),
+        postgresql_where=sa.text(
+            "status IN ('starting', 'running', 'reconnecting', 'waiting_for_source', 'stopping')"
+        ),
     )
 
 

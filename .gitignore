@@ -15,10 +15,19 @@ __pycache__/
 # Databases & local uploaded media
 *.db
 *.db-journal
+*.db-wal
+*.db-shm
 *.sqlite
+*.sqlite-wal
+*.sqlite-shm
 *.sqlite3
+*.bak
 storage/
+storage_bak/
 backend/storage/
+backups/
+/backups/
+/backend/backups/
 /backend/models/
 /backend/tests/fixtures/faces/*
 !/backend/tests/fixtures/faces/README.md

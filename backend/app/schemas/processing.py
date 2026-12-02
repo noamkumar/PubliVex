@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -21,6 +21,7 @@ class ProcessingSummaryOut(BaseModel):
     actual_fps: float = 0.0
     latency_p50_ms: float | None = None
     latency_p95_ms: float | None = None
+    last_video_pts_ms: float | None = None
     last_frame_at: str | None = None
     width: int | None = None
     height: int | None = None
@@ -38,6 +39,7 @@ class ProcessingStartRequest(BaseModel):
     playback_speed: float | Literal["as_fast_as_possible"] | None = None
     recording_started_at: str | None = Field(default=None, max_length=64)
     recording_time_unknown: bool = False
+    analysis_enabled: bool | None = None
 
     @field_validator("recording_started_at")
     @classmethod
@@ -51,7 +53,10 @@ class ProcessingStartRequest(BaseModel):
             raise ValueError("Enter a valid ISO-8601 datetime with timezone (e.g. 2026-11-30T10:00:00Z).") from exc
         if parsed.tzinfo is None or parsed.utcoffset() is None:
             raise ValueError("recording_started_at must include an explicit timezone or 'Z' UTC suffix.")
-        return parsed.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+        utc_dt = parsed.astimezone(timezone.utc)
+        if utc_dt < datetime(1990, 1, 1, tzinfo=timezone.utc):
+            raise ValueError("recording_started_at cannot be earlier than 1990-01-01T00:00:00Z.")
+        return utc_dt.isoformat().replace("+00:00", "Z")
 
     @field_validator("playback_speed")
     @classmethod
@@ -92,6 +97,9 @@ class ProcessingSessionOut(BaseModel):
     error_message: str | None = None
     started_by: int
     started_by_username: str | None = None
+    analysis_enabled: bool = False
+    analysis_state: str = "off"
+    analysis: dict[str, Any] | None = None
     live_stats: ProcessingSummaryOut | None = None
 
 

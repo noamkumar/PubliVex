@@ -1,6 +1,7 @@
 import { useCallback, useState } from 'react'
-import { Cpu, Pencil, Power, Save, Shield, UserPlus, Users } from 'lucide-react'
+import { AlertTriangle, BarChart3, Cpu, Pencil, Power, Save, Sliders, UserPlus, Users } from 'lucide-react'
 import { ConfirmModal } from '../components/ConfirmModal'
+import { DataStoragePanel } from '../components/DataStoragePanel'
 import { DataTable } from '../components/DataTable'
 import { DemoBadge } from '../components/DemoBadge'
 import { ErrorState } from '../components/ErrorState'
@@ -11,16 +12,22 @@ import { useAsyncData } from '../hooks/useAsyncData'
 import { useAuth } from '../hooks/useAuth'
 import { useToast } from '../hooks/useToast'
 import {
+  getAdminStorageSummary,
   getAuditLogs,
+  getBackupInventory,
+  getDetectionReviewStats,
+  getIntegrityStatus,
+  getMatchingSettings,
+  getRetentionOverview,
   getSettings,
   getSystemHealth,
-  saveSettings,
   saveUser,
   setUserActive,
+  updateMatchingSettings,
   warmupEngine,
 } from '../services/api'
 import { formatDateTime } from '../utils/formatters'
-import { validateDemoUserForm, validateSettingsForm } from '../utils/validators'
+import { validateDemoUserForm } from '../utils/validators'
 
 const EMPTY_USER_FORM = {
   username: '',
@@ -29,22 +36,82 @@ const EMPTY_USER_FORM = {
   password: '',
 }
 
+function validateMatchingSettingsForm(form) {
+  const errs = {}
+  const thr = Number(form.match_threshold)
+  if (Number.isNaN(thr) || thr < 0.2 || thr > 0.95) {
+    errs.match_threshold = 'Match threshold must be between 0.20 and 0.95.'
+  }
+  const amb = Number(form.ambiguity_margin)
+  if (Number.isNaN(amb) || amb < 0.0 || amb > 0.3) {
+    errs.ambiguity_margin = 'Ambiguity margin must be between 0.00 and 0.30.'
+  }
+  const unc = Number(form.uncertain_margin)
+  if (Number.isNaN(unc) || unc < 0.0 || unc > 0.3) {
+    errs.uncertain_margin = 'Uncertain margin must be between 0.00 and 0.30.'
+  }
+  const det = Number(form.probe_min_det_score)
+  if (Number.isNaN(det) || det < 0.3 || det > 0.95) {
+    errs.probe_min_det_score = 'Probe min detection score must be between 0.30 and 0.95.'
+  }
+  const px = Number(form.probe_min_face_px)
+  if (!Number.isInteger(px) || px < 20 || px > 300) {
+    errs.probe_min_face_px = 'Probe min face size must be an integer between 20 and 300 px.'
+  }
+  const dedup = Number(form.dedup_window_seconds)
+  if (Number.isNaN(dedup) || dedup < 0.0 || dedup > 600.0) {
+    errs.dedup_window_seconds = 'Dedup window must be between 0 and 600 seconds.'
+  }
+  return errs
+}
+
 export function SettingsPage() {
   const { user: currentUser } = useAuth()
   const { addToast } = useToast()
 
   const fetcher = useCallback(async () => {
-    const [settingsRes, auditLogs, health] = await Promise.all([getSettings(), getAuditLogs(), getSystemHealth()])
-    return { ...settingsRes, auditLogs, health }
+    const [
+      demoSettingsRes,
+      auditLogs,
+      health,
+      matchingRes,
+      reviewStats,
+      retentionOverview,
+      storageSummary,
+      integrityStatus,
+      backupInventory,
+    ] = await Promise.all([
+      getSettings(),
+      getAuditLogs(),
+      getSystemHealth(),
+      getMatchingSettings(),
+      getDetectionReviewStats().catch(() => null),
+      getRetentionOverview().catch(() => null),
+      getAdminStorageSummary().catch(() => null),
+      getIntegrityStatus().catch(() => null),
+      getBackupInventory().catch(() => null),
+    ])
+    return {
+      ...demoSettingsRes,
+      auditLogs,
+      health,
+      matchingRes,
+      reviewStats,
+      retentionOverview,
+      storageSummary,
+      integrityStatus,
+      backupInventory,
+    }
   }, [])
 
   const { data, loading, error, reload } = useAsyncData(fetcher)
   const [warmingEngine, setWarmingEngine] = useState(false)
   const [warmupError, setWarmupError] = useState('')
 
-  const [policyDraft, setPolicyDraft] = useState(null)
-  const [policyTouched, setPolicyTouched] = useState({})
-  const [savingPolicy, setSavingPolicy] = useState(false)
+  const [matchingDraft, setMatchingDraft] = useState(null)
+  const [matchingTouched, setMatchingTouched] = useState({})
+  const [savingMatching, setSavingMatching] = useState(false)
+  const [matchingSaveError, setMatchingSaveError] = useState('')
 
   const [editingUserId, setEditingUserId] = useState(null)
   const [userForm, setUserForm] = useState(EMPTY_USER_FORM)
@@ -54,38 +121,62 @@ export function SettingsPage() {
   const [confirmUser, setConfirmUser] = useState(null)
   const [togglingUser, setTogglingUser] = useState(false)
 
-  if (loading) return <LoadingSpinner label="Loading admin settings and audit log..." />
+  if (loading && !data) return <LoadingSpinner label="Loading admin settings and audit log..." />
   if (error) return <ErrorState message={error} onRetry={reload} />
 
-  const policyForm = policyDraft ?? {
-    detection_threshold: data?.settings?.detection_threshold ?? 0.78,
-    data_retention_days: data?.settings?.data_retention_days ?? 30,
+  const liveMatching = data?.matchingRes?.settings || {}
+  const calibration = data?.matchingRes?.calibration || {}
+  const matchingForm = matchingDraft ?? {
+    match_threshold: liveMatching.match_threshold ?? 0.55,
+    ambiguity_margin: liveMatching.ambiguity_margin ?? 0.05,
+    uncertain_margin: liveMatching.uncertain_margin ?? 0.05,
+    probe_min_det_score: liveMatching.probe_min_det_score ?? 0.6,
+    probe_min_face_px: liveMatching.probe_min_face_px ?? 50,
+    dedup_window_seconds: liveMatching.dedup_window_seconds ?? 30,
   }
 
   const users = data?.users || []
   const auditLogs = data?.auditLogs || []
+  const reviewStats = data?.reviewStats || null
 
-  const policyErrors = validateSettingsForm(policyForm)
-  const isPolicyValid = Object.keys(policyErrors).length === 0
+  const matchingErrors = validateMatchingSettingsForm(matchingForm)
+  const isMatchingValid = Object.keys(matchingErrors).length === 0
 
   const userErrors = validateDemoUserForm(userForm, users, editingUserId)
   const isUserValid = Object.keys(userErrors).length === 0
 
-  const handleSavePolicy = async (e) => {
+  const handleSaveMatching = async (e) => {
     e.preventDefault()
-    setPolicyTouched({ detection_threshold: true, data_retention_days: true })
-    if (!isPolicyValid) return
+    setMatchingTouched({
+      match_threshold: true,
+      ambiguity_margin: true,
+      uncertain_margin: true,
+      probe_min_det_score: true,
+      probe_min_face_px: true,
+      dedup_window_seconds: true,
+    })
+    setMatchingSaveError('')
+    if (!isMatchingValid) return
 
-    setSavingPolicy(true)
+    setSavingMatching(true)
     try {
-      await saveSettings(policyForm, currentUser?.username || 'admin')
-      addToast('Updated demo threshold and data-retention settings.', 'success')
-      setPolicyDraft(null)
-      reload()
+      await updateMatchingSettings({
+        match_threshold: Number(matchingForm.match_threshold),
+        ambiguity_margin: Number(matchingForm.ambiguity_margin),
+        uncertain_margin: Number(matchingForm.uncertain_margin),
+        probe_min_det_score: Number(matchingForm.probe_min_det_score),
+        probe_min_face_px: Number(matchingForm.probe_min_face_px),
+        dedup_window_seconds: Number(matchingForm.dedup_window_seconds),
+      })
+      addToast('Saved face matching settings (takes effect for new frames only).', 'success')
+      setMatchingDraft(null)
+      await reload()
     } catch (err) {
-      addToast(err?.message || 'Failed to save settings.', 'error')
+      const msg = err?.message || 'Failed to save matching settings.'
+      setMatchingSaveError(msg)
+      addToast(msg, 'error')
     } finally {
-      setSavingPolicy(false)
+      setSavingMatching(false)
     }
   }
 
@@ -230,72 +321,220 @@ export function SettingsPage() {
 
   return (
     <div className="space-y-6">
-      {/* Policy & Model Status Row */}
+      {/* Real Matching Policy & Model Status Row */}
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
         <form
-          onSubmit={handleSavePolicy}
+          onSubmit={handleSaveMatching}
           noValidate
+          data-testid="real-matching-settings-form"
           className="lg:col-span-2 rounded-xl border border-slate-200 bg-white p-5 shadow-sm space-y-4"
         >
-          <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
             <h2 className="text-base font-semibold text-slate-900 flex items-center gap-2">
-              <Shield className="h-4 w-4 text-sky-600" />
-              Detection Policy & Retention (Demo)
+              <Sliders className="h-4 w-4 text-sky-600" />
+              Face Matching &amp; Candidate Threshold Settings
             </h2>
-            <DemoBadge />
+            {calibration?.calibrated ? (
+              <span className="rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-800">
+                Calibrated on {calibration.genuine_comparisons} genuine / {calibration.impostor_comparisons} impostor
+                comparisons on {calibration.recorded_at ? formatDateTime(calibration.recorded_at) : '—'} - provisional
+              </span>
+            ) : (
+              <span className="rounded-full border border-amber-300 bg-amber-100 px-2.5 py-0.5 text-[11px] font-bold text-amber-950">
+                NOT CALIBRATED — provisional threshold defaults
+              </span>
+            )}
           </div>
 
-          <FormField
-            id="settings-threshold"
-            label={`Demo Detection Threshold: ${Number(policyForm.detection_threshold).toFixed(2)}`}
-            error={policyTouched.detection_threshold ? policyErrors.detection_threshold : ''}
-            helpText="A score is not a probability; human review is required."
-          >
-            <input
-              id="settings-threshold"
-              type="range"
-              min="0.50"
-              max="0.99"
-              step="0.01"
-              value={policyForm.detection_threshold}
-              onChange={(e) => {
-                setPolicyTouched((prev) => ({ ...prev, detection_threshold: true }))
-                setPolicyDraft({ ...policyForm, detection_threshold: Number(e.target.value) })
-              }}
-              className="w-full accent-sky-600"
-            />
-          </FormField>
+          <div className="rounded-lg border border-amber-200 bg-amber-50/70 px-3 py-2 text-xs text-amber-950 flex items-start gap-2">
+            <AlertTriangle className="h-4 w-4 text-amber-700 shrink-0 mt-0.5" />
+            <span>
+              Changes affect new candidate events only; historical events preserve their stored threshold_used. A
+              similarity score is not a probability.
+            </span>
+          </div>
+
+          {calibration?.calibrated && (
+            <div className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-700 flex flex-wrap gap-4">
+              <span>
+                Zero-FA threshold:{' '}
+                <strong className="font-mono">
+                  {calibration.zero_fa_threshold != null ? Number(calibration.zero_fa_threshold).toFixed(2) : '—'}
+                </strong>
+              </span>
+              <span>
+                EER threshold:{' '}
+                <strong className="font-mono">
+                  {calibration.eer_threshold != null ? Number(calibration.eer_threshold).toFixed(2) : '—'}
+                </strong>
+              </span>
+              <span>
+                FAR 95% upper bound:{' '}
+                <strong className="font-mono">
+                  {calibration.far_95_upper_bound != null ? Number(calibration.far_95_upper_bound).toFixed(4) : '—'}
+                </strong>
+              </span>
+            </div>
+          )}
+
+          {matchingSaveError && (
+            <div role="alert" className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800">
+              {matchingSaveError}
+            </div>
+          )}
 
           <FormField
-            id="settings-retention"
-            label="Data Retention Days"
-            required
-            error={policyTouched.data_retention_days ? policyErrors.data_retention_days : ''}
-            helpText="Demo policy setting (1 to 3650 days)"
+            id="settings-match-threshold"
+            label={`Candidate Match Threshold (0.20–0.95): ${Number(matchingForm.match_threshold).toFixed(2)}`}
+            error={matchingTouched.match_threshold ? matchingErrors.match_threshold : ''}
+            helpText="Provisional cosine similarity threshold. Higher values reduce false candidates."
           >
-            <input
-              id="settings-retention"
-              type="number"
-              min={1}
-              max={3650}
-              value={policyForm.data_retention_days}
-              onChange={(e) => {
-                setPolicyTouched((prev) => ({ ...prev, data_retention_days: true }))
-                setPolicyDraft({ ...policyForm, data_retention_days: Number(e.target.value) })
-              }}
-              className="w-44 rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-sky-500 focus:outline-none"
-            />
+            <div className="flex items-center gap-3">
+              <input
+                aria-label="Match Threshold Slider"
+                type="range"
+                min="0.20"
+                max="0.95"
+                step="0.01"
+                value={matchingForm.match_threshold}
+                onChange={(e) => {
+                  setMatchingTouched((prev) => ({ ...prev, match_threshold: true }))
+                  setMatchingDraft({ ...matchingForm, match_threshold: Number(e.target.value) })
+                }}
+                className="flex-1 accent-sky-600"
+              />
+              <input
+                id="settings-match-threshold"
+                type="number"
+                min="0.20"
+                max="0.95"
+                step="0.01"
+                value={matchingForm.match_threshold}
+                onChange={(e) => {
+                  setMatchingTouched((prev) => ({ ...prev, match_threshold: true }))
+                  setMatchingDraft({ ...matchingForm, match_threshold: e.target.value })
+                }}
+                className="w-24 rounded-lg border border-slate-300 px-2.5 py-1.5 text-sm font-mono focus:border-sky-500 focus:outline-none"
+              />
+            </div>
           </FormField>
 
-          <div className="pt-2">
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
+            <FormField
+              id="settings-ambiguity-margin"
+              label="Ambiguity Margin (0.00–0.30)"
+              error={matchingTouched.ambiguity_margin ? matchingErrors.ambiguity_margin : ''}
+            >
+              <input
+                id="settings-ambiguity-margin"
+                type="number"
+                step="0.01"
+                min={0}
+                max={0.3}
+                value={matchingForm.ambiguity_margin}
+                onChange={(e) => {
+                  setMatchingTouched((prev) => ({ ...prev, ambiguity_margin: true }))
+                  setMatchingDraft({ ...matchingForm, ambiguity_margin: e.target.value })
+                }}
+                className="w-full rounded-lg border border-slate-300 px-3 py-1.5 text-sm font-mono focus:border-sky-500 focus:outline-none"
+              />
+            </FormField>
+
+            <FormField
+              id="settings-uncertain-margin"
+              label="Uncertain Margin (0.00–0.30)"
+              error={matchingTouched.uncertain_margin ? matchingErrors.uncertain_margin : ''}
+            >
+              <input
+                id="settings-uncertain-margin"
+                type="number"
+                step="0.01"
+                min={0}
+                max={0.3}
+                value={matchingForm.uncertain_margin}
+                onChange={(e) => {
+                  setMatchingTouched((prev) => ({ ...prev, uncertain_margin: true }))
+                  setMatchingDraft({ ...matchingForm, uncertain_margin: e.target.value })
+                }}
+                className="w-full rounded-lg border border-slate-300 px-3 py-1.5 text-sm font-mono focus:border-sky-500 focus:outline-none"
+              />
+            </FormField>
+
+            <FormField
+              id="settings-probe-det"
+              label="Probe Min Det Score (0.30–0.95)"
+              error={matchingTouched.probe_min_det_score ? matchingErrors.probe_min_det_score : ''}
+            >
+              <input
+                id="settings-probe-det"
+                type="number"
+                step="0.01"
+                min={0.3}
+                max={0.95}
+                value={matchingForm.probe_min_det_score}
+                onChange={(e) => {
+                  setMatchingTouched((prev) => ({ ...prev, probe_min_det_score: true }))
+                  setMatchingDraft({ ...matchingForm, probe_min_det_score: e.target.value })
+                }}
+                className="w-full rounded-lg border border-slate-300 px-3 py-1.5 text-sm font-mono focus:border-sky-500 focus:outline-none"
+              />
+            </FormField>
+
+            <FormField
+              id="settings-probe-px"
+              label="Probe Min Face Side (20–300 px)"
+              error={matchingTouched.probe_min_face_px ? matchingErrors.probe_min_face_px : ''}
+            >
+              <input
+                id="settings-probe-px"
+                type="number"
+                step="1"
+                min={20}
+                max={300}
+                value={matchingForm.probe_min_face_px}
+                onChange={(e) => {
+                  setMatchingTouched((prev) => ({ ...prev, probe_min_face_px: true }))
+                  setMatchingDraft({ ...matchingForm, probe_min_face_px: Number(e.target.value) })
+                }}
+                className="w-full rounded-lg border border-slate-300 px-3 py-1.5 text-sm font-mono focus:border-sky-500 focus:outline-none"
+              />
+            </FormField>
+
+            <FormField
+              id="settings-dedup-window"
+              label="Dedup Window (0–600 sec)"
+              error={matchingTouched.dedup_window_seconds ? matchingErrors.dedup_window_seconds : ''}
+            >
+              <input
+                id="settings-dedup-window"
+                type="number"
+                step="1"
+                min={0}
+                max={600}
+                value={matchingForm.dedup_window_seconds}
+                onChange={(e) => {
+                  setMatchingTouched((prev) => ({ ...prev, dedup_window_seconds: true }))
+                  setMatchingDraft({ ...matchingForm, dedup_window_seconds: e.target.value })
+                }}
+                className="w-full rounded-lg border border-slate-300 px-3 py-1.5 text-sm font-mono focus:border-sky-500 focus:outline-none"
+              />
+            </FormField>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100">
             <button
               type="submit"
-              disabled={!isPolicyValid || savingPolicy}
+              disabled={!isMatchingValid || savingMatching}
               className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-4 py-2 text-sm font-semibold text-white hover:bg-sky-700 disabled:opacity-50"
             >
               <Save className="h-4 w-4" />
-              {savingPolicy ? 'Saving...' : 'Save Policy Settings'}
+              {savingMatching ? 'Saving...' : 'Save Matching Settings'}
             </button>
+            <span className="text-[11px] text-slate-500">
+              v{liveMatching.settings_version ?? 1}
+              {liveMatching.updated_by ? ` • updated by ${liveMatching.updated_by}` : ''}
+              {liveMatching.updated_at ? ` (${formatDateTime(liveMatching.updated_at)})` : ''}
+            </span>
           </div>
         </form>
 
@@ -359,6 +598,63 @@ export function SettingsPage() {
           </p>
         </aside>
       </div>
+
+      {/* Reviewed Outcomes by Score Band */}
+      <section
+        data-testid="review-stats-section"
+        className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm space-y-3"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="text-sm font-semibold text-slate-900 flex items-center gap-2">
+              <BarChart3 className="h-4 w-4 text-sky-600" />
+              Reviewed Outcomes by Score Band
+            </h2>
+            <p className="text-xs text-slate-500">
+              Small numbers are not statistically meaningful; use alongside offline evaluation curves rather than as a
+              probability.
+            </p>
+          </div>
+          <span className="text-xs font-mono text-slate-600">
+            Total reviewed: {reviewStats?.total_reviewed ?? 0}
+          </span>
+        </div>
+
+        {reviewStats?.bands?.length > 0 ? (
+          <div className="overflow-x-auto">
+            <table className="min-w-full divide-y divide-slate-200 text-xs">
+              <thead className="bg-slate-50 text-left text-slate-600">
+                <tr>
+                  <th className="px-3 py-2 font-semibold">Score Band</th>
+                  <th className="px-3 py-2 font-semibold">Pending</th>
+                  <th className="px-3 py-2 font-semibold">Verified</th>
+                  <th className="px-3 py-2 font-semibold">Rejected</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {reviewStats.bands.map((b) => (
+                  <tr key={b.label}>
+                    <td className="px-3 py-1.5 font-mono font-semibold text-slate-900">{b.label}</td>
+                    <td className="px-3 py-1.5 font-mono text-amber-800">{b.pending}</td>
+                    <td className="px-3 py-1.5 font-mono text-emerald-700">{b.verified}</td>
+                    <td className="px-3 py-1.5 font-mono text-red-700">{b.rejected}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        ) : (
+          <p className="text-xs text-slate-500">No detection events recorded yet.</p>
+        )}
+      </section>
+
+      <DataStoragePanel
+        retentionOverview={data?.retentionOverview}
+        storageSummary={data?.storageSummary}
+        integrityStatus={data?.integrityStatus}
+        backupInventory={data?.backupInventory}
+        onReload={reload}
+      />
 
       {/* Demo Users Management */}
       <section className="space-y-4">

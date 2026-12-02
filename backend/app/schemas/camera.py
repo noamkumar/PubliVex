@@ -31,6 +31,8 @@ class CameraCreate(BaseModel):
     password: str | None = Field(default=None, max_length=256)
     sample_fps: float | None = Field(default=None, ge=0.2, le=15.0)
     max_frame_side: int | None = Field(default=None, ge=240, le=1920)
+    clock_offset_seconds: int | None = Field(default=None, ge=-86400, le=86400)
+    clock_note: str | None = Field(default=None, max_length=255)
 
     @field_validator("camera_code")
     @classmethod
@@ -67,6 +69,8 @@ class CameraUpdate(BaseModel):
     password: str | None = Field(default=None, max_length=256)
     sample_fps: float | None = Field(default=None, ge=0.2, le=15.0)
     max_frame_side: int | None = Field(default=None, ge=240, le=1920)
+    clock_offset_seconds: int | None = Field(default=None, ge=-86400, le=86400)
+    clock_note: str | None = Field(default=None, max_length=255)
 
     @field_validator("name")
     @classmethod
@@ -77,6 +81,27 @@ class CameraUpdate(BaseModel):
         if len(cleaned) < 2 or len(cleaned) > 100:
             raise ValueError("Camera name must be between 2 and 100 characters.")
         return cleaned
+
+    @field_validator("clock_note")
+    @classmethod
+    def normalize_clock_note(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        cleaned = v.strip()
+        return cleaned or None
+
+
+class CameraClockUpdate(BaseModel):
+    clock_offset_seconds: int = Field(ge=-86400, le=86400)
+    clock_note: str | None = Field(default=None, max_length=255)
+
+    @field_validator("clock_note")
+    @classmethod
+    def normalize_clock_note(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        cleaned = v.strip()
+        return cleaned or None
 
 
 class FacilityRef(BaseModel):
@@ -117,6 +142,8 @@ class CameraOut(BaseModel):
     status: str
     last_tested_at: str | None = None
     last_test_message: str | None = None
+    clock_offset_seconds: int = 0
+    clock_note: str | None = None
     created_at: str
     updated_at: str
     facility: FacilityRef

@@ -627,3 +627,318 @@ def test_real_video_fixtures_1080p_portrait_rotation_and_paced_backpressure(tmp_
     asyncio.run(_run_paced())
 
 
+def test_recorded_truncated_file_completes_with_errors_truncated_or_corrupt(tmp_path: Path) -> None:
+    ff = _ffmpeg_or_skip()
+    full_mp4 = tmp_path / "faststart_full.mp4"
+    subprocess.run(
+        [
+            ff,
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=320x180:rate=15",
+            "-t",
+            "4.0",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-movflags",
+            "+faststart",
+            str(full_mp4),
+        ],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    trunc_mp4 = tmp_path / "faststart_trunc.mp4"
+    raw = full_mp4.read_bytes()
+    trunc_mp4.write_bytes(raw[: len(raw) // 2])
+
+    async def _run() -> None:
+        bus = FrameBus()
+        stats = StatsConsumer()
+        bus.register_consumer(stats)
+        await bus.start()
+        term: list[dict] = []
+        done = asyncio.Event()
+
+        async def on_evt(ev) -> None:
+            if ev.event in {"completed", "completed_with_errors", "error", "stopped"}:
+                term.append({"event": ev.event, "status": ev.status, "reason": ev.reason, "sampled": ev.frames_sampled})
+                done.set()
+
+        sm = StreamManager(frame_bus=bus, stats_consumer=stats, on_event=on_evt)
+        await sm.start_session(
+            camera_id=201,
+            camera_code="CAM-TRUNC",
+            source_type="CCTV",
+            source_mode="RECORDED",
+            session_id="rec-trunc-1",
+            started_by=1,
+            started_at_utc=datetime.now(timezone.utc),
+            sample_fps=2.0,
+            max_frame_side=320,
+            playback_speed=0.0,
+            recording_time_unknown=True,
+            file_path=str(trunc_mp4),
+        )
+        await asyncio.wait_for(done.wait(), timeout=12.0)
+        await sm.stop_all()
+        assert len(term) == 1
+        assert term[0]["event"] == "completed_with_errors"
+        assert term[0]["status"] == "completed_with_errors"
+        assert term[0]["reason"] == "TRUNCATED_OR_CORRUPT"
+        assert term[0]["sampled"] >= 1
+
+    asyncio.run(_run())
+
+
+def test_recorded_garbage_bytes_renamed_mp4_fails_corrupt_video(tmp_path: Path) -> None:
+    garbage_mp4 = tmp_path / "garbage.mp4"
+    garbage_mp4.write_bytes(b"NOT_A_REAL_VIDEO_CONTAINER_0123456789" * 64)
+
+    async def _run() -> None:
+        bus = FrameBus()
+        stats = StatsConsumer()
+        bus.register_consumer(stats)
+        await bus.start()
+        term: list[dict] = []
+        done = asyncio.Event()
+
+        async def on_evt(ev) -> None:
+            if ev.event in {"completed", "completed_with_errors", "error", "stopped"}:
+                term.append({"event": ev.event, "status": ev.status, "reason": ev.reason})
+                done.set()
+
+        sm = StreamManager(frame_bus=bus, stats_consumer=stats, on_event=on_evt)
+        await sm.start_session(
+            camera_id=202,
+            camera_code="CAM-GARB",
+            source_type="CCTV",
+            source_mode="RECORDED",
+            session_id="rec-garb-1",
+            started_by=1,
+            started_at_utc=datetime.now(timezone.utc),
+            sample_fps=2.0,
+            max_frame_side=320,
+            playback_speed=0.0,
+            recording_time_unknown=True,
+            file_path=str(garbage_mp4),
+        )
+        await asyncio.wait_for(done.wait(), timeout=12.0)
+        await sm.stop_all()
+        assert term[0]["status"] == "failed"
+        assert term[0]["reason"] == "CORRUPT_VIDEO"
+
+    asyncio.run(_run())
+
+
+def test_recorded_unsupported_codec_reports_reencode_advice(tmp_path: Path) -> None:
+    ff = _ffmpeg_or_skip()
+    png_mov = tmp_path / "unsupported_png.mov"
+    subprocess.run(
+        [ff, "-y", "-f", "lavfi", "-i", "testsrc=size=160x120:rate=5", "-t", "0.8", "-c:v", "png", str(png_mov)],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    events: list[dict] = []
+    run_recorded_ingestion(
+        file_path=png_mov,
+        camera_id=203,
+        camera_code="CAM-UNSUP",
+        source_type="MOBILE",
+        source_mode="RECORDED",
+        session_id="rec-unsup-1",
+        sample_fps=2.0,
+        max_frame_side=320,
+        recording_time_unknown=True,
+        poll_control=lambda _w: [],
+        emit=events.append,
+    )
+    err = next(e for e in events if e["event"] == "error")
+    assert err["code"] == "UNSUPPORTED_CODEC"
+    assert "re-encode" in err["message"].lower()
+    assert "libx264" in err["message"].lower()
+
+
+def test_recorded_missing_video_file_fails_video_file_missing(tmp_path: Path) -> None:
+    events: list[dict] = []
+    run_recorded_ingestion(
+        file_path=tmp_path / "does_not_exist.mp4",
+        camera_id=204,
+        camera_code="CAM-MISS",
+        source_type="CCTV",
+        source_mode="RECORDED",
+        session_id="rec-miss-1",
+        sample_fps=2.0,
+        max_frame_side=320,
+        recording_time_unknown=True,
+        poll_control=lambda _w: [],
+        emit=events.append,
+    )
+    err = next(e for e in events if e["event"] == "error")
+    assert err["code"] == "VIDEO_FILE_MISSING"
+
+
+def test_recorded_zero_missing_fps_metadata_still_processes(tmp_path: Path, monkeypatch) -> None:
+    import cv2
+
+    fake_file = tmp_path / "zero_fps.mp4"
+    fake_file.write_bytes(b"fake")
+    frames = [np.full((120, 160, 3), i * 30, dtype=np.uint8) for i in range(6)]
+
+    class _ZeroFpsCap:
+        def __init__(self) -> None:
+            self.idx = -1
+
+        def open(self, *_a, **_kw) -> bool:
+            return True
+
+        def set(self, *_a, **_kw) -> bool:
+            return True
+
+        def get(self, prop: int) -> float:
+            if prop == cv2.CAP_PROP_FPS:
+                return 0.0
+            if prop == cv2.CAP_PROP_POS_MSEC:
+                return float(max(0, self.idx) * 200)
+            return 0.0
+
+        def read(self):
+            self.idx += 1
+            if self.idx >= len(frames):
+                return False, None
+            return True, frames[self.idx]
+
+        def release(self) -> None:
+            pass
+
+    monkeypatch.setattr(cv2, "VideoCapture", lambda *_a, **_kw: _ZeroFpsCap())
+    events: list[dict] = []
+    run_recorded_ingestion(
+        file_path=fake_file,
+        camera_id=205,
+        camera_code="CAM-ZFPS",
+        source_type="CCTV",
+        source_mode="RECORDED",
+        session_id="rec-zfps-1",
+        sample_fps=2.0,
+        max_frame_side=320,
+        playback_speed=0.0,
+        recording_time_unknown=True,
+        initial_credits=20,
+        poll_control=lambda _w: [],
+        emit=events.append,
+    )
+    assert any(e["event"] == "completed" for e in events)
+    assert len([e for e in events if e["event"] == "frame"]) >= 2
+
+
+def test_recorded_thirty_consecutive_decode_errors_fails_corrupt_video(tmp_path: Path, monkeypatch) -> None:
+    import cv2
+
+    fake_file = tmp_path / "corrupt30.mp4"
+    fake_file.write_bytes(b"fake")
+
+    class _Corrupt30Cap:
+        def __init__(self) -> None:
+            self.step = 0
+
+        def open(self, *_a, **_kw) -> bool:
+            return True
+
+        def set(self, *_a, **_kw) -> bool:
+            return True
+
+        def get(self, prop: int) -> float:
+            if prop == cv2.CAP_PROP_FPS:
+                return 10.0
+            if prop == cv2.CAP_PROP_FRAME_COUNT:
+                return 100.0
+            if prop == cv2.CAP_PROP_POS_FRAMES:
+                return float(self.step)
+            if prop == cv2.CAP_PROP_POS_MSEC:
+                return float(self.step * 100)
+            return 0.0
+
+        def read(self):
+            self.step += 1
+            if self.step <= 2:
+                return True, np.full((120, 160, 3), self.step * 40, dtype=np.uint8)
+            return False, None
+
+        def release(self) -> None:
+            pass
+
+    monkeypatch.setattr(cv2, "VideoCapture", lambda *_a, **_kw: _Corrupt30Cap())
+    events: list[dict] = []
+    run_recorded_ingestion(
+        file_path=fake_file,
+        camera_id=206,
+        camera_code="CAM-COR30",
+        source_type="CCTV",
+        source_mode="RECORDED",
+        session_id="rec-cor30-1",
+        sample_fps=5.0,
+        max_frame_side=320,
+        playback_speed=0.0,
+        recording_time_unknown=True,
+        initial_credits=20,
+        poll_control=lambda _w: [],
+        emit=events.append,
+    )
+    err = next(e for e in events if e["event"] == "error")
+    assert err["code"] == "CORRUPT_VIDEO"
+
+
+def test_live_reconnect_gives_up_after_max_seconds() -> None:
+    async def _run() -> None:
+        bus = FrameBus()
+        stats = StatsConsumer()
+        bus.register_consumer(stats)
+        await bus.start()
+        seen: list[tuple[str, str, str | None]] = []
+        done = asyncio.Event()
+
+        async def on_evt(ev) -> None:
+            seen.append((ev.event, ev.status, ev.camera_status))
+            if ev.event in {"error", "completed", "stopped"}:
+                done.set()
+
+        sm = StreamManager(
+            config=IngestConfig(
+                live_reconnect_max_seconds=0.9,
+                rtsp_open_timeout_ms=400,
+                rtsp_read_timeout_ms=400,
+                child_stop_timeout_seconds=2.0,
+            ),
+            frame_bus=bus,
+            stats_consumer=stats,
+            on_event=on_evt,
+        )
+        t0 = time.monotonic()
+        await sm.start_session(
+            camera_id=207,
+            camera_code="CAM-GIVEUP",
+            source_type="CCTV",
+            source_mode="LIVE",
+            session_id="live-giveup-1",
+            started_by=1,
+            started_at_utc=datetime.now(timezone.utc),
+            sample_fps=2.0,
+            max_frame_side=320,
+            protocol="RTSP",
+            url="rtsp://127.0.0.1:19992/dead",
+        )
+        await asyncio.wait_for(done.wait(), timeout=7.0)
+        elapsed = time.monotonic() - t0
+        await sm.stop_all()
+        assert elapsed < 5.0
+        assert ("error", "failed", "offline") in seen
+
+    asyncio.run(_run())
+
+

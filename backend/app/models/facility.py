@@ -2,10 +2,10 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, String
+from sqlalchemy import Boolean, Float, ForeignKey, Integer, String
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from app.database.base import Base, utc_now
+from app.database.base import Base, UTCTimestamp, utc_now
 
 
 class Facility(Base):
@@ -15,7 +15,7 @@ class Facility(Base):
     name: Mapped[str] = mapped_column(String(120), unique=True, nullable=False, index=True)
     facility_type: Mapped[str] = mapped_column(String(32), nullable=False)
     address_label: Mapped[str | None] = mapped_column(String(255), nullable=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
+    created_at: Mapped[datetime] = mapped_column(UTCTimestamp(), nullable=False, default=utc_now)
 
     locations: Mapped[list["Location"]] = relationship(
         "Location", back_populates="facility", cascade="all, delete-orphan"
@@ -35,7 +35,7 @@ class Location(Base):
     map_x: Mapped[float | None] = mapped_column(Float, nullable=True)
     map_y: Mapped[float | None] = mapped_column(Float, nullable=True)
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
+    created_at: Mapped[datetime] = mapped_column(UTCTimestamp(), nullable=False, default=utc_now)
 
     facility: Mapped[Facility] = relationship("Facility", back_populates="locations")
     parent: Mapped["Location | None"] = relationship("Location", remote_side=[id], back_populates="children")

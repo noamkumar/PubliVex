@@ -11,6 +11,7 @@ const ROUTE_TITLES = {
   '/register': 'Face Registration',
   '/faces': 'Registered Faces',
   '/cameras': 'Camera Management',
+  '/processing': 'Video Processing',
   '/history': 'Detection History',
   '/tracking': 'Tracking',
   '/alerts': 'Alerts',
@@ -18,7 +19,15 @@ const ROUTE_TITLES = {
   '/settings': 'Settings',
 }
 
-const REAL_ONLY_ROUTES = new Set(['/cameras', '/mobile-camera', '/register', '/faces'])
+const REAL_ONLY_ROUTES = new Set([
+  '/cameras',
+  '/mobile-camera',
+  '/register',
+  '/faces',
+  '/processing',
+  '/history',
+  '/tracking',
+])
 
 export function MainLayout({ titleOverride = '' }) {
   const [mobileOpen, setMobileOpen] = useState(false)

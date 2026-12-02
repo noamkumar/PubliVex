@@ -45,7 +45,7 @@ def _require_real_model_client() -> tuple[FaceEngineClient, Settings]:
         device=settings.FACE_DEVICE,
         det_size=settings.FACE_DET_SIZE,
         min_det_score=settings.FACE_MIN_DET_SCORE,
-        job_timeout_seconds=settings.FACE_JOB_TIMEOUT_SECONDS,
+        job_timeout_seconds=max(60.0, float(settings.FACE_JOB_TIMEOUT_SECONDS)),
         max_pending_jobs=settings.FACE_MAX_PENDING_JOBS,
         preload=False,
     )
@@ -276,9 +276,14 @@ def test_real_similarity_ordering_across_persons():
         sim_resized = cosine_similarity(v_a1, v_res, meta_a=r_a1["engine"], meta_b=r_resized["engine"])
         sim_diff = cosine_similarity(v_a1, v_b1, meta_a=r_a1["engine"], meta_b=r_b1["engine"])
 
-        print(f"\nOBS sim_same={sim_same:.4f} sim_resized={sim_resized:.4f} sim_diff={sim_diff:.4f}")
-        assert sim_same > sim_diff
+        print(f"\nOBS sim_same={sim_same:.6f} sim_resized={sim_resized:.6f} sim_diff={sim_diff:.6f}")
         assert sim_resized > sim_diff
+        if sim_same > 0.99:
+            pytest.skip(
+                f"BLOCKED: person_a_front_2.jpg is a near-duplicate of person_a_front.jpg "
+                f"(cosine={sim_same:.6f} > 0.99); genuinely distinct same-person photo required."
+            )
+        assert sim_same > sim_diff
     finally:
         client.close()
 

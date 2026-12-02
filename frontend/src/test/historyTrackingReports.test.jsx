@@ -10,45 +10,241 @@ vi.mock('../services/api', async (importOriginal) => {
     ...actual,
     getCameras: vi.fn(),
     getPersons: vi.fn(),
+    getRealDetections: vi.fn(),
+    getDetectionsSummary: vi.fn(),
+    fetchDetectionEvidenceBlob: vi.fn(),
+    fetchPersonImageBlob: vi.fn(),
+    getTimelinePersons: vi.fn(),
+    getPersonTimeline: vi.fn(),
   }
 })
 
-describe('Detection History Filters, Chronological Timeline Gaps, Alerts, and Reports', () => {
+describe('Detection History (Real Phase 6), Chronological Timeline Gaps, Alerts, and Reports', () => {
   beforeEach(() => {
     api.resetDemoData()
     vi.clearAllMocks()
-    api.getCameras.mockResolvedValue([])
-    api.getPersons.mockResolvedValue({ items: [], total: 7, page: 1, page_size: 1 })
+    api.getCameras.mockResolvedValue([{ id: 3, camera_id: 'CAM-03', name: 'North Gate' }])
+    api.getPersons.mockResolvedValue({
+      items: [{ id: 10, case_ref: 'CASE-003', display_name: 'Sample Case' }],
+      total: 7,
+      page: 1,
+      page_size: 1,
+    })
+    api.getDetectionsSummary.mockResolvedValue({
+      total_detections: 12,
+      pending_reviews: 4,
+      detections_last_15m: 2,
+    })
+    api.fetchDetectionEvidenceBlob.mockResolvedValue(new Blob([new Uint8Array([0xff, 0xd8])], { type: 'image/jpeg' }))
+    api.fetchPersonImageBlob.mockResolvedValue(new Blob([new Uint8Array([0xff, 0xd8])], { type: 'image/jpeg' }))
+    api.getTimelinePersons.mockResolvedValue({
+      items: [
+        {
+          person_id: 10,
+          case_ref: 'CASE-003',
+          display_name: 'Sample Case',
+          case_type: 'missing_child',
+          status: 'active',
+          has_reference_image: true,
+          is_read_only: false,
+          total_events: 2,
+          verified_count: 2,
+          pending_count: 0,
+          rejected_count: 0,
+          unplaced_count: 0,
+          track_conflict_count: 0,
+        },
+      ],
+      total: 1,
+    })
+    api.getPersonTimeline.mockResolvedValue({
+      person: {
+        person_id: 10,
+        case_ref: 'CASE-003',
+        display_name: 'Sample Case',
+        case_type: 'missing_child',
+        status: 'active',
+        has_reference_image: true,
+        is_read_only: false,
+        total_events: 2,
+        verified_count: 2,
+        pending_count: 0,
+        rejected_count: 0,
+        unplaced_count: 0,
+        track_conflict_count: 0,
+      },
+      disclaimer:
+        'Chronological candidate/confirmed sightings across registered cameras only. Unobserved intervals are shown as Unknown; no next-camera estimation is made.',
+      status_filter: 'confirmed_and_pending',
+      total_matching_events: 2,
+      confirmed_count: 2,
+      pending_count: 0,
+      rejected_count: 0,
+      unplaced_count: 0,
+      track_conflict_count: 0,
+      has_order_uncertainty: false,
+      first_sighting: {
+        id: 1,
+        case_ref_snapshot: 'CASE-003',
+        camera_id: 1,
+        camera_code_snapshot: 'CAM-01',
+        camera_name_snapshot: 'Station Gate',
+        location_path_snapshot: 'Central Railway Station / Gate',
+        adjusted_event_time: '2026-11-29T10:00:00Z',
+        event_time: '2026-11-29T10:00:00Z',
+        similarity_score: 0.89,
+        threshold_used: 0.55,
+        sighting_count: 1,
+        review_status: 'verified',
+      },
+      last_confirmed_sighting: {
+        id: 2,
+        case_ref_snapshot: 'CASE-003',
+        camera_id: 3,
+        camera_code_snapshot: 'CAM-03',
+        camera_name_snapshot: 'North Gate',
+        location_path_snapshot: 'Metro Grand Mall / North',
+        adjusted_event_time: '2026-11-29T10:30:00Z',
+        event_time: '2026-11-29T10:30:00Z',
+        similarity_score: 0.86,
+        threshold_used: 0.55,
+        sighting_count: 1,
+        review_status: 'verified',
+      },
+      visits: [
+        {
+          visit_id: 'visit-1',
+          entry_type: 'visit',
+          camera_id: 1,
+          camera_code: 'CAM-01',
+          camera_name: 'Station Gate',
+          facility_name: 'Central Railway Station',
+          location_path: 'Central Railway Station / Gate',
+          first_seen_at: '2026-11-29T10:00:00Z',
+          last_seen_at: '2026-11-29T10:00:00Z',
+          raw_first_seen_at: '2026-11-29T10:00:00Z',
+          raw_last_seen_at: '2026-11-29T10:00:00Z',
+          best_similarity_score: 0.89,
+          sighting_count_sum: 1,
+          verified_count: 1,
+          pending_count: 0,
+          rejected_count: 0,
+          is_first_sighting: true,
+          is_last_confirmed_sighting: false,
+          detections: [],
+        },
+        {
+          visit_id: 'visit-2',
+          entry_type: 'visit',
+          camera_id: 3,
+          camera_code: 'CAM-03',
+          camera_name: 'North Gate',
+          facility_name: 'Metro Grand Mall',
+          location_path: 'Metro Grand Mall / North',
+          first_seen_at: '2026-11-29T10:30:00Z',
+          last_seen_at: '2026-11-29T10:30:00Z',
+          raw_first_seen_at: '2026-11-29T10:30:00Z',
+          raw_last_seen_at: '2026-11-29T10:30:00Z',
+          best_similarity_score: 0.86,
+          sighting_count_sum: 1,
+          verified_count: 1,
+          pending_count: 0,
+          rejected_count: 0,
+          is_first_sighting: false,
+          is_last_confirmed_sighting: true,
+          detections: [],
+        },
+      ],
+      gaps: [
+        {
+          gap_id: 'gap-1',
+          entry_type: 'gap',
+          label: 'Unknown',
+          gap_start: '2026-11-29T10:00:00Z',
+          gap_end: '2026-11-29T10:30:00Z',
+          duration_seconds: 1800,
+          from_camera_id: 1,
+          from_camera_code: 'CAM-01',
+          to_camera_id: 3,
+          to_camera_code: 'CAM-03',
+          note: 'Unobserved interval of 1800.0s.',
+          camera_coverage: [],
+          unknown_clock_sessions_count: 0,
+          low_coverage_count: 0,
+        },
+      ],
+      unplaced_events: [],
+      camera_records: [],
+    })
+    api.getRealDetections.mockResolvedValue({
+      items: [
+        {
+          id: 91,
+          person_id: 10,
+          case_ref_snapshot: 'CASE-003',
+          person_display_name: 'Sample Case',
+          camera_id: 3,
+          location_id: 1,
+          camera_code_snapshot: 'CAM-03',
+          camera_name_snapshot: 'North Gate',
+          facility_snapshot: 'Station',
+          location_path_snapshot: 'Station / North',
+          processing_session_id: 's1',
+          event_time: '2026-11-30T09:15:00Z',
+          video_pts_ms_first: 0,
+          timestamp_source: 'server_receive',
+          ingested_at: '2026-11-30T09:15:00Z',
+          similarity_score: 0.92,
+          threshold_used: 0.55,
+          second_best_score: null,
+          ambiguous: false,
+          uncertain: false,
+          model_name: 'buffalo_l/w600k_r50',
+          model_version: 'v1',
+          detector_version: 'd1',
+          alignment_spec: 'arcface_112_5pt_similarity',
+          face_px: 110,
+          det_score: 0.9,
+          bbox_json: {},
+          sighting_count: 1,
+          evidence_replacements: 0,
+          review_status: 'verified',
+          reviewed_by_username: 'operator',
+          reviewed_at: '2026-11-30T09:16:00Z',
+          has_evidence: true,
+          has_reference_image: true,
+          created_at: '2026-11-30T09:15:00Z',
+          updated_at: '2026-11-30T09:16:00Z',
+        },
+      ],
+      total: 1,
+      page: 1,
+      page_size: 20,
+    })
   })
 
-  it('filters detection history rows by demo camera, status, and score range', async () => {
+  it('filters real Phase 6 detection history rows by camera, status, and score range without DEMO badge', async () => {
     renderWithApp('/history', OPERATOR_USER)
 
     await waitFor(() => {
-      expect(screen.getAllByRole('row').length).toBeGreaterThan(5)
+      expect(screen.getAllByRole('row').length).toBe(2)
     })
-    expect(screen.getByText(/A score is not a probability; human review is required\./i)).toBeInTheDocument()
+    expect(screen.getByText(/A score is not a probability; human review is required/i)).toBeInTheDocument()
+    expect(screen.queryByText(/First & Latest Detection per Person/i)).not.toBeInTheDocument()
+    expect(within(screen.getByRole('main')).queryByText('DEMO DATA')).not.toBeInTheDocument()
 
-    // Filter by demo camera DEMO-CAM-03 and reviewStatus = verified
-    fireEvent.change(screen.getByLabelText('Camera'), { target: { value: 'DEMO-CAM-03' } })
+    fireEvent.change(screen.getByLabelText('Camera'), { target: { value: '3' } })
     fireEvent.change(screen.getByLabelText('Review Status'), { target: { value: 'verified' } })
-
-    await waitFor(() => {
-      const rows = screen.getAllByRole('row')
-      expect(rows.length).toBeGreaterThan(1)
-      for (const row of rows.slice(1)) {
-        expect(row.textContent).toContain('DEMO-CAM-03')
-        expect(row.textContent.toLowerCase()).toContain('verified')
-      }
-    })
-
-    // Filter with narrow high score range (0.90 - 0.99)
     fireEvent.change(screen.getByLabelText('Min Score'), { target: { value: '0.90' } })
+
     await waitFor(() => {
-      const rows = screen.getAllByRole('row')
-      expect(rows.length).toBe(2) // header + 1 row (DEMO-PERSON-03 at DEMO-CAM-03, score 0.92)
-      expect(rows[1].textContent).toContain('DEMO-PERSON-03')
-      expect(rows[1].textContent).toContain('0.92')
+      expect(api.getRealDetections).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          camera_id: '3',
+          review_status: 'verified',
+          min_score: '0.90',
+        }),
+      )
     })
   })
 
@@ -87,15 +283,16 @@ describe('Detection History Filters, Chronological Timeline Gaps, Alerts, and Re
     renderWithApp('/tracking', OPERATOR_USER)
 
     await waitFor(() => {
-      expect(screen.getByText('Person Observation Timeline')).toBeInTheDocument()
+      expect(screen.getByText('Cross-Camera Sighting Timeline')).toBeInTheDocument()
     })
 
     await waitFor(() => {
       expect(screen.getAllByTestId('timeline-gap').length).toBeGreaterThan(0)
       expect(screen.getAllByText('Unknown').length).toBeGreaterThan(0)
-      expect(screen.getByText('First Confirmed Detection')).toBeInTheDocument()
-      expect(screen.getByText('Last Confirmed Detection')).toBeInTheDocument()
+      expect(screen.getAllByText('First Sighting').length).toBeGreaterThan(0)
+      expect(screen.getAllByText('Last Confirmed Sighting').length).toBeGreaterThan(0)
     })
+    expect(within(screen.getByRole('banner')).queryByText('DEMO DATA')).not.toBeInTheDocument()
   })
 
   it('renders Alerts tabs, Reports with disabled Phase 9 PDF button, and Dashboard real camera status without DEMO badge', async () => {

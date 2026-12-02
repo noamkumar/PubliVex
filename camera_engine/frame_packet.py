@@ -28,6 +28,7 @@ class FramePacket:
     timestamp_source: str = "server_receive"
     read_at: datetime | None = None
     received_at: datetime | None = None
+    sampled_mono: float | None = None
 
     def __post_init__(self) -> None:
         if self.captured_at.tzinfo is None:

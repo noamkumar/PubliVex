@@ -11,10 +11,15 @@ const STATUS_STYLES = {
 
   // Phase 5 processing statuses
   idle: 'bg-slate-100 text-slate-600 border-slate-300',
+  off: 'bg-slate-100 text-slate-600 border-slate-300',
+  idle_no_enrolled_faces: 'bg-amber-50 text-amber-800 border-amber-200',
   starting: 'bg-sky-100 text-sky-800 border-sky-300',
   running: 'bg-emerald-50 text-emerald-800 border-emerald-200',
+  waiting_for_source: 'bg-amber-100 text-amber-900 border-amber-300',
   stopping: 'bg-amber-50 text-amber-800 border-amber-200',
   completed: 'bg-sky-50 text-sky-800 border-sky-200',
+  completed_with_errors: 'bg-orange-100 text-orange-900 border-orange-300',
+  failed: 'bg-red-100 text-red-800 border-red-300',
   stopped: 'bg-slate-100 text-slate-700 border-slate-300',
 
   // Review / verification statuses

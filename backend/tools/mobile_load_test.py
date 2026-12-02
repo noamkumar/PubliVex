@@ -13,8 +13,6 @@ import tempfile
 import time
 from typing import Any
 
-from aiortc import RTCPeerConnection, RTCSessionDescription, VideoStreamTrack
-from av import VideoFrame
 from cryptography.fernet import Fernet
 import httpx
 import numpy as np
@@ -30,44 +28,56 @@ from app.config import Settings
 from app.database.base import Base
 from app.database.session import build_engine
 from app.services.seed_service import seed_initial_data
+from camera_engine.mobile.gateway import check_webrtc_available
 from sqlalchemy.orm import sessionmaker
 
 
-class LoadVideoTrack(VideoStreamTrack):
-    """640x480 @ 15fps synthetic camera stream generator for load benchmarking."""
+def _make_load_video_track(
+    video_track_cls: type[Any],
+    video_frame_cls: type[Any],
+    *,
+    width: int = 640,
+    height: int = 480,
+    fps: int = 15,
+    stream_idx: int = 0,
+) -> Any:
+    """Create a 640x480 @ 15fps synthetic camera stream generator for load benchmarking."""
 
-    kind = "video"
+    class _LoadVideoTrack(video_track_cls):
+        kind = "video"
 
-    def __init__(self, *, width: int = 640, height: int = 480, fps: int = 15, stream_idx: int = 0) -> None:
-        super().__init__()
-        self.width = width
-        self.height = height
-        self.fps = fps
-        self.stream_idx = stream_idx
-        self._interval = 1.0 / fps
-        self._counter = 0
-        self._start: float | None = None
-        # Pre-allocate base buffer so generator client doesn't skew measurement
-        self._base = np.full((height, width, 3), 32, dtype=np.uint8)
-        self._base[:, :, (stream_idx % 3)] = 160
+        def __init__(self) -> None:
+            super().__init__()
+            self.width = width
+            self.height = height
+            self.fps = fps
+            self.stream_idx = stream_idx
+            self._interval = 1.0 / fps
+            self._counter = 0
+            self._start: float | None = None
+            # Pre-allocate base buffer so generator client doesn't skew measurement
+            self._base = np.full((height, width, 3), 32, dtype=np.uint8)
+            self._base[:, :, (stream_idx % 3)] = 160
 
-    async def recv(self) -> VideoFrame:
-        loop = asyncio.get_running_loop()
-        if self._start is None:
-            self._start = loop.time()
-        target = self._start + self._counter * self._interval
-        delay = target - loop.time()
-        if delay > 0:
-            await asyncio.sleep(delay)
+        async def recv(self) -> Any:
+            loop = asyncio.get_running_loop()
+            if self._start is None:
+                self._start = loop.time()
+            target = self._start + self._counter * self._interval
+            delay = target - loop.time()
+            if delay > 0:
+                await asyncio.sleep(delay)
 
-        img = self._base.copy()
-        x = (self._counter * 8) % max(1, self.width - 32)
-        img[16:64, x : x + 32, :] = 240
-        frame = VideoFrame.from_ndarray(img, format="rgb24")
-        frame.pts = self._counter * int(90000 / self.fps)
-        frame.time_base = Fraction(1, 90000)
-        self._counter += 1
-        return frame
+            img = self._base.copy()
+            x = (self._counter * 8) % max(1, self.width - 32)
+            img[16:64, x : x + 32, :] = 240
+            frame = video_frame_cls.from_ndarray(img, format="rgb24")
+            frame.pts = self._counter * int(90000 / self.fps)
+            frame.time_base = Fraction(1, 90000)
+            self._counter += 1
+            return frame
+
+    return _LoadVideoTrack()
 
 
 def _find_free_port() -> int:
@@ -76,7 +86,7 @@ def _find_free_port() -> int:
         return int(sock.getsockname()[1])
 
 
-async def _gather_complete(pc: RTCPeerConnection, timeout: float = 5.0) -> None:
+async def _gather_complete(pc: Any, timeout: float = 5.0) -> None:
     if pc.iceGatheringState == "complete":
         return
     done = asyncio.Event()
@@ -166,10 +176,13 @@ async def run_tier(
     duration_seconds: float,
     server_proc: psutil.Process,
 ) -> dict[str, Any]:
+    from aiortc import RTCPeerConnection, RTCSessionDescription, VideoStreamTrack
+    from av import VideoFrame
+
     hdr = {"Authorization": f"Bearer {token}"}
-    pub_pcs: list[RTCPeerConnection] = []
-    pub_tracks: list[LoadVideoTrack] = []
-    viewer_pcs: list[RTCPeerConnection] = []
+    pub_pcs: list[Any] = []
+    pub_tracks: list[Any] = []
+    viewer_pcs: list[Any] = []
     viewer_tasks: list[asyncio.Task[Any]] = []
     viewer_frame_counts = [0 for _ in range(concurrency)]
     viewer_errors = [0 for _ in range(concurrency)]
@@ -179,7 +192,7 @@ async def run_tier(
         for i in range(concurrency):
             cam_id = cam_ids[i]
             pc = RTCPeerConnection()
-            trk = LoadVideoTrack(width=640, height=480, fps=15, stream_idx=i)
+            trk = _make_load_video_track(VideoStreamTrack, VideoFrame, width=640, height=480, fps=15, stream_idx=i)
             pc.addTransceiver(trk, direction="sendonly")
             offer = await pc.createOffer()
             await pc.setLocalDescription(offer)
@@ -404,6 +417,11 @@ def main() -> int:
     parser.add_argument("--duration", type=float, default=60.0, help="Seconds per concurrency tier (default: 60)")
     parser.add_argument("--levels", type=int, nargs="+", default=[1, 2, 4], help="Publisher/viewer stream counts")
     args = parser.parse_args()
+
+    ok, err = check_webrtc_available()
+    if not ok:
+        print(f"WebRTC dependencies unavailable ({err}); cannot run mobile WebRTC load benchmark.", file=sys.stderr)
+        return 2
 
     results = asyncio.run(run_benchmark(args.duration, args.levels))
     print("\n| Streams | Duration (s) | Backend Avg CPU (%) | Backend Peak RAM (MB) | Measured Avg FPS/Stream | Total Viewer Frames |")

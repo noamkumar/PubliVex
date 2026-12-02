@@ -4,6 +4,7 @@ import {
   AlertTriangle,
   Eye,
   Film,
+  Info,
   Loader2,
   Play,
   RefreshCw,
@@ -14,6 +15,7 @@ import {
 import { ConfirmModal } from '../components/ConfirmModal'
 import { EmptyState } from '../components/EmptyState'
 import { ErrorState } from '../components/ErrorState'
+import { FaceOverlayFrame } from '../components/FaceOverlayFrame'
 import { LoadingSpinner } from '../components/LoadingSpinner'
 import { StatusBadge } from '../components/StatusBadge'
 import { useAsyncData } from '../hooks/useAsyncData'
@@ -71,8 +73,11 @@ export function ProcessingPage() {
   const enabledCameras = useMemo(() => cameras.filter((c) => c.is_enabled), [cameras])
   const activeCount = useMemo(
     () =>
-      cameras.filter((c) => c.processing && ['starting', 'running', 'reconnecting', 'stopping'].includes(c.processing.state))
-        .length,
+      cameras.filter(
+        (c) =>
+          c.processing &&
+          ['starting', 'running', 'reconnecting', 'waiting_for_source', 'stopping'].includes(c.processing.state),
+      ).length,
     [cameras],
   )
 
@@ -82,9 +87,10 @@ export function ProcessingPage() {
   )
   const previewActive = Boolean(
     previewCamera?.processing &&
-      ['starting', 'running', 'reconnecting'].includes(previewCamera.processing.state),
+      ['starting', 'running', 'reconnecting', 'waiting_for_source'].includes(previewCamera.processing.state),
   )
-  const preview = useFramePreview(previewCameraId, previewActive)
+  const previewAnalysisEnabled = Boolean(previewCamera?.processing?.analysis?.enabled)
+  const preview = useFramePreview(previewCameraId, previewActive, { analysisEnabled: previewAnalysisEnabled })
 
   if (loading && !data) return <LoadingSpinner label="Loading video processing pipelines..." />
   if (error) return <ErrorState message={error} onRetry={reload} />
@@ -97,6 +103,7 @@ export function ProcessingPage() {
       playback_speed: saved.playback_speed || 'as_fast_as_possible',
       recording_started_at: saved.recording_started_at || '',
       recording_time_unknown: Boolean(saved.recording_time_unknown),
+      analysis_enabled: saved.analysis_enabled !== undefined ? Boolean(saved.analysis_enabled) : true,
     }
   }
 
@@ -117,8 +124,20 @@ export function ProcessingPage() {
     if (!Number.isInteger(side) || side < 240 || side > 1920) {
       return 'Max Frame Side must be an integer between 240 and 1920.'
     }
-    if (cam.source_mode === 'RECORDED' && !opts.recording_time_unknown && !opts.recording_started_at) {
-      return 'Provide a recording start timestamp or check "Recording timestamp unknown".'
+    if (cam.source_mode === 'RECORDED' && !opts.recording_time_unknown) {
+      if (!opts.recording_started_at) {
+        return 'Provide a recording start timestamp or check "Recording timestamp unknown".'
+      }
+      const parsedMs = new Date(opts.recording_started_at).getTime()
+      if (Number.isNaN(parsedMs)) {
+        return 'Provide a valid recording start timestamp.'
+      }
+      if (parsedMs < Date.UTC(1990, 0, 1, 0, 0, 0)) {
+        return 'Recording start time must be on or after 1990-01-01.'
+      }
+      if (parsedMs > Date.now() + 5 * 60 * 1000) {
+        return 'Recording start time cannot be more than 5 minutes in the future.'
+      }
     }
     return ''
   }
@@ -135,6 +154,7 @@ export function ProcessingPage() {
     const payload = {
       sample_fps: Number(opts.sample_fps || 2.0),
       max_frame_side: Number(opts.max_frame_side || 960),
+      analysis_enabled: Boolean(opts.analysis_enabled),
     }
 
     if (cam.source_mode === 'RECORDED') {
@@ -188,47 +208,55 @@ export function ProcessingPage() {
   }
 
   const sessionsHistory = data?.sessions || []
+  const previewDisplayFrame = previewAnalysisEnabled ? preview.matchedFrame?.frame || null : preview.latestFrame
+  const previewDisplayAnalysis = previewAnalysisEnabled ? preview.matchedFrame?.analysis || null : null
 
   return (
     <div className="space-y-6">
       {/* Header */}
-      <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <div className="flex flex-wrap items-center gap-2">
-            <Activity className="h-5 w-5 text-sky-600" />
-            <h2 className="text-base font-semibold text-slate-900">Video Ingestion &amp; Frame Normalization</h2>
+      <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <div className="flex flex-wrap items-center gap-2">
+              <Activity className="h-5 w-5 text-sky-600" />
+              <h2 className="text-base font-semibold text-slate-900">Video Ingestion &amp; Face Matching Pipelines</h2>
+            </div>
+            <p className="mt-0.5 text-xs text-slate-500">
+              Start or stop normalized frame pipelines and CNN face matching against active enrolled reference faces.
+            </p>
           </div>
-          <p className="mt-0.5 text-xs text-slate-500">
-            Start or stop normalized frame pipelines across CCTV and Mobile sources. Phase 5 produces sampled,
-            timestamped frames only (overlays arrive in Phase 6).
-          </p>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <span
+              className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] font-semibold ${
+                wsConnected
+                  ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                  : 'border-slate-200 bg-slate-50 text-slate-600'
+              }`}
+            >
+              {wsConnected ? <Wifi className="h-3.5 w-3.5" /> : <WifiOff className="h-3.5 w-3.5" />}
+              {wsConnected ? 'Live Status Socket' : 'Status Socket Offline'}
+            </span>
+            <div
+              data-testid="active-processing-counter"
+              className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-semibold text-slate-700"
+            >
+              Active Processing: {activeCount} / {MAX_MONITORED_CAMERAS}
+            </div>
+            <button
+              type="button"
+              onClick={reload}
+              className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              Refresh
+            </button>
+          </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <span
-            className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] font-semibold ${
-              wsConnected
-                ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
-                : 'border-slate-200 bg-slate-50 text-slate-600'
-            }`}
-          >
-            {wsConnected ? <Wifi className="h-3.5 w-3.5" /> : <WifiOff className="h-3.5 w-3.5" />}
-            {wsConnected ? 'Live Status Socket' : 'Status Socket Offline'}
-          </span>
-          <div
-            data-testid="active-processing-counter"
-            className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-semibold text-slate-700"
-          >
-            Active Processing: {activeCount} / {MAX_MONITORED_CAMERAS}
-          </div>
-          <button
-            type="button"
-            onClick={reload}
-            className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
-          >
-            <RefreshCw className="h-3.5 w-3.5" />
-            Refresh
-          </button>
+        <div className="rounded-lg border border-sky-200 bg-sky-50/70 px-3 py-2 text-xs text-sky-950 flex items-center gap-2">
+          <Info className="h-4 w-4 text-sky-700 shrink-0" />
+          <span>Candidates are not identity decisions. Every candidate needs human review. Unmatched faces are not stored.</span>
         </div>
       </div>
 
@@ -246,7 +274,7 @@ export function ProcessingPage() {
               </h3>
               <StatusBadge status={previewCamera.processing?.state || 'idle'} />
               <span className="rounded bg-slate-100 px-2 py-0.5 text-[10px] font-semibold uppercase text-slate-700">
-                Sampled Frame Only (No Overlays)
+                {previewAnalysisEnabled ? 'Face Analysis Overlay' : 'Sampled Frame Only (No Overlays)'}
               </span>
             </div>
             <button
@@ -260,24 +288,18 @@ export function ProcessingPage() {
 
           <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
             <div className="lg:col-span-2 aspect-video rounded-lg bg-slate-950 flex items-center justify-center overflow-hidden relative">
-              {preview.latestFrame?.dataUrl ? (
-                <>
-                  <img
-                    src={preview.latestFrame.dataUrl}
-                    alt={`Processed preview frame ${preview.latestFrame.seq} from ${previewCamera.camera_id}`}
-                    className="h-full w-full object-contain"
-                  />
-                  <div className="absolute bottom-2 left-2 rounded bg-slate-900/85 px-2.5 py-1 text-[11px] font-mono text-slate-100">
-                    {preview.latestFrame.camera_code} • seq #{preview.latestFrame.seq} •{' '}
-                    {preview.latestFrame.width}x{preview.latestFrame.height} •{' '}
-                    {formatDateTime(preview.latestFrame.captured_at)}
-                    {!preview.latestFrame.timestamp_known ? ' (unknown recording start)' : ''}
-                  </div>
-                </>
+              {previewDisplayFrame?.dataUrl ? (
+                <FaceOverlayFrame
+                  frame={previewDisplayFrame}
+                  analysis={previewDisplayAnalysis}
+                  alt={`Processed preview frame ${previewDisplayFrame.seq} from ${previewCamera.camera_id}`}
+                />
               ) : (
                 <div className="text-xs text-slate-400 px-4 text-center">
                   {previewActive
-                    ? 'Connected to preview stream — waiting for next sampled frame...'
+                    ? previewAnalysisEnabled
+                      ? 'Connected to preview stream — waiting for next analysed frame...'
+                      : 'Connected to preview stream — waiting for next sampled frame...'
                     : 'Start processing this camera to view sampled normalized frames.'}
                 </div>
               )}
@@ -326,13 +348,24 @@ export function ProcessingPage() {
           {enabledCameras.map((cam) => {
             const proc = cam.processing || { state: 'idle' }
             const procState = proc.state || 'idle'
-            const isActive = ['starting', 'running', 'reconnecting', 'stopping'].includes(procState)
+            const analysis = proc.analysis || null
+            const isActive = ['starting', 'running', 'reconnecting', 'waiting_for_source', 'stopping'].includes(procState)
             const opts = getOpts(cam)
             const isMobileLive = cam.source_type === 'MOBILE' && cam.source_mode === 'LIVE'
             const isMobileOnline = Boolean(
               cam.stream && ['connected', 'reconnecting'].includes(cam.stream.state),
             )
             const isRecorded = cam.source_mode === 'RECORDED'
+            const recordedDurationS = Number(cam.source?.media?.duration_seconds || 0)
+            const recordedPtsMs = Number(proc.last_video_pts_ms || 0)
+            const recordedProgressPct =
+              isRecorded && recordedDurationS > 0
+                ? procState === 'completed'
+                  ? 100
+                  : isActive && recordedPtsMs > 0
+                    ? Math.min(100, Math.max(0, Math.round((recordedPtsMs / (recordedDurationS * 1000)) * 100)))
+                    : 0
+                : null
             const hasMedia = Boolean(cam.source?.media)
             const operatorNotAssigned =
               role === 'operator' && cam.source_type === 'MOBILE' && !cam.is_assigned_to_me
@@ -378,6 +411,16 @@ export function ProcessingPage() {
                     >
                       <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5 text-red-600" />
                       <span>{actionErrorsByCam[cam.id] || proc.error_message}</span>
+                    </div>
+                  )}
+
+                  {analysis?.last_error && (
+                    <div
+                      role="alert"
+                      className="rounded-lg border border-orange-200 bg-orange-50 px-3 py-2 text-xs text-orange-900 flex items-start gap-2"
+                    >
+                      <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5 text-orange-700" />
+                      <span>Analysis: {analysis.last_error}</span>
                     </div>
                   )}
 
@@ -428,6 +471,17 @@ export function ProcessingPage() {
                       />
                     </label>
 
+                    <label className="sm:col-span-2 flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        disabled={isActive}
+                        checked={opts.analysis_enabled}
+                        onChange={(e) => updateOpts(cam.id, { analysis_enabled: e.target.checked })}
+                        className="h-3.5 w-3.5 rounded border-slate-300 text-sky-600"
+                      />
+                      <span>Analyse faces</span>
+                    </label>
+
                     {isRecorded && (
                       <>
                         <label className="space-y-1">
@@ -470,7 +524,7 @@ export function ProcessingPage() {
                     )}
                   </div>
 
-                  {/* Runtime Stats */}
+                  {/* Runtime Ingestion Stats */}
                   <div className="grid grid-cols-4 gap-2 rounded-lg border border-slate-100 bg-slate-50 px-3 py-2 text-center text-[11px]">
                     <div>
                       <p className="text-slate-500">Decoded</p>
@@ -485,12 +539,181 @@ export function ProcessingPage() {
                       <p className="font-mono font-semibold text-slate-900">{proc.frames_dropped ?? 0}</p>
                     </div>
                     <div>
-                      <p className="text-slate-500">FPS</p>
+                      <p className="text-slate-500">Sample FPS</p>
                       <p className="font-mono font-semibold text-slate-900">
                         {Number(proc.actual_fps || 0).toFixed(1)}
                       </p>
                     </div>
                   </div>
+
+                  {/* Face Matching & Analysis Metrics */}
+                  {analysis && (
+                    <div
+                      data-testid={`processing-analysis-${cam.camera_id}`}
+                      className="rounded-lg border border-slate-200 bg-slate-50/70 p-3 space-y-2 text-[11px]"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-1.5">
+                          <span className="font-semibold text-slate-700">Face Analysis:</span>
+                          <StatusBadge status={analysis.state || 'off'} />
+                        </div>
+                        <span className="font-mono text-slate-600">
+                          analysed {analysis.counters?.frames_analyzed ?? 0} of {analysis.counters?.frames_sampled ?? 0}{' '}
+                          sampled frames (
+                          {Math.round(
+                            Number(
+                              analysis.coverage?.rolling_60s_sampled > 0
+                                ? analysis.coverage?.rolling_60s_ratio ?? analysis.coverage?.ratio ?? 0
+                                : analysis.coverage?.ratio ?? 0,
+                            ) * 100,
+                          )}
+                          % cov)
+                        </span>
+                      </div>
+
+                      {(() => {
+                        const cov = analysis.coverage
+                        if (!analysis.enabled || !cov) return null
+                        const thr = Number(cov.warn_threshold ?? 0.5)
+                        const hasSamples = (cov.rolling_60s_sampled ?? cov.sampled ?? 0) > 0
+                        const activeRatio =
+                          cov.rolling_60s_sampled > 0 ? Number(cov.rolling_60s_ratio ?? 0) : Number(cov.ratio ?? 0)
+                        const showWarn =
+                          Boolean(cov.low_coverage_warning) ||
+                          (hasSamples && analysis.state === 'running' && activeRatio < thr)
+                        if (!showWarn) return null
+                        const covPct = Math.round(activeRatio * 100)
+                        return (
+                          <div
+                            role="alert"
+                            data-testid={`low-coverage-warning-${cam.camera_id}`}
+                            className="rounded border border-amber-300 bg-amber-50 px-2.5 py-1.5 text-[11px] font-medium text-amber-900"
+                          >
+                            Analysis is skipping frames (coverage {covPct}%). Faces may be missed.
+                          </div>
+                        )
+                      })()}
+
+                      {analysis.enabled && (
+                        <>
+                          <div className="grid grid-cols-2 sm:grid-cols-7 gap-1.5 text-center">
+                            <div className="rounded bg-white border border-slate-200 px-1.5 py-1">
+                              <p className="text-[10px] text-slate-500">Dropped pre</p>
+                              <p className="font-mono font-semibold text-slate-900">
+                                {analysis.counters?.frames_dropped_before_analysis ?? 0}
+                              </p>
+                            </div>
+                            <div className="rounded bg-white border border-slate-200 px-1.5 py-1">
+                              <p className="text-[10px] text-slate-500">Skipped busy</p>
+                              <p className="font-mono font-semibold text-slate-900">
+                                {analysis.counters?.frames_skipped_busy ?? 0}
+                              </p>
+                            </div>
+                            <div className="rounded bg-white border border-slate-200 px-1.5 py-1">
+                              <p className="text-[10px] text-slate-500">Faces</p>
+                              <p className="font-mono font-semibold text-slate-900">
+                                {analysis.counters?.faces_detected ?? 0}
+                              </p>
+                            </div>
+                            <div className="rounded bg-white border border-slate-200 px-1.5 py-1">
+                              <p className="text-[10px] text-slate-500">Evaluated</p>
+                              <p className="font-mono font-semibold text-slate-900">
+                                {analysis.counters?.faces_evaluated ?? 0}
+                              </p>
+                            </div>
+                            <div className="rounded bg-white border border-slate-200 px-1.5 py-1">
+                              <p className="text-[10px] text-slate-500">Low quality</p>
+                              <p className="font-mono font-semibold text-slate-900">
+                                {analysis.counters?.faces_low_quality ?? 0}
+                              </p>
+                            </div>
+                            <div className="rounded bg-white border border-slate-200 px-1.5 py-1">
+                              <p className="text-[10px] text-slate-500">No match</p>
+                              <p className="font-mono font-semibold text-slate-900">
+                                {analysis.counters?.no_match ?? 0}
+                              </p>
+                            </div>
+                            <div className="rounded bg-amber-50 border border-amber-200 px-1.5 py-1">
+                              <p className="text-[10px] text-amber-800">Candidates</p>
+                              <p className="font-mono font-bold text-amber-950">
+                                {analysis.counters?.candidates_created ?? 0}
+                              </p>
+                            </div>
+                          </div>
+
+                          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600">
+                            <span>
+                              Analysis: <strong className="font-mono">{Number(analysis.analysis_fps || 0).toFixed(2)} fps</strong>
+                              {' • '}Engine p50/p95:{' '}
+                              <strong className="font-mono">
+                                {Number(analysis.latencies?.engine_p50_ms || 0).toFixed(1)}/
+                                {Number(analysis.latencies?.engine_p95_ms || 0).toFixed(1)}ms
+                              </strong>
+                              {' • '}Lag p50/p95:{' '}
+                              <strong className="font-mono">
+                                {Number(analysis.latencies?.end_to_end_p50_ms || 0).toFixed(1)}/
+                                {Number(analysis.latencies?.end_to_end_p95_ms || 0).toFixed(1)}ms
+                              </strong>
+                            </span>
+                            <span>
+                              Gallery: <strong>{analysis.gallery_size ?? 0}</strong> active
+                              {(analysis.gallery_excluded_incompatible || analysis.gallery_excluded_inactive) ? (
+                                <>
+                                  {' '}({analysis.gallery_excluded_incompatible ?? 0} incompatible,{' '}
+                                  {analysis.gallery_excluded_inactive ?? 0} inactive excluded)
+                                </>
+                              ) : null}
+                            </span>
+                          </div>
+
+                          {(() => {
+                            const trackInfo = analysis.tracking || analysis.tracker
+                            if (!trackInfo) return null
+                            return (
+                              <div
+                                data-testid={`processing-tracker-${cam.camera_id}`}
+                                className="flex flex-wrap items-center justify-between gap-2 rounded border border-slate-200 bg-white px-2.5 py-1.5 text-[11px] text-slate-600"
+                              >
+                                <span>
+                                  Within-camera ByteTrack:{' '}
+                                  <strong className="text-slate-900">
+                                    {trackInfo.enabled === false ? 'OFF' : 'ON'}
+                                  </strong>
+                                </span>
+                                <span className="font-mono">
+                                  tracks {trackInfo.tracks_created ?? 0} • w/events{' '}
+                                  {trackInfo.tracks_with_events ?? 0} • resets{' '}
+                                  {trackInfo.tracker_resets ?? 0}
+                                </span>
+                              </div>
+                            )
+                          })()}
+                        </>
+                      )}
+                    </div>
+                  )}
+
+                  {recordedProgressPct !== null && (isActive || procState === 'completed') && (
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between text-[11px] text-slate-600">
+                        <span>Recorded Progress</span>
+                        <span className="font-mono font-semibold">{recordedProgressPct}%</span>
+                      </div>
+                      <div
+                        role="progressbar"
+                        aria-label={`Progress ${cam.camera_id}`}
+                        aria-valuenow={recordedProgressPct}
+                        aria-valuemin={0}
+                        aria-valuemax={100}
+                        className="h-2 w-full overflow-hidden rounded-full bg-slate-200"
+                      >
+                        <div
+                          className="h-full bg-sky-600 transition-all"
+                          style={{ width: `${recordedProgressPct}%` }}
+                        />
+                      </div>
+                    </div>
+                  )}
                 </div>
 
                 {/* Action buttons */}
@@ -552,7 +775,7 @@ export function ProcessingPage() {
       <ConfirmModal
         open={Boolean(confirmStopCam)}
         title={`Stop processing ${confirmStopCam?.camera_id || ''}?`}
-        message="Stopping ingestion halts frame extraction for this source and closes its active worker session cleanly."
+        message="Stopping ingestion halts frame extraction and face analysis for this source and closes its active worker session cleanly."
         confirmLabel="Confirm Stop"
         cancelLabel="Cancel"
         loading={Boolean(busyCameraId)}
@@ -578,6 +801,7 @@ export function ProcessingPage() {
                   <th className="px-3 py-2 font-semibold">Status</th>
                   <th className="px-3 py-2 font-semibold">Config</th>
                   <th className="px-3 py-2 font-semibold">Counts (Dec / Smp / Drp)</th>
+                  <th className="px-3 py-2 font-semibold">Analysis (Anl / Cnd)</th>
                   <th className="px-3 py-2 font-semibold">Started</th>
                   <th className="px-3 py-2 font-semibold">Reason / Error</th>
                 </tr>
@@ -599,6 +823,9 @@ export function ProcessingPage() {
                     </td>
                     <td className="px-3 py-2 font-mono text-slate-800">
                       {s.frames_decoded} / {s.frames_sampled} / {s.frames_dropped}
+                    </td>
+                    <td className="px-3 py-2 font-mono text-slate-800">
+                      {s.analysis ? `${s.analysis.counters?.frames_analyzed ?? 0} / ${s.analysis.counters?.candidates_created ?? 0}` : 'off'}
                     </td>
                     <td className="px-3 py-2 text-slate-600">{formatDateTime(s.started_at)}</td>
                     <td className="px-3 py-2 text-slate-600 max-w-xs truncate">

@@ -9,6 +9,7 @@ import {
   Power,
   RefreshCw,
   ShieldCheck,
+  Trash2,
   Upload,
   User,
   X,
@@ -22,12 +23,15 @@ import { FilterBar } from '../components/FilterBar'
 import { FormField } from '../components/FormField'
 import { LoadingSpinner } from '../components/LoadingSpinner'
 import { StatusBadge } from '../components/StatusBadge'
+import { useAuth } from '../hooks/useAuth'
 import { useAuthedImage } from '../hooks/useAuthedImage'
 import { useToast } from '../hooks/useToast'
 import {
   analyzePhoto,
   enrollPerson,
+  erasePersonData,
   getPerson,
+  getPersonErasurePreview,
   getPersons,
   setPersonActive,
   updatePerson,
@@ -80,6 +84,8 @@ function AuthedPersonImage({ personId, variant = 'thumbnail', hasImage, alt, cla
 }
 
 export function RegisteredFacesPage() {
+  const { role } = useAuth()
+  const isAdmin = role === 'admin'
   const { addToast } = useToast()
 
   const [searchInput, setSearchInput] = useState('')
@@ -119,6 +125,16 @@ export function RegisteredFacesPage() {
   const [enrollAckWarnings, setEnrollAckWarnings] = useState(false)
   const [replaceReason, setReplaceReason] = useState('')
   const [savingEnroll, setSavingEnroll] = useState(false)
+
+  const [eraseTarget, setEraseTarget] = useState(null)
+  const [erasePreview, setErasePreview] = useState(null)
+  const [loadingErasePreview, setLoadingErasePreview] = useState(false)
+  const [erasePreviewError, setErasePreviewError] = useState('')
+  const [eraseReasonCategory, setEraseReasonCategory] = useState('request')
+  const [eraseReason, setEraseReason] = useState('')
+  const [eraseConfirmRef, setEraseConfirmRef] = useState('')
+  const [erasingPerson, setErasingPerson] = useState(false)
+  const [eraseError, setEraseError] = useState('')
 
   useEffect(() => {
     const timer = setTimeout(() => {
@@ -224,6 +240,65 @@ export function RegisteredFacesPage() {
       addToast(err?.message || 'Failed to update profile.', 'error')
     } finally {
       setSavingEdit(false)
+    }
+  }
+
+  const openEraseModal = async (row) => {
+    setEraseTarget(row)
+    setErasePreview(null)
+    setErasePreviewError('')
+    setEraseReasonCategory('request')
+    setEraseReason('')
+    setEraseConfirmRef('')
+    setEraseError('')
+    setLoadingErasePreview(true)
+    try {
+      const preview = await getPersonErasurePreview(row.id)
+      setErasePreview(preview)
+    } catch (err) {
+      setErasePreviewError(err?.message || 'Unable to load erasure impact summary.')
+    } finally {
+      setLoadingErasePreview(false)
+    }
+  }
+
+  const closeEraseModal = () => {
+    if (erasingPerson) return
+    setEraseTarget(null)
+    setErasePreview(null)
+    setErasePreviewError('')
+    setEraseError('')
+  }
+
+  const handleConfirmErase = async (e) => {
+    e.preventDefault()
+    if (!eraseTarget) return
+    if (eraseConfirmRef.trim() !== eraseTarget.case_ref || eraseReason.trim().length < 10) return
+    setErasingPerson(true)
+    setEraseError('')
+    try {
+      const res = await erasePersonData(eraseTarget.id, {
+        confirm_case_ref: eraseConfirmRef.trim(),
+        reason_category: eraseReasonCategory,
+        reason: eraseReason.trim(),
+      })
+      addToast(
+        `Permanently erased data (${res?.erasure_ref || 'tombstone recorded'}).`,
+        'success',
+      )
+      setEraseTarget(null)
+      setErasePreview(null)
+      if (viewingPersonId === eraseTarget.id) {
+        setViewingPersonId(null)
+        setViewingDetail(null)
+      }
+      await loadPersons()
+    } catch (err) {
+      const msg = err?.message || 'Failed to erase person data.'
+      setEraseError(msg)
+      addToast(msg, 'error')
+    } finally {
+      setErasingPerson(false)
     }
   }
 
@@ -469,6 +544,17 @@ export function RegisteredFacesPage() {
             <Power className="h-3.5 w-3.5" />
             {row.status === 'active' ? 'Deactivate' : 'Reactivate'}
           </button>
+          {isAdmin && (
+            <button
+              type="button"
+              onClick={() => openEraseModal(row)}
+              data-testid={`erase-person-btn-${row.id}`}
+              className="inline-flex items-center gap-1 rounded-md border border-red-300 bg-red-50 px-2.5 py-1 text-xs font-semibold text-red-800 hover:bg-red-100"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              Erase all data
+            </button>
+          )}
         </div>
       ),
     },
@@ -649,6 +735,15 @@ export function RegisteredFacesPage() {
                 >
                   {row.status === 'active' ? 'Deactivate' : 'Reactivate'}
                 </button>
+                {isAdmin && (
+                  <button
+                    type="button"
+                    onClick={() => openEraseModal(row)}
+                    className="rounded-md border border-red-300 bg-red-50 px-2.5 py-1 text-xs font-semibold text-red-800 hover:bg-red-100"
+                  >
+                    Erase all data
+                  </button>
+                )}
               </div>
             </div>
           ))}
@@ -923,7 +1018,8 @@ export function RegisteredFacesPage() {
               Deactivate <span className="font-semibold">{deactivateTarget.display_name}</span> ({deactivateTarget.case_ref})?
             </p>
             <p className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900">
-              Deactivating hides this profile from future matching but does not erase stored biometric data (deletion policy arrives in Phase 8).
+              Deactivating hides this profile from future matching but does not erase stored biometric data. Admins can
+              permanently remove all records and encrypted media via &ldquo;Erase all data&rdquo;.
             </p>
 
             <FormField id="deactivate-reason" label="Deactivation Reason" required hint="Minimum 3 characters for audit trail.">
@@ -1132,6 +1228,158 @@ export function RegisteredFacesPage() {
                 className="rounded-lg bg-sky-600 px-4 py-2 text-sm font-semibold text-white hover:bg-sky-700 disabled:opacity-50"
               >
                 {savingEnroll ? 'Enrolling...' : isReplacement ? 'Replace Embedding' : 'Extract & Enroll'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Admin-only Permanent Erasure Modal */}
+      {isAdmin && eraseTarget && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Erase all person data"
+          data-testid="erase-person-modal"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 overflow-y-auto"
+        >
+          <form
+            onSubmit={handleConfirmErase}
+            noValidate
+            className="w-full max-w-lg rounded-xl border border-red-200 bg-white p-5 shadow-xl space-y-4"
+          >
+            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+              <div>
+                <h3 className="text-base font-bold text-red-900">Erase All Personal &amp; Biometric Data</h3>
+                <p className="text-xs text-slate-600">
+                  {eraseTarget.display_name} (<span className="font-mono">{eraseTarget.case_ref}</span>)
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={closeEraseModal}
+                aria-label="Close erase modal"
+                className="rounded p-1 text-slate-400 hover:bg-slate-100"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="rounded-lg border border-red-200 bg-red-50 p-3 text-xs text-red-900 space-y-1">
+              <p className="font-semibold">
+                This permanently deletes this profile, encrypted embeddings, encrypted reference photos, detection events,
+                review history, and evidence crops, then removes plaintext residues from SQLite storage.
+              </p>
+              <p>A non-PII erasure tombstone (reference ID + counts + category) is retained for compliance audit.</p>
+            </div>
+
+            {loadingErasePreview ? (
+              <LoadingSpinner label="Calculating records to erase..." />
+            ) : erasePreviewError ? (
+              <ErrorState message={erasePreviewError} />
+            ) : (
+              erasePreview && (
+                <div
+                  data-testid="erase-preview-counts"
+                  className="grid grid-cols-2 sm:grid-cols-3 gap-2 rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs"
+                >
+                  <div>
+                    <span className="text-slate-500">Embeddings:</span>{' '}
+                    <span className="font-mono font-bold text-slate-900">{erasePreview.embeddings_count}</span>
+                  </div>
+                  <div>
+                    <span className="text-slate-500">Encrypted media:</span>{' '}
+                    <span className="font-mono font-bold text-slate-900">{erasePreview.media_count}</span>
+                  </div>
+                  <div>
+                    <span className="text-slate-500">Detections:</span>{' '}
+                    <span className="font-mono font-bold text-slate-900">{erasePreview.detections_count}</span>
+                  </div>
+                  <div>
+                    <span className="text-slate-500">Reviews:</span>{' '}
+                    <span className="font-mono font-bold text-slate-900">{erasePreview.reviews_count}</span>
+                  </div>
+                  <div>
+                    <span className="text-slate-500">Track links:</span>{' '}
+                    <span className="font-mono font-bold text-slate-900">{erasePreview.track_links_count}</span>
+                  </div>
+                </div>
+              )
+            )}
+
+            <FormField id="erase-reason-category" label="Reason Category" required>
+              <select
+                id="erase-reason-category"
+                value={eraseReasonCategory}
+                onChange={(e) => setEraseReasonCategory(e.target.value)}
+                className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus:border-red-500 focus:outline-none"
+              >
+                <option value="request">Subject / guardian deletion request</option>
+                <option value="error_entry">Entered in error</option>
+                <option value="court_order">Legal / court order</option>
+                <option value="test_data">Test / validation data cleanup</option>
+                <option value="retention_policy">Retention policy completion</option>
+                <option value="other">Other authorized reason</option>
+              </select>
+            </FormField>
+
+            <FormField
+              id="erase-reason-input"
+              label="Detailed Erasure Reason"
+              required
+              hint="Minimum 10 characters (stored internally for review; never include PII if avoidable)."
+            >
+              <input
+                id="erase-reason-input"
+                type="text"
+                value={eraseReason}
+                onChange={(e) => setEraseReason(e.target.value)}
+                placeholder="e.g., Guardian verified erasure request ref #441"
+                className="rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-red-500 focus:outline-none"
+              />
+            </FormField>
+
+            <FormField
+              id="erase-confirm-ref-input"
+              label={`Type "${eraseTarget.case_ref}" to confirm`}
+              required
+              hint="Exact case reference match is required before erasure runs."
+            >
+              <input
+                id="erase-confirm-ref-input"
+                type="text"
+                value={eraseConfirmRef}
+                onChange={(e) => setEraseConfirmRef(e.target.value)}
+                placeholder={eraseTarget.case_ref}
+                className="rounded-lg border border-slate-300 px-3 py-2 font-mono text-sm focus:border-red-500 focus:outline-none"
+              />
+            </FormField>
+
+            {eraseError && (
+              <div role="alert" className="rounded-lg border border-red-200 bg-red-50 p-2.5 text-xs text-red-800">
+                {eraseError}
+              </div>
+            )}
+
+            <div className="flex justify-end gap-2 border-t border-slate-100 pt-3">
+              <button
+                type="button"
+                onClick={closeEraseModal}
+                disabled={erasingPerson}
+                className="rounded-lg border border-slate-300 px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={
+                  erasingPerson ||
+                  eraseReason.trim().length < 10 ||
+                  eraseConfirmRef.trim() !== eraseTarget.case_ref
+                }
+                className="rounded-lg bg-red-700 px-4 py-2 text-sm font-semibold text-white hover:bg-red-800 disabled:opacity-50"
+              >
+                {erasingPerson ? 'Erasing & verifying DB...' : 'Permanently Erase All Data'}
               </button>
             </div>
           </form>
