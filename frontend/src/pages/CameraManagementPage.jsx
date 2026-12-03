@@ -1,4 +1,5 @@
 import { useCallback, useMemo, useState } from 'react'
+import { Link } from 'react-router-dom'
 import {
   Activity,
   Building2,
@@ -499,6 +500,49 @@ export function CameraManagementPage() {
       key: 'location',
       header: 'Facility / Location',
       render: (row) => <span className="text-xs text-slate-700">{row.location?.path}</span>,
+    },
+    {
+      key: 'placement',
+      header: 'Floor Plan Placement',
+      render: (row) => {
+        const pl = row.placement
+        if (!pl || pl.status === 'unplaced') {
+          return (
+            <Link
+              to={`/floor-plans?camera=${row.id}`}
+              className="inline-flex items-center rounded-full border border-slate-200 bg-slate-50 px-2 py-0.5 text-[11px] font-medium text-slate-600 hover:bg-slate-100"
+            >
+              Unplaced
+            </Link>
+          )
+        }
+        if (pl.status === 'stale' || pl.status === 'plan_inactive' || pl.status === 'needs_re_placement') {
+          return (
+            <div className="space-y-0.5">
+              <Link
+                to={`/floor-plans?camera=${row.id}`}
+                className="inline-flex items-center rounded-full border border-amber-300 bg-amber-50 px-2 py-0.5 text-[11px] font-semibold text-amber-900 hover:bg-amber-100"
+                title={pl.reason || 'Floor plan placement no longer matches active plan or camera location'}
+              >
+                {pl.status === 'plan_inactive' ? 'Plan inactive' : 'Needs re-placement'}
+              </Link>
+              {pl.floor_plan_name && (
+                <p className="text-[10px] text-slate-500">{pl.floor_plan_name}</p>
+              )}
+            </div>
+          )
+        }
+        return (
+          <div className="space-y-0.5">
+            <Link
+              to={`/floor-plans?camera=${row.id}`}
+              className="inline-flex items-center rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-800 hover:bg-emerald-100"
+            >
+              Placed on {pl.floor_plan_name || `Plan #${pl.floor_plan_id}`}
+            </Link>
+          </div>
+        )
+      },
     },
     {
       key: 'sampling',

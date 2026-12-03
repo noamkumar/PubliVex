@@ -1,14 +1,17 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { Navigate, useLocation, useNavigate } from 'react-router-dom'
-import { Lock, ShieldCheck, User } from 'lucide-react'
-import { DemoBanner } from '../components/DemoBanner'
+import { AlertTriangle, Lock, ShieldCheck, User } from 'lucide-react'
+import { PrototypeNotice } from '../components/PrototypeNotice'
 import { FormField } from '../components/FormField'
 import { useAuth } from '../hooks/useAuth'
 import { useToast } from '../hooks/useToast'
+import { getSystemHealth } from '../services/api'
 import { validateLoginForm } from '../utils/validators'
 
+const DEMO_BANNER_TEXT = 'DEMONSTRATION MODE - use only with consenting participants.'
+
 export function LoginPage() {
-  const { isAuthenticated, login } = useAuth()
+  const { isAuthenticated, mustChangePassword, login } = useAuth()
   const { addToast } = useToast()
   const navigate = useNavigate()
   const location = useLocation()
@@ -17,9 +20,38 @@ export function LoginPage() {
   const [password, setPassword] = useState('')
   const [touched, setTouched] = useState({ username: false, password: false })
   const [submitError, setSubmitError] = useState('')
+  const [lockoutSeconds, setLockoutSeconds] = useState(0)
   const [submitting, setSubmitting] = useState(false)
+  const [deploymentMode, setDeploymentMode] = useState('demo')
+
+  useEffect(() => {
+    let active = true
+    if (typeof getSystemHealth === 'function') {
+      Promise.resolve(getSystemHealth())
+        .then((res) => {
+          if (active && res?.deployment_mode) {
+            setDeploymentMode(res.deployment_mode)
+          }
+        })
+        .catch(() => {})
+    }
+    return () => {
+      active = false
+    }
+  }, [])
+
+  useEffect(() => {
+    if (lockoutSeconds <= 0) return undefined
+    const timer = setInterval(() => {
+      setLockoutSeconds((s) => (s > 1 ? s - 1 : 0))
+    }, 1000)
+    return () => clearInterval(timer)
+  }, [lockoutSeconds])
 
   if (isAuthenticated) {
+    if (mustChangePassword) {
+      return <Navigate to="/change-password" replace />
+    }
     return <Navigate to={location.state?.from || '/'} replace />
   }
 
@@ -36,9 +68,19 @@ export function LoginPage() {
     try {
       const user = await login(username, password)
       addToast(`Signed in as ${user.username} (${user.role})`, 'success')
-      navigate(location.state?.from || '/', { replace: true })
+      if (user?.must_change_password) {
+        navigate('/change-password', { replace: true })
+      } else {
+        navigate(location.state?.from || '/', { replace: true })
+      }
     } catch (err) {
-      setSubmitError(err?.message || 'Authentication failed.')
+      const retry = Number(err?.retryAfter || err?.fields?.retry_after_seconds || 0)
+      if (err?.status === 429 && retry > 0) {
+        setLockoutSeconds(retry)
+        setSubmitError(`Too many failed attempts. Login temporarily locked. Retry in ${retry}s.`)
+      } else {
+        setSubmitError(err?.message || 'Authentication failed.')
+      }
     } finally {
       setSubmitting(false)
     }
@@ -46,7 +88,26 @@ export function LoginPage() {
 
   return (
     <div className="min-h-screen flex flex-col bg-slate-100">
-      <DemoBanner />
+      {deploymentMode !== 'operational' ? (
+        <div
+          role="region"
+          aria-label="Deployment mode banner"
+          data-testid="demo-mode-banner"
+          className="border-b border-amber-300 bg-amber-100 px-4 py-2 text-center text-xs sm:text-sm font-semibold text-amber-950"
+        >
+          {DEMO_BANNER_TEXT}
+        </div>
+      ) : (
+        <div
+          role="region"
+          aria-label="Deployment mode indicator"
+          data-testid="operational-mode-banner"
+          className="border-b border-emerald-200 bg-emerald-50 px-4 py-1.5 text-center text-xs font-semibold text-emerald-900"
+        >
+          OPERATIONAL MODE — Authorized institutional access only
+        </div>
+      )}
+      <PrototypeNotice />
 
       <div className="flex flex-1 items-center justify-center p-4">
         <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-6 sm:p-8 shadow-lg">
@@ -112,17 +173,22 @@ export function LoginPage() {
             </FormField>
 
             {submitError && (
-              <div role="alert" className="rounded-lg border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs font-medium text-red-700">
-                {submitError}
+              <div role="alert" className="rounded-lg border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs font-medium text-red-700 flex items-start gap-2">
+                <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
+                <span>
+                  {lockoutSeconds > 0
+                    ? `Too many failed attempts. Account temporarily locked. Retry in ${lockoutSeconds}s.`
+                    : submitError}
+                </span>
               </div>
             )}
 
             <button
               type="submit"
-              disabled={!isValid || submitting}
+              disabled={!isValid || submitting || lockoutSeconds > 0}
               className="w-full rounded-lg bg-sky-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-sky-700 transition-colors disabled:cursor-not-allowed disabled:opacity-50"
             >
-              {submitting ? 'Signing in...' : 'Sign In'}
+              {submitting ? 'Signing in...' : lockoutSeconds > 0 ? `Locked (${lockoutSeconds}s)` : 'Sign In'}
             </button>
           </form>
         </div>

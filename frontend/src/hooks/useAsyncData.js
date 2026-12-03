@@ -24,7 +24,7 @@ export function useAsyncData(fetcher) {
       })
       .catch((err) => {
         if (active) {
-          setError(err?.message || 'Failed to load demo data.')
+          setError(err?.message || 'Failed to load data.')
         }
       })
       .finally(() => {

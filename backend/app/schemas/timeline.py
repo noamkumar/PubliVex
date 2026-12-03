@@ -184,6 +184,7 @@ class PersonTimelineResponse(BaseModel):
     has_same_person_overlap: bool = False
     truncated: bool = False
     truncation_message: str | None = None
+    camera_scope_notice: str | None = None
     first_sighting: TimelineDetectionItemOut | None = None
     last_confirmed_sighting: TimelineDetectionItemOut | None = None
     visits: list[TimelineVisitOut] = Field(default_factory=list)

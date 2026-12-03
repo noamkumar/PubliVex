@@ -2,17 +2,22 @@ from __future__ import annotations
 
 import asyncio
 import json
+from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, WebSocket, WebSocketDisconnect
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.auth.security import get_current_user
+from app.auth.access import CameraScope, get_camera_scope, load_camera_scope
+from app.auth.security import (
+    get_current_auth,
+    is_session_active_sync,
+)
 from app.database.base import to_utc_iso, utc_now
 from app.database.session import get_db
 from app.errors import AppError
 from app.models.camera import Camera
-from app.models.user import User
+from app.models.user import AuthSession, User
 from app.schemas.mobile import WsTicketRequest, WsTicketResponse
 from app.services import mobile_service
 from app.services.runtime import MobileRuntime, get_mobile_runtime
@@ -26,18 +31,49 @@ def _ws_origin_allowed(websocket: WebSocket, runtime: MobileRuntime) -> bool:
     origin = websocket.headers.get("origin")
     if origin is None:
         return True
-    return origin in runtime.settings.cors_origins_list
+    if origin in runtime.settings.cors_origins_list:
+        return True
+    host_hdr = (websocket.headers.get("host") or "").strip().lower()
+    if not host_hdr:
+        return False
+    parsed = urlsplit(origin.strip())
+    expected_scheme = "https" if websocket.url.scheme in {"wss", "https"} else "http"
+    return parsed.scheme.lower() == expected_scheme and parsed.netloc.lower() == host_hdr
 
 
-def _user_is_active_sync(runtime: MobileRuntime, user_id: int) -> bool:
+def _user_and_scope_sync(
+    runtime: MobileRuntime,
+    *,
+    user_id: int,
+    auth_session_id: str | None,
+) -> tuple[bool, frozenset[int] | None]:
+    if not is_session_active_sync(
+        runtime.session_factory,
+        session_jti=auth_session_id,
+        user_id=user_id,
+        settings=runtime.settings,
+    ):
+        return False, None
     with runtime.session_factory() as db:
         usr = db.scalar(select(User).where(User.id == user_id))
-        return bool(usr and usr.is_active)
+        if usr is None or not usr.is_active:
+            return False, None
+        scope = load_camera_scope(db, usr)
+        return True, None if scope.is_all else scope.allowed_camera_ids
 
 
-def _mobile_snapshot_sync(runtime: MobileRuntime) -> list[dict]:
+def _mobile_snapshot_sync(
+    runtime: MobileRuntime,
+    *,
+    allowed_camera_ids: frozenset[int] | None = None,
+) -> list[dict]:
     with runtime.session_factory() as db:
-        cams = list(db.scalars(select(Camera).order_by(Camera.id.asc())).all())
+        q = select(Camera).order_by(Camera.id.asc())
+        if allowed_camera_ids is not None:
+            if not allowed_camera_ids:
+                return []
+            q = q.where(Camera.id.in_(sorted(allowed_camera_ids)))
+        cams = list(db.scalars(q).all())
         items = []
         for cam in cams:
             is_mobile_live = cam.source_type == "MOBILE" and cam.source_mode == "LIVE"
@@ -67,10 +103,14 @@ def _mobile_snapshot_sync(runtime: MobileRuntime) -> list[dict]:
 @router.post("/api/auth/ws-ticket", response_model=WsTicketResponse)
 def issue_ws_ticket(
     payload: WsTicketRequest,
-    current_user: User = Depends(get_current_user),
+    auth_pair: tuple[User, AuthSession] = Depends(get_current_auth),
+    scope: CameraScope = Depends(get_camera_scope),
     db: Session = Depends(get_db),
     runtime: MobileRuntime = Depends(get_mobile_runtime),
 ) -> WsTicketResponse:
+    current_user, auth_session = auth_pair
+    allowed_ids = None if scope.is_all else scope.allowed_camera_ids
+
     if payload.purpose == "frames":
         if payload.camera_id is None:
             raise AppError(
@@ -80,6 +120,7 @@ def issue_ws_ticket(
                 {"camera_id": "camera_id is required when purpose='frames'."},
             )
         cam = mobile_service.get_camera_or_404(db, payload.camera_id)
+        scope.require_camera(cam.id)
         if runtime.frame_hub.total_subscribers() >= runtime.settings.MAX_VIEWER_CONNECTIONS:
             raise AppError(
                 429,
@@ -90,24 +131,47 @@ def issue_ws_ticket(
             user_id=current_user.id,
             username=current_user.username,
             camera_id=cam.id,
+            auth_session_id=auth_session.id,
+        )
+        mobile_service.record_ws_ticket_issued(
+            db,
+            user_id=current_user.id,
+            purpose=payload.purpose,
+            session_id=str(cam.id),
         )
         return WsTicketResponse(ticket=ticket, purpose="frames", expires_in_seconds=ttl)
+
+    if payload.purpose == "notifications":
+        if runtime.status_hub.total_notification_subscribers() >= runtime.settings.NOTIFY_MAX_CLIENTS:
+            raise AppError(
+                429,
+                "TOO_MANY_NOTIFICATION_CLIENTS",
+                f"Maximum concurrent notification clients ({runtime.settings.NOTIFY_MAX_CLIENTS}) reached.",
+            )
 
     if payload.purpose == "mobile":
         if not payload.session_id:
             raise AppError(422, "VALIDATION_ERROR", "session_id is required for mobile WebSocket tickets.")
-        matched = any(
-            s.session_id == payload.session_id and s.user_id == current_user.id and s.state != "ended"
-            for s in runtime.gateway._sessions.values()  # noqa: SLF001
+        matched_sess = next(
+            (
+                s
+                for s in runtime.gateway._sessions.values()  # noqa: SLF001
+                if s.session_id == payload.session_id and s.user_id == current_user.id and s.state != "ended"
+            ),
+            None,
         )
-        if not matched:
+        if matched_sess is None:
             raise AppError(403, "FORBIDDEN", "No active mobile session owned by current user matches session_id.")
+        if not scope.allows(matched_sess.camera_id):
+            raise AppError(404, "CAMERA_NOT_FOUND", "Camera not found.")
 
     ticket = runtime.status_hub.issue_ticket(
         user_id=current_user.id,
         username=current_user.username,
         purpose=payload.purpose,
         session_id=payload.session_id if payload.purpose == "mobile" else None,
+        auth_session_id=auth_session.id,
+        allowed_camera_ids=allowed_ids,
     )
     mobile_service.record_ws_ticket_issued(
         db,
@@ -139,15 +203,29 @@ async def websocket_status(websocket: WebSocket) -> None:
         await websocket.close(code=1008)
         return
 
-    is_active = await asyncio.to_thread(_user_is_active_sync, runtime, record.user_id)
-    if not is_active:
+    ok, allowed_ids = await asyncio.to_thread(
+        _user_and_scope_sync,
+        runtime,
+        user_id=record.user_id,
+        auth_session_id=record.auth_session_id,
+    )
+    if not ok:
         await websocket.close(code=1008)
         return
 
     await websocket.accept()
-    sub = runtime.status_hub.register_status_subscriber(websocket, user_id=record.user_id)
+    sub = runtime.status_hub.register_status_subscriber(
+        websocket,
+        user_id=record.user_id,
+        auth_session_id=record.auth_session_id,
+        allowed_camera_ids=allowed_ids,
+    )
     try:
-        cameras_snapshot = await asyncio.to_thread(_mobile_snapshot_sync, runtime)
+        cameras_snapshot = await asyncio.to_thread(
+            _mobile_snapshot_sync,
+            runtime,
+            allowed_camera_ids=allowed_ids,
+        )
         for item in cameras_snapshot:
             proc_sum = dict(runtime.stream_manager.get_camera_processing_summary(item["camera_id"]))
             if runtime.analysis_scheduler is not None:
@@ -190,8 +268,13 @@ async def websocket_frames(websocket: WebSocket, camera_id: int) -> None:
         await websocket.close(code=1008)
         return
 
-    is_active = await asyncio.to_thread(_user_is_active_sync, runtime, record.user_id)
-    if not is_active:
+    ok, allowed_ids = await asyncio.to_thread(
+        _user_and_scope_sync,
+        runtime,
+        user_id=record.user_id,
+        auth_session_id=record.auth_session_id,
+    )
+    if not ok or (allowed_ids is not None and int(camera_id) not in allowed_ids):
         await websocket.close(code=1008)
         return
 
@@ -200,7 +283,12 @@ async def websocket_frames(websocket: WebSocket, camera_id: int) -> None:
         return
 
     await websocket.accept()
-    sub = runtime.frame_hub.register_subscriber(camera_id, websocket, user_id=record.user_id)
+    sub = runtime.frame_hub.register_subscriber(
+        camera_id,
+        websocket,
+        user_id=record.user_id,
+        auth_session_id=record.auth_session_id,
+    )
     try:
         proc_sum = dict(runtime.stream_manager.get_camera_processing_summary(camera_id))
         if runtime.analysis_scheduler is not None:
@@ -263,13 +351,23 @@ async def websocket_mobile_control(websocket: WebSocket, session_id: str) -> Non
         await websocket.close(code=1008)
         return
 
-    is_active = await asyncio.to_thread(_user_is_active_sync, runtime, record.user_id)
-    if not is_active:
+    ok, allowed_ids = await asyncio.to_thread(
+        _user_and_scope_sync,
+        runtime,
+        user_id=record.user_id,
+        auth_session_id=record.auth_session_id,
+    )
+    if not ok or (allowed_ids is not None and active_session.camera_id not in allowed_ids):
         await websocket.close(code=1008)
         return
 
     await websocket.accept()
-    socket_id = runtime.status_hub.register_mobile_socket(session_id, websocket, user_id=record.user_id)
+    socket_id = runtime.status_hub.register_mobile_socket(
+        session_id,
+        websocket,
+        user_id=record.user_id,
+        auth_session_id=record.auth_session_id,
+    )
     try:
         await websocket.send_json(
             {
@@ -301,3 +399,101 @@ async def websocket_mobile_control(websocket: WebSocket, session_id: str) -> Non
         pass
     finally:
         runtime.status_hub.unregister_mobile_socket(session_id, socket_id)
+
+
+def _notifications_snapshot_sync(
+    runtime: MobileRuntime,
+    *,
+    allowed_camera_ids: frozenset[int] | None = None,
+) -> dict:
+    from app.models.retention import Alert
+    from app.services import alert_service, analytics_service
+
+    with runtime.session_factory() as db:
+        summary = analytics_service.get_alerts_summary_sync(
+            db,
+            unacked_warn_seconds=int(runtime.settings.ALERT_UNACKED_WARN_SECONDS),
+            allowed_camera_ids=allowed_camera_ids,
+        )
+        q = select(Alert)
+        if allowed_camera_ids is not None:
+            q = q.where(Alert.camera_id.in_(sorted(allowed_camera_ids))) if allowed_camera_ids else q.where(False)
+        latest_rows = list(db.scalars(q.order_by(Alert.created_at.desc(), Alert.id.desc()).limit(10)).all())
+        cams, facs, locs = alert_service._build_camera_meta_maps(db)  # noqa: SLF001
+        latest_alerts = [
+            alert_service.build_ws_notification_alert_payload(
+                al,
+                camera_ctx=alert_service._camera_context(al.camera_id, cams, facs, locs, al.detection),  # noqa: SLF001
+            )
+            for al in latest_rows
+        ]
+        return {
+            "type": "snapshot",
+            "summary": summary,
+            "open_counts_by_type": summary["open_by_type"],
+            "oldest_open_age_seconds": summary["oldest_open_age_seconds"],
+            "latest_alerts": latest_alerts,
+        }
+
+
+@router.websocket("/ws/notifications")
+async def websocket_notifications(websocket: WebSocket) -> None:
+    runtime: MobileRuntime | None = getattr(websocket.app.state, "mobile_runtime", None)
+    if runtime is None:
+        await websocket.close(code=1011)
+        return
+
+    if not _ws_origin_allowed(websocket, runtime):
+        await websocket.close(code=1008)
+        return
+
+    if runtime.status_hub.total_notification_subscribers() >= runtime.settings.NOTIFY_MAX_CLIENTS:
+        await websocket.close(code=1008)
+        return
+
+    ticket = websocket.query_params.get("ticket")
+    record = runtime.status_hub.consume_ticket(ticket, expected_purpose="notifications")
+    if record is None:
+        await websocket.close(code=1008)
+        return
+
+    ok, allowed_ids = await asyncio.to_thread(
+        _user_and_scope_sync,
+        runtime,
+        user_id=record.user_id,
+        auth_session_id=record.auth_session_id,
+    )
+    if not ok:
+        await websocket.close(code=1008)
+        return
+
+    await websocket.accept()
+    sub = runtime.status_hub.register_notification_subscriber(
+        websocket,
+        user_id=record.user_id,
+        auth_session_id=record.auth_session_id,
+        allowed_camera_ids=allowed_ids,
+    )
+    try:
+        snapshot = await asyncio.to_thread(
+            _notifications_snapshot_sync,
+            runtime,
+            allowed_camera_ids=allowed_ids,
+        )
+        await websocket.send_json(snapshot)
+
+        while True:
+            raw_text = await websocket.receive_text()
+            if len(raw_text.encode("utf-8")) > MAX_WS_MESSAGE_BYTES:
+                await websocket.close(code=1009)
+                break
+            try:
+                msg = json.loads(raw_text)
+            except ValueError:
+                continue
+            if isinstance(msg, dict) and msg.get("type") == "ping":
+                await websocket.send_json({"type": "pong", "server_time": to_utc_iso(utc_now())})
+    except WebSocketDisconnect:
+        pass
+    finally:
+        runtime.status_hub.unregister_notification_subscriber(sub.subscriber_id)

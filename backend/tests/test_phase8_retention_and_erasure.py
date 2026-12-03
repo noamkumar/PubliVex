@@ -469,13 +469,15 @@ def test_admin_person_erasure_removes_all_records_files_gallery_and_raw_sqlite_b
             )
         assert exc_mismatch.value.status_code == 422
 
-        # Execute verified erasure
+        # Execute verified erasure with ASCII + Telugu markers inside typed reason (never stored in SQLite/WAL)
+        reason_ascii_marker = "ASCII-REASON-MARKER-99"
+        reason_telugu_marker = "తెలుగు-కారణం-గుర్తు-99"
         erase_res = erase_person_sync(
             db,
             person_id=p_target_id,
             confirm_case_ref=secret_case_ref,
             reason_category="court_order",
-            reason="Verified court order erasure request.",
+            reason=f"Court order {reason_ascii_marker} {reason_telugu_marker} request.",
             actor=admin_user,
             settings=settings,
             store=store,
@@ -500,20 +502,225 @@ def test_admin_person_erasure_removes_all_records_files_gallery_and_raw_sqlite_b
         assert not store.exists("reference_face", ref_obj.storage_key)
         assert not store.exists("detection_evidence", ev_obj.storage_key)
 
-        # Tombstone & audit log contain ZERO personal data markers
+        # Tombstone stores 'redacted' only; tombstone & audit log contain ZERO personal data or reason markers
         tomb = db.scalar(select(ErasureRecord).where(ErasureRecord.erasure_ref == erase_res["erasure_ref"]))
         assert tomb is not None
+        assert tomb.reason == "redacted"
         aud = db.scalar(select(AuditLog).where(AuditLog.action == "person_erased", AuditLog.entity_id == tomb.erasure_ref))
         assert aud is not None
-        for marker in (secret_case_ref, secret_name, secret_notes, ref_obj.storage_key, ev_obj.storage_key):
+        for marker in (
+            secret_case_ref,
+            secret_name,
+            secret_notes,
+            ref_obj.storage_key,
+            ev_obj.storage_key,
+            reason_ascii_marker,
+            reason_telugu_marker,
+        ):
             assert marker not in str(aud.details or "")
             assert marker not in (tomb.reason or "")
 
-    # Independent raw file & WAL byte scan in UTF-8
+    # Independent raw file & WAL byte scan in UTF-8 (seeded person markers + typed ASCII/Telugu reason markers)
+    all_scan_tokens = (
+        secret_case_ref,
+        secret_name,
+        secret_notes,
+        ref_obj.storage_key,
+        ev_obj.storage_key,
+        reason_ascii_marker,
+        reason_telugu_marker,
+    )
     wal_file = Path(f"{db_file}-wal")
+    scan_summary = {}
     for p_scan in (db_file, wal_file):
         if not p_scan.is_file():
+            scan_summary[p_scan.name] = {"exists": False, "bytes": 0, "hits": {}}
             continue
         blob = p_scan.read_bytes()
-        for token in (secret_case_ref, secret_name, secret_notes, ref_obj.storage_key, ev_obj.storage_key):
-            assert token.encode("utf-8") not in blob
+        hits = {tok: blob.count(tok.encode("utf-8")) for tok in all_scan_tokens}
+        scan_summary[p_scan.name] = {"exists": True, "bytes": len(blob), "hits": hits}
+        for tok, cnt in hits.items():
+            assert cnt == 0, f"Found {cnt} raw bytes match for {tok!r} in {p_scan.name}"
+    print("ERASURE_RAW_BYTES_SCAN=" + str(scan_summary))
+
+
+def test_phase8_transaction_fault_injection_and_erase_race(app_ctx, tmp_path: Path, monkeypatch) -> None:
+    """Verify failed commits clean new files, pre-commit errors preserve existing files, and crash recovery works."""
+    import asyncio
+    import io
+    from PIL import Image
+    from app.services.analysis.event_writer import CandidateWriteTask, EventWriter
+    from tests.test_phase6_api_review_and_privacy import _setup_site_and_camera
+
+    SessionLocal = app_ctx["SessionLocal"]
+    settings = app_ctx["settings"]
+    client: TestClient = app_ctx["client"]
+    rt = app_ctx["app"].state.mobile_runtime
+    admin_hdr = auth_header(client, "admin", "admin123")
+    _, _, cam = _setup_site_and_camera(client, admin_hdr, code="CAM-FLT")
+    store = build_media_store(settings)
+    store.ensure_dirs()
+
+    buf = io.BytesIO()
+    Image.new("RGB", (64, 64), (10, 20, 30)).save(buf, format="JPEG", quality=85)
+    jpg = buf.getvalue()
+
+    with SessionLocal() as db:
+        admin_user = db.scalar(select(User).where(User.username == "admin"))
+        p = _seed_person_with_embedding(db, settings, case_ref="CASE-FLT-1", display_name="Fault User")
+        db.add(
+            ProcessingSession(
+                id="s-flt-1",
+                camera_id=cam["id"],
+                source_type="CCTV",
+                source_mode="LIVE",
+                status="running",
+                sample_fps=2.0,
+                max_frame_side=960,
+                started_by=admin_user.id,
+            )
+        )
+        db.commit()
+        p_id = p.id
+
+    # 1) Pre-commit hook crash removes staged evidence file and leaves zero DB rows
+    files_before = set(store.list_keys("detection_evidence"))
+
+    def _boom(_db, _det, _file_path) -> None:
+        raise RuntimeError("Injected commit fault")
+
+    async def _run_boom() -> None:
+        w = EventWriter(settings=settings, session_factory=SessionLocal, before_commit_hook=_boom)
+        w.start()
+        try:
+            await w.enqueue(
+                CandidateWriteTask(
+                    session_id="s-flt-1",
+                    camera_id=cam["id"],
+                    person_id=p_id,
+                    case_ref="CASE-FLT-1",
+                    event_time=utc_now(),
+                    first_seen_at=utc_now(),
+                    last_seen_at=utc_now(),
+                    video_pts_ms=100.0,
+                    timestamp_source="server_receive",
+                    ingested_at=utc_now(),
+                    similarity_score=0.90,
+                    threshold_used=0.55,
+                    second_best_score=0.20,
+                    ambiguous=False,
+                    uncertain=False,
+                    ambiguity_margin=0.05,
+                    uncertain_margin=0.05,
+                    dedup_window_seconds=30.0,
+                    model_name="buffalo_l/w600k_r50",
+                    model_version="v1",
+                    detector_version="det",
+                    alignment_spec="arcface",
+                    face_px=120.0,
+                    det_score=0.92,
+                    bbox_json={"x1": 0.1, "y1": 0.1, "x2": 0.3, "y2": 0.4},
+                    evidence_jpeg=jpg,
+                    seen_mono=1.0,
+                )
+            )
+            await w.drain(timeout=5.0)
+        finally:
+            await w.stop()
+
+    asyncio.run(_run_boom())
+    assert set(store.list_keys("detection_evidence")) == files_before
+    with SessionLocal() as db:
+        assert db.scalar(select(func.count(Detection.id)).where(Detection.person_id == p_id)) == 0
+
+    # 2) Simulated crash between DB commit (erase marking pending) and physical file purge -> next purge cleans up
+    ref_obj = store.put_bytes("reference_face", b"enc-crash-recovery-ref", ext="bin")
+    with SessionLocal() as db:
+        emb = db.scalar(select(FaceEmbedding).where(FaceEmbedding.person_id == p_id))
+        mo = MediaObject(
+            storage_key=ref_obj.storage_key,
+            media_type="reference_face",
+            mime_type="application/octet-stream",
+            size_bytes=ref_obj.size_bytes,
+            checksum="plain-sha-flt",
+            is_encrypted=True,
+            is_active=True,
+        )
+        db.add(mo)
+        db.flush()
+        old_mo = db.get(MediaObject, emb.source_media_id)
+        emb.source_media_id = mo.id
+        db.flush()
+        if old_mo:
+            db.delete(old_mo)
+        db.commit()
+
+        # Simulate purge crash during erasure by temporarily raising OSError on store.delete
+        orig_del = store.delete
+
+        def _crash_delete(_kind: str, _key: str) -> bool:
+            raise OSError("Simulated crash after commit")
+
+        monkeypatch.setattr(store, "delete", _crash_delete)
+        erase_res = erase_person_sync(
+            db,
+            person_id=p_id,
+            confirm_case_ref="CASE-FLT-1",
+            reason_category="test_data",
+            reason="Test crash recovery during erasure.",
+            actor=db.scalar(select(User).where(User.username == "admin")),
+            settings=settings,
+            store=store,
+            gallery_cache=rt.gallery_cache,
+        )
+        assert store.exists("reference_face", ref_obj.storage_key)
+
+        monkeypatch.setattr(store, "delete", orig_del)
+        rec = purge_pending_media_sync(db, store)
+        assert rec["purged"] >= 1
+        assert not store.exists("reference_face", ref_obj.storage_key)
+
+    # 3) Running EventWriter session writes zero events for erased person
+    async def _run_after_erase() -> None:
+        w2 = EventWriter(settings=settings, session_factory=SessionLocal)
+        w2.start()
+        try:
+            await w2.enqueue(
+                CandidateWriteTask(
+                    session_id="s-flt-1",
+                    camera_id=cam["id"],
+                    person_id=p_id,
+                    case_ref="CASE-FLT-1",
+                    event_time=utc_now(),
+                    first_seen_at=utc_now(),
+                    last_seen_at=utc_now(),
+                    video_pts_ms=200.0,
+                    timestamp_source="server_receive",
+                    ingested_at=utc_now(),
+                    similarity_score=0.95,
+                    threshold_used=0.55,
+                    second_best_score=0.20,
+                    ambiguous=False,
+                    uncertain=False,
+                    ambiguity_margin=0.05,
+                    uncertain_margin=0.05,
+                    dedup_window_seconds=30.0,
+                    model_name="buffalo_l/w600k_r50",
+                    model_version="v1",
+                    detector_version="det",
+                    alignment_spec="arcface",
+                    face_px=120.0,
+                    det_score=0.92,
+                    bbox_json={"x1": 0.1, "y1": 0.1, "x2": 0.3, "y2": 0.4},
+                    evidence_jpeg=jpg,
+                    seen_mono=2.0,
+                )
+            )
+            await w2.drain(timeout=5.0)
+        finally:
+            await w2.stop()
+
+    asyncio.run(_run_after_erase())
+    assert set(store.list_keys("detection_evidence")) == files_before
+    with SessionLocal() as db:
+        assert db.scalar(select(func.count(Detection.id)).where(Detection.case_ref_snapshot == "CASE-FLT-1")) == 0

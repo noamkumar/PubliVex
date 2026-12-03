@@ -3,6 +3,7 @@ from __future__ import annotations
 from fastapi import APIRouter, Body, Depends, Query
 from sqlalchemy.orm import Session
 
+from app.auth.access import CameraScope, get_camera_scope, require_permission
 from app.auth.security import get_current_user, require_admin
 from app.config import Settings, get_settings
 from app.database.session import get_db
@@ -24,11 +25,13 @@ router = APIRouter(tags=["processing"])
 async def start_camera_processing(
     camera_id: int,
     payload: ProcessingStartRequest = Body(default_factory=ProcessingStartRequest),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_permission("processing_control")),
+    scope: CameraScope = Depends(get_camera_scope),
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
     runtime: MobileRuntime = Depends(get_mobile_runtime),
 ) -> ProcessingSessionOut:
+    scope.require_camera(camera_id)
     return await processing_service.start_processing(
         db,
         camera_id=camera_id,
@@ -42,10 +45,12 @@ async def start_camera_processing(
 @router.post("/api/cameras/{camera_id}/processing/stop", response_model=ProcessingStopResponse)
 async def stop_camera_processing(
     camera_id: int,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_permission("processing_control")),
+    scope: CameraScope = Depends(get_camera_scope),
     db: Session = Depends(get_db),
     runtime: MobileRuntime = Depends(get_mobile_runtime),
 ) -> ProcessingStopResponse:
+    scope.require_camera(camera_id)
     return await processing_service.stop_processing(
         db,
         camera_id=camera_id,
@@ -57,10 +62,11 @@ async def stop_camera_processing(
 @router.get("/api/cameras/{camera_id}/processing/status")
 def get_camera_processing_status(
     camera_id: int,
-    _current_user: User = Depends(get_current_user),
+    scope: CameraScope = Depends(get_camera_scope),
     db: Session = Depends(get_db),
     runtime: MobileRuntime = Depends(get_mobile_runtime),
 ) -> dict:
+    scope.require_camera(camera_id)
     return processing_service.get_camera_processing_status(
         db,
         camera_id=camera_id,
@@ -70,7 +76,7 @@ def get_camera_processing_status(
 
 @router.get("/api/processing/status")
 def get_all_processing_status(
-    _current_user: User = Depends(get_current_user),
+    scope: CameraScope = Depends(get_camera_scope),
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
     runtime: MobileRuntime = Depends(get_mobile_runtime),
@@ -79,6 +85,7 @@ def get_all_processing_status(
         db,
         settings=settings,
         runtime=runtime,
+        scope=scope,
     )
 
 
@@ -88,7 +95,7 @@ def list_processing_sessions(
     status: str | None = Query(default=None),
     active_only: bool = Query(default=False),
     limit: int = Query(default=50, ge=1, le=200),
-    _current_user: User = Depends(get_current_user),
+    scope: CameraScope = Depends(get_camera_scope),
     db: Session = Depends(get_db),
     runtime: MobileRuntime = Depends(get_mobile_runtime),
 ) -> list[ProcessingSessionOut]:
@@ -99,13 +106,14 @@ def list_processing_sessions(
         active_only=active_only,
         limit=limit,
         runtime=runtime,
+        scope=scope,
     )
 
 
 @router.get("/api/processing/sessions/{session_id}", response_model=ProcessingSessionOut)
 def get_processing_session_detail(
     session_id: str,
-    _current_user: User = Depends(get_current_user),
+    scope: CameraScope = Depends(get_camera_scope),
     db: Session = Depends(get_db),
     runtime: MobileRuntime = Depends(get_mobile_runtime),
 ) -> ProcessingSessionOut:
@@ -113,6 +121,7 @@ def get_processing_session_detail(
         db,
         session_id=session_id,
         runtime=runtime,
+        scope=scope,
     )
 
 

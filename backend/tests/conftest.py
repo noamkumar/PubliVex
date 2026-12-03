@@ -23,6 +23,15 @@ from camera_engine.common import find_executable
 from sqlalchemy.orm import sessionmaker
 
 
+@pytest.fixture(autouse=True)
+def _reset_settings_cache_around_test():
+    from app.config import get_settings
+
+    get_settings.cache_clear()
+    yield
+    get_settings.cache_clear()
+
+
 @pytest.fixture()
 def test_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     db_file = tmp_path / "test_publivex.db"
@@ -53,6 +62,15 @@ def test_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     }
 
 
+def clear_test_must_change_password(db) -> None:
+    """Clear forced first-login password change for non-auth Phase 1-9 test helpers."""
+    from sqlalchemy import update
+    from app.models.user import User
+
+    db.execute(update(User).values(must_change_password=False))
+    db.commit()
+
+
 def make_client_for_settings(settings: Settings):
     engine = build_engine(settings.DATABASE_URL)
     Base.metadata.create_all(bind=engine)
@@ -60,6 +78,7 @@ def make_client_for_settings(settings: Settings):
 
     with SessionLocal() as seed_db:
         seed_initial_data(seed_db, settings)
+        clear_test_must_change_password(seed_db)
 
     app = create_app(custom_settings=settings)
 

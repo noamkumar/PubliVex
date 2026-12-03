@@ -13,12 +13,16 @@ from app.config import Settings
 from app.database import backend as db_backend
 from app.database.base import ensure_utc, to_utc_iso, utc_now
 from app.models.biometric import FaceEmbedding
-from app.models.camera import MediaObject
+from app.models.camera import Camera, MediaObject
 from app.models.detection import Detection, SystemSetting
+from app.models.facility import Location
+from app.models.floor_plan import CameraPlacement, FloorPlan
 from app.models.processing import ProcessingSession
+from app.models.retention import Alert
 from app.models.user import User
 from app.services.audit_service import record_audit_log
 from app.services.biometric_crypto import decrypt_biometric_bytes
+from app.services.facility_service import is_location_same_or_descendant
 from app.storage import InvalidStorageKeyError, MediaStore, VALID_MEDIA_KINDS, build_media_store, normalize_media_kind
 
 logger = logging.getLogger(__name__)
@@ -176,6 +180,116 @@ def check_integrity_sync(
         or 0
     )
 
+    # Read-only defensive enum domain check (guards DBs restored/copied with CHECKs bypassed)
+    from sqlalchemy import text as _sa_text
+
+    enum_domains: list[tuple[str, str, tuple[str, ...]]] = [
+        ("users", "role", ("admin", "operator")),
+        ("cameras", "status", ("configured", "online", "offline", "error", "disabled", "connecting", "reconnecting")),
+        ("persons", "status", ("active", "inactive", "archived", "resolved")),
+        ("detections", "review_status", ("pending", "verified", "rejected")),
+        (
+            "processing_sessions",
+            "status",
+            ("starting", "running", "reconnecting", "waiting_for_source", "stopping", "completed", "completed_with_errors", "failed", "stopped"),
+        ),
+        ("alerts", "alert_type", ("potential_match", "camera_offline")),
+        ("alerts", "priority", ("normal", "elevated")),
+        ("alerts", "status", ("open", "acknowledged", "resolved")),
+    ]
+    enum_violations: list[dict[str, Any]] = []
+    for tbl, col, allowed in enum_domains:
+        quoted = ", ".join(f"'{v}'" for v in allowed)
+        bad_cnt = int(
+            db.execute(_sa_text(f"SELECT COUNT(*) FROM {tbl} WHERE {col} IS NULL OR {col} NOT IN ({quoted})")).scalar() or 0
+        )
+        if bad_cnt > 0:
+            enum_violations.append({"table": tbl, "column": col, "count": bad_cnt})
+
+    # Phase 9 checks:
+    # (a) Alerts referencing missing detections (when detection_id IS NOT NULL) or missing cameras
+    alerts_broken_refs = int(
+        db.execute(
+            _sa_text(
+                "SELECT COUNT(*) FROM alerts a "
+                "WHERE NOT EXISTS (SELECT 1 FROM cameras c WHERE c.id = a.camera_id) "
+                "OR (a.detection_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM detections d WHERE d.id = a.detection_id))"
+            )
+        ).scalar()
+        or 0
+    )
+
+    # (b) Detections older than 24h without a covering potential_match alert (direct or cooldown grouped)
+    cutoff_24h = started_at - timedelta(hours=24)
+    all_pm_alerts = list(db.scalars(select(Alert).where(Alert.alert_type == "potential_match")).all())
+    covered_det_ids: set[int] = set()
+    for al in all_pm_alerts:
+        if al.detection_id is not None:
+            covered_det_ids.add(int(al.detection_id))
+        if isinstance(al.payload_json, dict):
+            for gid in al.payload_json.get("grouped_detection_ids") or []:
+                try:
+                    covered_det_ids.add(int(gid))
+                except (TypeError, ValueError):
+                    pass
+
+    old_det_ids = [
+        int(did)
+        for did in db.scalars(select(Detection.id).where(Detection.created_at <= cutoff_24h)).all()
+    ]
+    potential_match_missing_alerts = sum(1 for did in old_det_ids if did not in covered_det_ids)
+
+    # (c) Camera placements referencing missing floor plans or missing cameras
+    placements_broken_refs = int(
+        db.execute(
+            _sa_text(
+                "SELECT COUNT(*) FROM camera_placements cp "
+                "WHERE NOT EXISTS (SELECT 1 FROM floor_plans fp WHERE fp.id = cp.floor_plan_id) "
+                "OR NOT EXISTS (SELECT 1 FROM cameras c WHERE c.id = cp.camera_id)"
+            )
+        ).scalar()
+        or 0
+    )
+
+    # (d) Floor plans whose media row or image file on MediaStore is missing
+    floor_plans_missing_media = 0
+    plan_rows = list(db.scalars(select(FloorPlan)).all())
+    media_by_id = {m.id: m for m in all_media}
+    for fp in plan_rows:
+        mo = media_by_id.get(fp.media_id)
+        if mo is None or mo.delete_state != "active" or not mo.is_active:
+            floor_plans_missing_media += 1
+            continue
+        try:
+            if media_store.stat_bytes("floor_plan", mo.storage_key) is None:
+                floor_plans_missing_media += 1
+        except InvalidStorageKeyError:
+            floor_plans_missing_media += 1
+
+    # (e) Stale placements (informational: camera moved away from floor plan's facility/location subtree)
+    loc_rows = list(db.scalars(select(Location)).all())
+    loc_map = {loc.id: loc for loc in loc_rows}
+    cam_map = {cam.id: cam for cam in db.scalars(select(Camera)).all()}
+    fp_map = {fp.id: fp for fp in plan_rows}
+    stale_placements: list[dict[str, Any]] = []
+    for pl in db.scalars(select(CameraPlacement).order_by(CameraPlacement.camera_id.asc())).all():
+        cam = cam_map.get(pl.camera_id)
+        fp = fp_map.get(pl.floor_plan_id)
+        if cam is None or fp is None:
+            continue
+        cam_loc = loc_map.get(cam.location_id)
+        cam_fac_id = cam_loc.facility_id if cam_loc is not None else None
+        if cam_fac_id != fp.facility_id or not is_location_same_or_descendant(cam.location_id, fp.location_id, loc_map):
+            stale_placements.append(
+                {
+                    "placement_id": pl.id,
+                    "camera_id": cam.id,
+                    "camera_code": cam.camera_code,
+                    "floor_plan_id": fp.id,
+                    "reason": "camera_location_changed",
+                }
+            )
+
     marked_missing_count = 0
     if mark_missing and missing_files:
         missing_media_ids = [int(item["media_id"]) for item in missing_files]
@@ -206,14 +320,31 @@ def check_integrity_sync(
 
         marked_missing_count = db_backend.write_with_retry(db, _apply_mark_missing, immediate=True)
 
+    from app.database.schema_expectations import (
+        EXPECTED_INDEXES_BY_TABLE,
+        EXPECTED_UNIQUE_SIGNATURES_BY_TABLE,
+    )
+
+    missing_required_indexes = db_backend.check_required_indexes(
+        db,
+        EXPECTED_INDEXES_BY_TABLE,
+        EXPECTED_UNIQUE_SIGNATURES_BY_TABLE,
+    )
+
     healthy = bool(
         sqlite_checks["integrity_ok"]
         and sqlite_checks["foreign_key_ok"]
+        and len(missing_required_indexes) == 0
         and len(missing_files) == 0
         and len(size_mismatches) == 0
         and len(checksum_mismatches) == 0
         and len(decrypt_failures) == 0
         and broken_embeddings == 0
+        and len(enum_violations) == 0
+        and alerts_broken_refs == 0
+        and potential_match_missing_alerts == 0
+        and placements_broken_refs == 0
+        and floor_plans_missing_media == 0
     )
 
     report: dict[str, Any] = {
@@ -221,6 +352,9 @@ def check_integrity_sync(
         "deep": bool(deep),
         "mark_missing": bool(mark_missing),
         "healthy": healthy,
+        "required_indexes_present": len(missing_required_indexes) == 0,
+        "missing_required_indexes_count": len(missing_required_indexes),
+        "missing_required_indexes": missing_required_indexes[:50],
         "sqlite": sqlite_checks,
         "missing_files_count": len(missing_files),
         "missing_files": missing_files[:50],
@@ -238,6 +372,14 @@ def check_integrity_sync(
         "stale_active_sessions_count": len(stale_sessions),
         "dedup_anomaly_pairs_count": len(duplicate_pairs),
         "broken_embeddings_count": broken_embeddings,
+        "enum_violations_count": sum(v["count"] for v in enum_violations),
+        "enum_violations": enum_violations,
+        "alerts_broken_refs_count": alerts_broken_refs,
+        "potential_match_missing_alerts_count": potential_match_missing_alerts,
+        "placements_broken_refs_count": placements_broken_refs,
+        "floor_plans_missing_media_count": floor_plans_missing_media,
+        "stale_placements_count": len(stale_placements),
+        "stale_placements": stale_placements[:50],
         "marked_missing_detections": marked_missing_count,
     }
 
@@ -253,6 +395,7 @@ def check_integrity_sync(
         "decrypt_failures_count": len(decrypt_failures),
         "sqlite_integrity_ok": sqlite_checks["integrity_ok"],
         "sqlite_foreign_key_ok": sqlite_checks["foreign_key_ok"],
+        "required_indexes_present": len(missing_required_indexes) == 0,
     }
 
     def _save_last_run(session: Session) -> None:
@@ -271,6 +414,14 @@ def check_integrity_sync(
             row.value_json = summary_to_store
             row.updated_by = actor.id if actor else None
             row.updated_at = now
+        record_audit_log(
+            session,
+            user_id=actor.id if actor is not None else None,
+            action="integrity_checked",
+            entity_type="system",
+            entity_id=None,
+            details={"healthy": healthy, "deep": bool(deep)},
+        )
         session.flush()
 
     if record_result:

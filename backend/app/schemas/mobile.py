@@ -106,7 +106,7 @@ class ViewerStopResponse(BaseModel):
 
 
 class WsTicketRequest(BaseModel):
-    purpose: Literal["status", "mobile", "frames"]
+    purpose: Literal["status", "mobile", "frames", "notifications"]
     session_id: str | None = Field(default=None, max_length=64)
     camera_id: int | None = None
 

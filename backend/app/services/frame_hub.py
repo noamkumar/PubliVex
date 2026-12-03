@@ -18,6 +18,7 @@ class FrameTicketRecord:
     username: str
     camera_id: int
     expires_at: float
+    auth_session_id: str | None = None
 
 
 @dataclass(slots=True)
@@ -30,6 +31,7 @@ class _FrameSubscriber:
     ctrl_queue: asyncio.Queue[dict[str, Any]]
     wake_event: asyncio.Event
     sender_task: asyncio.Task[Any] | None = None
+    auth_session_id: str | None = None
 
 
 class FramePreviewHub:
@@ -50,7 +52,14 @@ class FramePreviewHub:
         self._tickets: dict[str, FrameTicketRecord] = {}
         self._subscribers: dict[int, dict[str, _FrameSubscriber]] = {}
 
-    def issue_ticket(self, *, user_id: int, username: str, camera_id: int) -> tuple[str, int]:
+    def issue_ticket(
+        self,
+        *,
+        user_id: int,
+        username: str,
+        camera_id: int,
+        auth_session_id: str | None = None,
+    ) -> tuple[str, int]:
         now = self._clock()
         self._prune_expired_tickets(now)
         token = secrets.token_urlsafe(32)
@@ -59,8 +68,47 @@ class FramePreviewHub:
             username=username,
             camera_id=int(camera_id),
             expires_at=now + self.ticket_ttl_seconds,
+            auth_session_id=auth_session_id,
         )
         return token, self.ticket_ttl_seconds
+
+    def invalidate_tickets_for_sessions(self, auth_session_ids: list[str] | set[str]) -> int:
+        if not auth_session_ids:
+            return 0
+        target = set(auth_session_ids)
+        removed = 0
+        for tok in list(self._tickets.keys()):
+            rec = self._tickets.get(tok)
+            if rec is not None and rec.auth_session_id in target:
+                self._tickets.pop(tok, None)
+                removed += 1
+        return removed
+
+    def active_subscriber_sessions(self) -> set[tuple[int, str]]:
+        pairs: set[tuple[int, str]] = set()
+        for subs in self._subscribers.values():
+            for sub in subs.values():
+                if sub.auth_session_id:
+                    pairs.add((sub.user_id, sub.auth_session_id))
+        return pairs
+
+    async def revoke_session_jtis(self, auth_session_ids: list[str] | set[str]) -> int:
+        if not auth_session_ids:
+            return 0
+        target = set(auth_session_ids)
+        self.invalidate_tickets_for_sessions(target)
+        closed = 0
+        for cam_id in list(self._subscribers.keys()):
+            subs = self._subscribers.get(cam_id, {})
+            for sub_id, sub in list(subs.items()):
+                if sub.auth_session_id in target:
+                    closed += 1
+                    self.unregister_subscriber(cam_id, sub_id)
+                    try:
+                        await sub.websocket.close(code=1008)
+                    except Exception:
+                        pass
+        return closed
 
     def consume_ticket(self, token: str | None, *, expected_camera_id: int) -> FrameTicketRecord | None:
         if not token:
@@ -89,7 +137,12 @@ class FramePreviewHub:
         return sum(len(subs) for subs in self._subscribers.values())
 
     def register_subscriber(
-        self, camera_id: int, websocket: WebSocket, *, user_id: int
+        self,
+        camera_id: int,
+        websocket: WebSocket,
+        *,
+        user_id: int,
+        auth_session_id: str | None = None,
     ) -> _FrameSubscriber:
         cam_id = int(camera_id)
         sub_id = secrets.token_hex(8)
@@ -101,6 +154,7 @@ class FramePreviewHub:
             frame_queue=asyncio.Queue(maxsize=self.queue_maxsize),
             ctrl_queue=asyncio.Queue(maxsize=self.ctrl_queue_maxsize),
             wake_event=asyncio.Event(),
+            auth_session_id=auth_session_id,
         )
         sub.sender_task = asyncio.create_task(self._writer_loop(sub))
         self._subscribers.setdefault(cam_id, {})[sub_id] = sub

@@ -225,8 +225,8 @@ describe('Phase 5 Processing Page, Monitoring Preview, Validation, Security & Cl
       expect(screen.getByTestId('processing-card-CAM-REC-01')).toBeInTheDocument()
     })
 
-    // DemoBanner present on Processing page
-    expect(screen.getByRole('region', { name: 'Demo mode notice' })).toBeInTheDocument()
+    // Prototype calibration notice present on Processing page
+    expect(screen.getByRole('region', { name: 'Prototype calibration notice' })).toBeInTheDocument()
 
     // Operator cannot start unassigned mobile camera
     expect(screen.getByText(/Operator not assigned to this mobile camera/i)).toBeInTheDocument()

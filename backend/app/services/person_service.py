@@ -31,6 +31,7 @@ from app.config import Settings
 from app.database.backend import (
     begin_write as immediate_transaction,
     casefold_search as unicode_casefold_contains,
+    write_with_retry,
 )
 from app.database.base import to_utc_iso, utc_now
 from app.errors import AppError
@@ -334,20 +335,25 @@ def analyze_face_sync(
     timings = dict(raw_result.get("timings_ms") or {})
     timings["decode"] = processed.decode_ms
 
-    record_audit_log(
-        db,
-        user_id=user.id,
-        action="face_analysis_run",
-        entity_type="face_analysis",
-        entity_id=None,
-        details={
-            "faces_found": raw_result["faces_found"],
-            "can_enroll": raw_result["can_enroll"],
-            "warning_codes": [w.get("code") for w in warnings],
-            "hard_failure_codes": [f.get("code") for f in raw_result.get("hard_failures") or []],
-        },
-    )
-    db.commit()
+    actor_id = int(user.id)
+    audit_details = {
+        "faces_found": raw_result["faces_found"],
+        "can_enroll": raw_result["can_enroll"],
+        "warning_codes": [w.get("code") for w in warnings],
+        "hard_failure_codes": [f.get("code") for f in raw_result.get("hard_failures") or []],
+    }
+
+    def _audit_face_tx(session: Session) -> None:
+        record_audit_log(
+            session,
+            user_id=actor_id,
+            action="face_analysis_run",
+            entity_type="face_analysis",
+            entity_id=None,
+            details=audit_details,
+        )
+
+    write_with_retry(db, _audit_face_tx, immediate=True)
 
     return {
         "engine": engine_meta,
@@ -371,15 +377,19 @@ def _record_rejection(
     person_id: int | None,
     code: str,
 ) -> None:
-    record_audit_log(
-        db,
-        user_id=user_id,
-        action="enroll_rejected",
-        entity_type="person" if person_id is not None else "face_enrollment",
-        entity_id=person_id,
-        details={"code": code},
-    )
-    db.commit()
+    actor_id = int(user_id)
+
+    def _audit_rej_tx(session: Session) -> None:
+        record_audit_log(
+            session,
+            user_id=actor_id,
+            action="enroll_rejected",
+            entity_type="person" if person_id is not None else "face_enrollment",
+            entity_id=person_id,
+            details={"code": code},
+        )
+
+    write_with_retry(db, _audit_rej_tx, immediate=True)
 
 
 def create_person_profile_only(
@@ -818,15 +828,24 @@ def list_persons_sync(
         )
         if val and val != "all" and str(val).strip()
     )
-    record_audit_log(
-        db,
-        user_id=actor.id,
-        action="person_list",
-        entity_type="person",
-        entity_id=None,
-        details={"filter_keys": active_filter_keys, "result_count": len(page_items), "total": total},
-    )
-    db.commit()
+    actor_id = int(actor.id)
+    audit_details = {
+        "filter_keys": active_filter_keys,
+        "result_count": len(page_items),
+        "total": total,
+    }
+
+    def _audit_list_tx(session: Session) -> None:
+        record_audit_log(
+            session,
+            user_id=actor_id,
+            action="person_list",
+            entity_type="person",
+            entity_id=None,
+            details=audit_details,
+        )
+
+    write_with_retry(db, _audit_list_tx, immediate=True)
 
     return PersonListResponse(
         items=page_items,
@@ -947,15 +966,22 @@ def get_decrypted_reference_image_sync(
     plaintext_jpeg = decrypt_biometric_bytes(enc_bytes, settings)
 
     if audit_view:
-        record_audit_log(
-            db,
-            user_id=actor.id,
-            action="reference_image_viewed",
-            entity_type="person",
-            entity_id=person.id,
-            details={"case_ref": person.case_ref, "embedding_id": active_emb.id},
-        )
-        db.commit()
+        actor_id = int(actor.id)
+        p_id = int(person.id)
+        case_ref_val = person.case_ref
+        emb_id = int(active_emb.id)
+
+        def _audit_ref_tx(session: Session) -> None:
+            record_audit_log(
+                session,
+                user_id=actor_id,
+                action="reference_image_viewed",
+                entity_type="person",
+                entity_id=p_id,
+                details={"case_ref": case_ref_val, "embedding_id": emb_id},
+            )
+
+        write_with_retry(db, _audit_ref_tx, immediate=True)
 
     return plaintext_jpeg
 

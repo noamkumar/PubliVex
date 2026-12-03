@@ -59,6 +59,8 @@ def get_person_erasure_preview_sync(db: Session, person_id: int) -> dict[str, An
         if det_ids
         else 0
     )
+    alerts_where = or_(Alert.person_id == person_id, Alert.detection_id.in_(det_ids)) if det_ids else (Alert.person_id == person_id)
+    alerts_cnt = int(db.scalar(select(func.count(Alert.id)).where(alerts_where)) or 0)
 
     return {
         "person_id": person.id,
@@ -70,6 +72,7 @@ def get_person_erasure_preview_sync(db: Session, person_id: int) -> dict[str, An
         "detections_count": len(det_ids),
         "reviews_count": reviews_cnt,
         "track_links_count": links_cnt,
+        "alerts_count": alerts_cnt,
     }
 
 
@@ -117,6 +120,8 @@ def _scan_db_and_raw_bytes_for_markers(
     if (db.scalar(select(func.count(FaceEmbedding.id)).where(FaceEmbedding.person_id == person_id)) or 0) > 0:
         return False, False
     if (db.scalar(select(func.count(Detection.id)).where(Detection.person_id == person_id)) or 0) > 0:
+        return False, False
+    if (db.scalar(select(func.count(Alert.id)).where(Alert.person_id == person_id)) or 0) > 0:
         return False, False
     if media_keys:
         if (db.scalar(select(func.count(MediaObject.id)).where(MediaObject.storage_key.in_(media_keys))) or 0) > 0:
@@ -224,18 +229,21 @@ def erase_person_sync(
 
         affected_track_ids: list[int] = []
         reviews_deleted = 0
+        alerts_deleted = 0
         if det_ids:
             affected_track_ids = list(
                 session.scalars(
                     select(TrackEvent.track_id).where(TrackEvent.detection_id.in_(det_ids)).distinct()
                 ).all()
             )
-            session.execute(delete(Alert).where(or_(Alert.person_id == person_id, Alert.detection_id.in_(det_ids))))
+            al_res = session.execute(delete(Alert).where(or_(Alert.person_id == person_id, Alert.detection_id.in_(det_ids))))
+            alerts_deleted = int(al_res.rowcount or 0)
             rev_res = session.execute(delete(DetectionReview).where(DetectionReview.detection_id.in_(det_ids)))
             reviews_deleted = int(rev_res.rowcount or 0)
             session.execute(delete(TrackEvent).where(TrackEvent.detection_id.in_(det_ids)))
         else:
-            session.execute(delete(Alert).where(Alert.person_id == person_id))
+            al_res = session.execute(delete(Alert).where(Alert.person_id == person_id))
+            alerts_deleted = int(al_res.rowcount or 0)
 
         det_del_res = session.execute(delete(Detection).where(Detection.person_id == person_id))
         detections_deleted = int(det_del_res.rowcount or 0)
@@ -290,18 +298,20 @@ def erase_person_sync(
         erasure_counts["detections_deleted"] = detections_deleted
         erasure_counts["reviews_deleted"] = reviews_deleted
         erasure_counts["tracks_deleted"] = tracks_deleted
+        erasure_counts["alerts_deleted"] = alerts_deleted
 
         rec = ErasureRecord(
             erasure_ref=erasure_ref,
             erased_person_id=person_id,
             erased_by=actor.id,
             reason_category=reason_category,
-            reason=cleaned_reason,
+            reason="redacted",
             embeddings_deleted=embeddings_deleted,
             media_marked=len(all_media_ids),
             detections_deleted=detections_deleted,
             reviews_deleted=reviews_deleted,
             tracks_deleted=tracks_deleted,
+            alerts_deleted=alerts_deleted,
             db_verified_clean=False,
             raw_bytes_verified_clean=False,
             created_at=now,

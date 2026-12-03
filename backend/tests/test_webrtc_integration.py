@@ -115,7 +115,10 @@ def test_real_aiortc_publisher_relay_viewer_and_stop(tmp_path: Path) -> None:
         Base.metadata.create_all(bind=engine)
         SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
         with SessionLocal() as seed_db:
+            from tests.conftest import clear_test_must_change_password
+
             seed_initial_data(seed_db, settings)
+            clear_test_must_change_password(seed_db)
 
         app = create_app(custom_settings=settings)
 
@@ -303,7 +306,10 @@ def test_real_aiortc_publisher_feeds_processing_stop_waiting_and_resume_same_ses
         Base.metadata.create_all(bind=engine)
         SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
         with SessionLocal() as seed_db:
+            from tests.conftest import clear_test_must_change_password
+
             seed_initial_data(seed_db, settings)
+            clear_test_must_change_password(seed_db)
 
         app = create_app(custom_settings=settings)
 

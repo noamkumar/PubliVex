@@ -120,7 +120,10 @@ def _make_biometric_ctx(
     Base.metadata.create_all(bind=engine)
     SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
     with SessionLocal() as db:
+        from tests.conftest import clear_test_must_change_password
+
         seed_initial_data(db, settings)
+        clear_test_must_change_password(db)
 
     fake_engine = FakeFaceEngine(
         handler=handler,

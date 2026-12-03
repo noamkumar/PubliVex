@@ -12,6 +12,7 @@ vi.mock('../services/api', async (importOriginal) => {
     getProcessingSessions: vi.fn(),
     getTimelinePersons: vi.fn(),
     getPersonTimeline: vi.fn(),
+    getPersonTimelineMap: vi.fn(),
     getDetectionDetail: vi.fn(),
     reviewRealDetection: vi.fn(),
     updateCameraClock: vi.fn(),
@@ -347,6 +348,18 @@ describe('Phase 7 UI: Cross-Camera Sighting Timeline, Camera Clock Offset & Byte
     })
     api.getProcessingSessions.mockResolvedValue([])
     api.getPersonTimeline.mockResolvedValue(makeTimelinePayload())
+    api.getPersonTimelineMap.mockResolvedValue({
+      person: makeTimelinePayload().person,
+      timezone: 'UTC',
+      policy: 'confirmed_and_pending',
+      legend: 'Numbers show the order of sightings, not a route. Gaps are unknown.',
+      disclaimer: makeTimelinePayload().disclaimer,
+      plans: [],
+      unplaced_cameras: [],
+      stale_placements: [],
+      unplaced_events: [],
+      warnings: [],
+    })
   })
 
   it('renders Phase 7 chronological timeline with clock offsets, gaps, unplaced events, by-camera records, and zero forbidden words or route SVGs', async () => {
@@ -363,9 +376,11 @@ describe('Phase 7 UI: Cross-Camera Sighting Timeline, Camera Clock Offset & Byte
     // Person selector, review policy filter, and authenticated thumbnail loaders
     expect(screen.getByLabelText(/Select Enrolled Person/i)).toBeInTheDocument()
     expect(screen.getByLabelText(/Review Policy Filter/i)).toHaveValue('confirmed_and_pending')
-    expect(api.fetchPersonImageBlob).toHaveBeenCalledWith(7, 'reference')
-    expect(api.fetchDetectionEvidenceBlob).toHaveBeenCalledWith(101)
-    expect(api.fetchDetectionEvidenceBlob).toHaveBeenCalledWith(102)
+    await waitFor(() => {
+      expect(api.fetchPersonImageBlob).toHaveBeenCalledWith(7, 'reference')
+      expect(api.fetchDetectionEvidenceBlob).toHaveBeenCalledWith(101)
+      expect(api.fetchDetectionEvidenceBlob).toHaveBeenCalledWith(102)
+    })
 
     // Policy switch triggers re-fetch with selected status filter
     fireEvent.change(screen.getByLabelText(/Review Policy Filter/i), { target: { value: 'confirmed_only' } })
@@ -388,19 +403,22 @@ describe('Phase 7 UI: Cross-Camera Sighting Timeline, Camera Clock Offset & Byte
     expect(screen.getByTestId('timeline-unplaced-section')).toBeInTheDocument()
     expect(screen.getByText(/time unknown \(video 00:45\)/i)).toBeInTheDocument()
 
-    // Phase 9 placeholder contains zero route SVG polylines or canvas
-    const placeholder = screen.getByTestId('phase9-map-placeholder')
-    expect(placeholder).toHaveTextContent('Phase 9')
-    expect(placeholder.querySelector('svg polyline')).toBeNull()
-    expect(placeholder.querySelector('canvas')).toBeNull()
+    // Phase 9 spatial summary replaces Phase 7 placeholder without route SVG polylines or canvas
+    const summaryCard = screen.getByTestId('tracking-map-summary-card')
+    expect(summaryCard).toHaveTextContent('Spatial Floor & Area Sighting Map')
+    expect(summaryCard.querySelector('svg polyline')).toBeNull()
+    expect(summaryCard.querySelector('canvas')).toBeNull()
 
     // Switch to By-Camera Records tab
     fireEvent.click(screen.getByRole('tab', { name: /By-Camera Records/i }))
     expect(screen.getByTestId('timeline-by-camera-view')).toBeInTheDocument()
     expect(screen.getByText(/offset \+120s/i)).toBeInTheDocument()
 
-    // Check forbidden wording across main workspace and header
-    const mainText = screen.getByRole('main').textContent || ''
+    // Check forbidden wording across main workspace and header (excluding required Hard Rule 3 non-route legend)
+    const mainText = (screen.getByRole('main').textContent || '').replace(
+      /Numbers show the order of sightings, not a route\. Gaps are unknown\./gi,
+      '',
+    )
     expect(mainText).not.toMatch(FORBIDDEN_TIMELINE_WORD_RE)
   })
 
@@ -537,7 +555,10 @@ describe('Phase 7 UI: Cross-Camera Sighting Timeline, Camera Clock Offset & Byte
       expect(screen.getByTestId('visit-camera-relocated-badge')).toHaveTextContent('Camera Reassigned')
       expect(screen.getByText(/camera now assigned to: Central Station \/ South Wing/i)).toBeInTheDocument()
     })
-    const mainText = screen.getByRole('main').textContent || ''
+    const mainText = (screen.getByRole('main').textContent || '').replace(
+      /Numbers show the order of sightings, not a route\. Gaps are unknown\./gi,
+      '',
+    )
     expect(mainText).not.toMatch(FORBIDDEN_TIMELINE_WORD_RE)
   })
 })

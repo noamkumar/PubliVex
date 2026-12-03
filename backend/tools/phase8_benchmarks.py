@@ -374,6 +374,7 @@ def run_contention_benchmark(
         "reader_p95_ms": _percentile(reader_latencies_ms, 95),
         "busy_errors_total": sqlite_stats["busy_errors_total"],
         "write_retries_total": sqlite_stats["write_retries_total"],
+        "max_write_stall_ms": round(max((float(w["max_ms"]) for w in writer_results), default=0.0), 3),
         "uncaught_errors": total_uncaught,
         "post_run_integrity_check": integrity_msg,
         "writers": sorted(writer_results, key=lambda item: item["worker"]),
@@ -399,13 +400,14 @@ def main() -> int:
         backup_dir = tmp_dir / "backups"
         db_url = f"sqlite:///{db_path.as_posix()}"
 
+        defaults = Settings()
         settings = Settings(
             DATABASE_URL=db_url,
             STORAGE_ROOT=str(storage_dir),
             BACKUP_DIR=str(backup_dir),
-            SQLITE_BUSY_TIMEOUT_MS=5000,
-            SQLITE_SYNCHRONOUS="NORMAL",
-            SQLITE_WAL_AUTOCHECKPOINT=1000,
+            SQLITE_BUSY_TIMEOUT_MS=defaults.SQLITE_BUSY_TIMEOUT_MS,
+            SQLITE_SYNCHRONOUS=defaults.SQLITE_SYNCHRONOUS,
+            SQLITE_WAL_AUTOCHECKPOINT=defaults.SQLITE_WAL_AUTOCHECKPOINT,
         )
 
         engine = build_engine(db_url, settings=settings)

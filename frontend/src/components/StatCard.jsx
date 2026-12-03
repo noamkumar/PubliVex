@@ -1,6 +1,4 @@
-import { DemoBadge } from './DemoBadge'
-
-export function StatCard({ title, value, subtitle, icon: Icon, showDemoBadge = true, accent = 'slate' }) {
+export function StatCard({ title, value, subtitle, icon: Icon, accent = 'slate' }) {
   const accentMap = {
     slate: 'bg-slate-100 text-slate-700',
     sky: 'bg-sky-50 text-sky-700',
@@ -22,10 +20,9 @@ export function StatCard({ title, value, subtitle, icon: Icon, showDemoBadge = t
           </div>
         )}
       </div>
-      <div className="flex items-center justify-between gap-2">
-        <span className="text-xs text-slate-500">{subtitle || 'Sample dataset metrics'}</span>
-        {showDemoBadge && <DemoBadge />}
-      </div>
+      {subtitle ? (
+        <div className="text-xs text-slate-500">{subtitle}</div>
+      ) : null}
     </div>
   )
 }

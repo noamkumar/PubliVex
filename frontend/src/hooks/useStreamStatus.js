@@ -125,10 +125,19 @@ export function useStreamStatus(enabled = true) {
       }
     }
 
+    const handleLogout = () => {
+      cancelled = true
+      if (retryTimer) clearTimeout(retryTimer)
+      cleanupSocket()
+      setWsConnected(false)
+    }
+    window.addEventListener('publivex:logout', handleLogout)
+
     connect()
 
     return () => {
       cancelled = true
+      window.removeEventListener('publivex:logout', handleLogout)
       if (retryTimer) clearTimeout(retryTimer)
       cleanupSocket()
     }

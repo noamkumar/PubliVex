@@ -17,14 +17,9 @@ from app.storage import (
 
 
 def _make_store(tmp_path: Path) -> LocalMediaStore:
-    return LocalMediaStore(
-        {
-            "reference_face": tmp_path / "storage" / "reference_faces",
-            "detection_evidence": tmp_path / "storage" / "detected_faces",
-            "video": tmp_path / "storage" / "videos",
-            "report": tmp_path / "storage" / "reports",
-        }
-    )
+    from app.storage import build_storage_kind_dirs
+
+    return LocalMediaStore(build_storage_kind_dirs(tmp_path / "storage"))
 
 
 def test_media_store_atomic_put_get_stream_sha_delete_and_usage(tmp_path: Path) -> None:
@@ -107,3 +102,33 @@ def test_media_store_legacy_kind_and_backend_validation(tmp_path: Path) -> None:
     )
     with pytest.raises(RuntimeError, match="local"):
         build_media_store(cfg)
+
+
+def test_media_store_legacy_direct_path_and_large_stream(tmp_path: Path) -> None:
+    """Files written via pre-MediaStore direct filesystem path & >2MiB streams remain readable."""
+    store = _make_store(tmp_path)
+    store.ensure_dirs()
+
+    # Simulate legacy direct write before MediaStore abstraction
+    legacy_key = f"{uuid.uuid4().hex}.jpg"
+    legacy_path = tmp_path / "storage" / "detected_faces" / legacy_key
+    legacy_bytes = b"\xff\xd8\xff\xe0legacy-pre-phase8-crop"
+    legacy_path.write_bytes(legacy_bytes)
+    assert store.exists("detection_evidence", legacy_key)
+    assert store.get_bytes("detection_evidence", legacy_key) == legacy_bytes
+
+    # Large file >2.5 MiB streamed via put_file and read via chunked open_read
+    big_src = tmp_path / "large_clip.mp4"
+    big_payload = (b"0123456789abcdef" * 1024) * 160  # 2.5 MiB
+    big_src.write_bytes(big_payload)
+    big_obj = store.put_file("video", big_src, ext="mp4")
+    assert big_obj.size_bytes == len(big_payload)
+
+    chunks: list[bytes] = []
+    with store.open_read("video", big_obj.storage_key) as stream:
+        while True:
+            part = stream.read(262144)
+            if not part:
+                break
+            chunks.append(part)
+    assert b"".join(chunks) == big_payload

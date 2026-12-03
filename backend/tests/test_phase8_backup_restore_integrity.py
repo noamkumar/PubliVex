@@ -424,3 +424,256 @@ def test_integrity_checker_deep_orphan_missing_mark_missing_and_cli(
     )
     assert c2.returncode == 0, c2.stderr
     assert "backup verify ok" in c2.stdout
+
+
+def test_backup_concurrent_writer_videos_active_session_and_integrity_faults(app_ctx, tmp_path: Path) -> None:
+    """Cover active-writer hot backup, --allow-active/--include-videos, CLI prune dry-run, corrupt cipher & raw enum faults."""
+    import sqlite3
+    import threading
+    import time
+    from datetime import timedelta
+
+    settings: Settings = app_ctx["settings"]
+    SessionLocal = app_ctx["SessionLocal"]
+    client: TestClient = app_ctx["client"]
+    admin_hdr = auth_header(client, "admin", "admin123")
+    _, _, cam = _setup_site_and_camera(client, admin_hdr, code="CAM-BAK2")
+    store = build_media_store(settings)
+    store.ensure_dirs()
+    jpg_bytes = _sample_jpeg()
+    passphrase = "ConcurrentBackupPass#2026"
+    backup_dir = tmp_path / "bak_conc"
+
+    # Seed video + encrypted ref + corrupt cipher file for integrity check later
+    vid_obj = store.put_bytes("video", b"sample-video-raw-bytes", ext="mp4")
+    enc_ref = encrypt_biometric_bytes(jpg_bytes, settings)
+    ref_obj = store.put_bytes("reference_face", enc_ref, ext="bin")
+
+    with SessionLocal() as db:
+        admin_user = db.scalar(select(User).where(User.username == "admin"))
+        p = _seed_person_with_embedding(db, settings, case_ref="CASE-CONC-BAK", display_name="Conc Backup")
+        emb = db.scalar(select(FaceEmbedding).where(FaceEmbedding.person_id == p.id))
+        old_mo = db.get(MediaObject, emb.source_media_id)
+        ref_mo = MediaObject(
+            storage_key=ref_obj.storage_key,
+            media_type="reference_face",
+            mime_type="application/octet-stream",
+            size_bytes=ref_obj.size_bytes,
+            checksum=hashlib.sha256(jpg_bytes).hexdigest(),
+            is_encrypted=True,
+            is_active=True,
+        )
+        vid_mo = MediaObject(
+            storage_key=vid_obj.storage_key,
+            media_type="video",
+            mime_type="video/mp4",
+            size_bytes=vid_obj.size_bytes,
+            checksum=vid_obj.checksum,
+            is_encrypted=False,
+            is_active=True,
+        )
+        db.add_all([ref_mo, vid_mo])
+        db.flush()
+        emb.source_media_id = ref_mo.id
+        db.flush()
+        if old_mo:
+            db.delete(old_mo)
+        db.add(
+            ProcessingSession(
+                id="s-bak-active",
+                camera_id=cam["id"],
+                source_type="CCTV",
+                source_mode="LIVE",
+                status="running",
+                sample_fps=2.0,
+                max_frame_side=960,
+                started_at=utc_now() - timedelta(hours=13),
+                started_by=admin_user.id,
+            )
+        )
+        db.commit()
+
+    # Active session refused unless allow_active=True; videos excluded by default unless include_videos=True
+    with pytest.raises(BackupError, match="Active"):
+        create_backup(passphrase=passphrase, settings=settings, backup_dir=backup_dir)
+
+    bak_no_vid = create_backup(
+        passphrase=passphrase,
+        settings=settings,
+        backup_dir=backup_dir,
+        allow_active=True,
+        include_videos=False,
+    )
+    assert bak_no_vid["created_during_active_session"] is True
+    assert bak_no_vid["media_counts"]["video"] == 0
+
+    bak_with_vid = create_backup(
+        passphrase=passphrase,
+        settings=settings,
+        backup_dir=backup_dir,
+        allow_active=True,
+        include_videos=True,
+    )
+    assert bak_with_vid["media_counts"]["video"] == 1
+
+    # Dry-run CLI backup prune keeps both bundles until --execute is passed
+    backend_dir = Path(__file__).resolve().parents[1]
+    dry_p = subprocess.run(
+        [sys.executable, "-m", "app.cli", "backup", "prune", "--keep", "1", "--backup-dir", str(backup_dir)],
+        cwd=str(backend_dir),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "dry_run=True" in dry_p.stdout
+    assert len(list_backups(backup_dir, settings=settings)) == 2
+
+    # Concurrent writer thread during hot online backup still produces valid SQLite backup
+    stop_writer = threading.Event()
+
+    def _writer_loop() -> None:
+        idx = 0
+        while not stop_writer.is_set():
+            with SessionLocal() as s:
+                from app.database.session import run_with_sqlite_retry as _retry
+                from app.models.audit import AuditLog as _AuditLog
+
+                idx += 1
+                _retry(
+                    s,
+                    lambda sess: sess.add(_AuditLog(action="hot_bak_tick", entity_type="system", entity_id=str(idx))),
+                    immediate=True,
+                )
+            time.sleep(0.02)
+
+    wt = threading.Thread(target=_writer_loop, daemon=True)
+    wt.start()
+    try:
+        bak_hot = create_backup(
+            passphrase=passphrase,
+            settings=settings,
+            backup_dir=backup_dir,
+            allow_active=True,
+        )
+    finally:
+        stop_writer.set()
+        wt.join(timeout=3.0)
+    assert verify_backup(Path(bak_hot["backup_path"]), passphrase=passphrase)["sqlite_integrity_ok"] is True
+
+    # Integrity checker: detects stuck >12h session & corrupted ciphertext in deep mode
+    ref_file = store.resolve_path("reference_face", ref_obj.storage_key)
+    ref_file.write_bytes(b"corrupted-not-fernet")
+    with SessionLocal() as db:
+        rep_corrupt = check_integrity_sync(db, settings=settings, store=store, deep=True, record_result=False)
+        assert rep_corrupt["healthy"] is False
+        assert rep_corrupt["decrypt_failures_count"] == 1
+        assert rep_corrupt["stale_active_sessions_count"] == 1
+
+    # Enum violation check on a copy where SQLite CHECK was bypassed
+    enum_db = tmp_path / "enum_fault.db"
+    enum_url = f"sqlite:///{enum_db.as_posix()}"
+    enum_cfg = settings.model_copy(update={"DATABASE_URL": enum_url})
+    eng_enum = build_engine(enum_url, settings=enum_cfg)
+    try:
+        from app.database.base import Base as _Base
+
+        _Base.metadata.create_all(eng_enum)
+    finally:
+        eng_enum.dispose()
+
+    conn = sqlite3.connect(str(enum_db))
+    try:
+        conn.execute(
+            "CREATE TABLE _tmp_users (id INTEGER PRIMARY KEY, username TEXT NOT NULL, password_hash TEXT NOT NULL, "
+            "role TEXT NOT NULL, is_active INTEGER NOT NULL, created_at TEXT NOT NULL)"
+        )
+        conn.execute(
+            "INSERT INTO _tmp_users (id, username, password_hash, role, is_active, created_at) "
+            "VALUES (1, 'rogue', 'hash', 'superuser', 1, '2026-12-02T00:00:00.000000Z')"
+        )
+        conn.execute("PRAGMA foreign_keys=OFF")
+        conn.execute("DROP TABLE users")
+        conn.execute("ALTER TABLE _tmp_users RENAME TO users")
+        conn.commit()
+    finally:
+        conn.close()
+
+    eng_enum2 = build_engine(enum_url, settings=enum_cfg)
+    try:
+        from sqlalchemy.orm import sessionmaker as _sm
+
+        LocalEnum = _sm(bind=eng_enum2, autoflush=False, autocommit=False, expire_on_commit=False)
+        with LocalEnum() as db_enum:
+            rep_enum = check_integrity_sync(db_enum, settings=enum_cfg, store=store, deep=False, record_result=False)
+            assert rep_enum["healthy"] is False
+            assert rep_enum["enum_violations_count"] >= 1
+            assert rep_enum["required_indexes_present"] is False
+            assert "users.ix_users_username" in rep_enum["missing_required_indexes"]
+    finally:
+        eng_enum2.dispose()
+
+
+def test_backup_restore_refuses_non_empty_target_and_newer_alembic_revision(tmp_path: Path) -> None:
+    """Restore must refuse non-empty targets without --force and archives from newer Alembic revisions."""
+    db_file = tmp_path / "src.db"
+    settings = Settings(
+        DATABASE_URL=f"sqlite:///{db_file.as_posix()}",
+        JWT_SECRET="pytest-jwt-secret-key-at-least-32-chars",
+        SECRETS_ENCRYPTION_KEY=Fernet.generate_key().decode("utf-8"),
+        BIOMETRIC_ENCRYPTION_KEY=Fernet.generate_key().decode("utf-8"),
+        STORAGE_ROOT=str(tmp_path / "src_storage"),
+        BACKUP_DIR=str(tmp_path / "backups"),
+    )
+    app, engine, SessionLocal = make_client_for_settings(settings)
+    try:
+        pass
+    finally:
+        engine.dispose()
+
+    bak = create_backup(passphrase="Pass#Backup2026!", settings=settings, backup_dir=tmp_path / "backups")
+    bundle = Path(bak["backup_path"])
+
+    # 1) Non-empty target DB without force=True -> rejected
+    from app.database.base import Base
+
+    non_empty_db = tmp_path / "non_empty.db"
+    eng2 = build_engine(f"sqlite:///{non_empty_db.as_posix()}", settings=settings)
+    try:
+        Base.metadata.create_all(eng2)
+    finally:
+        eng2.dispose()
+
+    with pytest.raises(BackupError, match="already exists"):
+        restore_backup(
+            bundle,
+            passphrase="Pass#Backup2026!",
+            target_database_url=f"sqlite:///{non_empty_db.as_posix()}",
+            target_storage_root=tmp_path / "ne_storage",
+            settings=settings,
+            force=False,
+        )
+
+    # 2) Backup taken from DB stamped with newer/unknown Alembic revision inside archive must be refused cleanly
+    import sqlite3
+
+    conn = sqlite3.connect(str(db_file))
+    try:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS alembic_version (version_num VARCHAR(32) NOT NULL PRIMARY KEY)"
+        )
+        conn.execute("DELETE FROM alembic_version")
+        conn.execute("INSERT INTO alembic_version (version_num) VALUES ('9999_future_unrecognized_rev')")
+        conn.commit()
+    finally:
+        conn.close()
+
+    future_bak = create_backup(passphrase="Pass#Backup2026!", settings=settings, backup_dir=tmp_path / "backups")
+    with pytest.raises(BackupError, match="newer or unsupported"):
+        restore_backup(
+            Path(future_bak["backup_path"]),
+            passphrase="Pass#Backup2026!",
+            target_database_url=f"sqlite:///{(tmp_path / 'future_target.db').as_posix()}",
+            target_storage_root=tmp_path / "future_storage",
+            settings=settings,
+            force=True,
+        )

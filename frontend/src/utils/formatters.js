@@ -89,53 +89,6 @@ export function formatDurationMinutes(diffMs) {
   return rem > 0 ? `${hours}h ${rem}m` : `${hours}h`
 }
 
-export function csvEscape(value) {
-  const str = String(value ?? '')
-  if (/[",\n\r]/.test(str)) {
-    return `"${str.replace(/"/g, '""')}"`
-  }
-  return str
-}
-
-export function buildDemoReportCsv(rows) {
-  const headers = [
-    'DEMO',
-    'Person Reference ID',
-    'Person Name',
-    'Case Type',
-    'Total Detections',
-    'First Detection',
-    'First Camera',
-    'Latest Detection',
-    'Latest Camera',
-    'Verified Count',
-    'Pending Count',
-    'Rejected Count',
-  ]
-  const lines = [headers.map(csvEscape).join(',')]
-  for (const row of rows) {
-    lines.push(
-      [
-        'DEMO DATA - sample only',
-        row.reference_id,
-        row.person_name,
-        row.case_type,
-        row.total_detections,
-        formatDateTime(row.first_detection_at),
-        row.first_camera_id || '—',
-        formatDateTime(row.latest_detection_at),
-        row.latest_camera_id || '—',
-        row.verified_count,
-        row.pending_count,
-        row.rejected_count,
-      ]
-        .map(csvEscape)
-        .join(','),
-    )
-  }
-  return lines.join('\r\n')
-}
-
 export function formatVideoClock(ptsMs) {
   if (ptsMs === null || ptsMs === undefined || Number.isNaN(Number(ptsMs))) {
     return 'time unknown'

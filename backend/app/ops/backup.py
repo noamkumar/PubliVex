@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 import hashlib
 import io
 import json
+import logging
 import os
 from pathlib import Path
 import shutil
@@ -19,9 +20,46 @@ from cryptography.fernet import Fernet, InvalidToken
 from app.config import BACKEND_DIR, REPO_ROOT, Settings, get_settings
 from app.database import backend as db_backend
 from app.database.base import format_utc_iso_micros
+from app.database.session import build_engine
 from app.services.biometric_crypto import decrypt_biometric_bytes
 from app.services.secrets_service import decrypt_secret_payload
-from app.storage import LocalMediaStore, VALID_MEDIA_KINDS, build_media_store
+from app.storage import LocalMediaStore, VALID_MEDIA_KINDS, build_media_store, build_storage_kind_dirs
+
+logger = logging.getLogger(__name__)
+
+
+def _record_backup_audit(
+    target_db_path: Path,
+    cfg: Settings,
+    *,
+    action: str,
+    entity_id: str,
+    details: dict[str, Any],
+) -> None:
+    """Best-effort audit record written to target_db_path after backup or restore."""
+    try:
+        from sqlalchemy import inspect as sa_inspect
+        from sqlalchemy.orm import sessionmaker
+        from app.services.audit_service import record_audit_log
+
+        audit_eng = build_engine(f"sqlite:///{target_db_path.as_posix()}", settings=cfg)
+        try:
+            if sa_inspect(audit_eng).has_table("audit_logs"):
+                SL_aud = sessionmaker(bind=audit_eng, autoflush=False, autocommit=False)
+                with SL_aud() as aud_db:
+                    record_audit_log(
+                        aud_db,
+                        user_id=None,
+                        action=action,
+                        entity_type="backup",
+                        entity_id=entity_id,
+                        details=details,
+                    )
+                    aud_db.commit()
+        finally:
+            audit_eng.dispose()
+    except Exception as exc:
+        logger.warning("Failed to record %s audit event on %s: %s", action, target_db_path.name, exc)
 
 ARCHIVE_MAGIC = b"PVXBAK01"
 CHUNK_SIZE = 1024 * 1024  # 1 MiB plaintext per Fernet chunk
@@ -133,15 +171,7 @@ def _get_schema_version(db_path: Path) -> str | None:
 
 
 def _make_store_for_root(storage_root: Path) -> LocalMediaStore:
-    root = storage_root.resolve()
-    return LocalMediaStore(
-        {
-            "reference_face": root / "reference_faces",
-            "detection_evidence": root / "detected_faces",
-            "video": root / "videos",
-            "report": root / "reports",
-        }
-    )
+    return LocalMediaStore(build_storage_kind_dirs(storage_root))
 
 
 def create_backup(
@@ -151,11 +181,24 @@ def create_backup(
     database_url: str | None = None,
     storage_root: Path | None = None,
     backup_dir: Path | None = None,
+    include_videos: bool = False,
+    allow_active: bool = False,
 ) -> dict[str, Any]:
     cfg = settings or get_settings()
     db_path = db_backend.resolve_sqlite_path(database_url or cfg.DATABASE_URL)
     if not db_path.is_file():
         raise BackupError(f"Database file does not exist: {db_path}")
+
+    active_counts = db_backend.count_active_sessions(
+        db_path,
+        ("starting", "running", "reconnecting", "waiting_for_source", "stopping"),
+        ("connecting", "connected", "reconnecting"),
+    ) if hasattr(db_backend, "count_active_sessions") else {"active_processing": 0, "active_streams": 0}
+    has_active = (active_counts["active_processing"] + active_counts["active_streams"]) > 0
+    if has_active and not allow_active:
+        raise BackupError(
+            "Active processing or stream sessions detected; stop sessions or pass --allow-active."
+        )
 
     store = _make_store_for_root(storage_root) if storage_root is not None else build_media_store(cfg)
     dest_root = (backup_dir or cfg.backup_dir_path).resolve()
@@ -194,6 +237,8 @@ def create_backup(
         with tarfile.open(raw_tar, "w") as tf:
             tf.add(snap_db, arcname="publivex.db")
             for kind in VALID_MEDIA_KINDS:
+                if kind == "video" and not include_videos:
+                    continue
                 for key in store.list_keys(kind):
                     src_file = store.dir_for(kind) / key
                     if not src_file.is_file():
@@ -230,6 +275,8 @@ def create_backup(
                 "plaintext_bytes": total_plain_bytes,
                 "file_count": len(files_meta) + 1,
                 "media_counts": media_counts,
+                "include_videos": bool(include_videos),
+                "created_during_active_session": bool(has_active),
                 "biometric_key_fingerprint": key_fingerprint(cfg.BIOMETRIC_ENCRYPTION_KEY),
                 "secrets_key_fingerprint": key_fingerprint(cfg.SECRETS_ENCRYPTION_KEY),
                 "kdf": "scrypt",
@@ -243,6 +290,14 @@ def create_backup(
         except Exception:
             shutil.rmtree(staging_bundle, ignore_errors=True)
             raise
+
+    _record_backup_audit(
+        db_path,
+        cfg,
+        action="backup_created",
+        entity_id=backup_name,
+        details={"file_count": len(files_meta) + 1, "include_videos": bool(include_videos)},
+    )
 
     return {
         **manifest,
@@ -283,10 +338,10 @@ def _extract_and_verify_payload(
     payload_dir.mkdir(parents=True, exist_ok=True)
     with tarfile.open(dec_tar, "r") as tf:
         for member in tf.getmembers():
-            # Reject path escapes cleanly
-            if member.name.startswith("/") or ".." in Path(member.name).parts:
+            # Reject path escapes and links cleanly
+            if member.name.startswith("/") or ".." in Path(member.name).parts or member.issym() or member.islnk():
                 raise BackupError(f"Unsafe tar member path in backup: {member.name}")
-        tf.extractall(payload_dir)
+        tf.extractall(payload_dir, filter="data")
 
     files_manifest_path = payload_dir / "files_manifest.json"
     snap_db = payload_dir / "publivex.db"
@@ -385,6 +440,19 @@ def restore_backup(
         payload_dir: Path = details["payload_dir"]
         snap_db = payload_dir / "publivex.db"
 
+        bak_rev = manifest.get("schema_version")
+        if bak_rev:
+            from alembic.config import Config as _AlembicConfig
+            from alembic.script import ScriptDirectory as _ScriptDirectory
+
+            alembic_cfg = _AlembicConfig(str(BACKEND_DIR / "alembic.ini"))
+            alembic_cfg.set_main_option("script_location", str(BACKEND_DIR / "app" / "database" / "alembic"))
+            known_revs = {rev.revision for rev in _ScriptDirectory.from_config(alembic_cfg).walk_revisions()}
+            if bak_rev not in known_revs:
+                raise BackupError(
+                    f"Backup schema revision {bak_rev!r} is newer or unsupported by this installation."
+                )
+
         expected_bio_fp = key_fingerprint(cfg.BIOMETRIC_ENCRYPTION_KEY)
         expected_sec_fp = key_fingerprint(cfg.SECRETS_ENCRYPTION_KEY)
         if manifest.get("biometric_key_fingerprint") not in (None, "unset") and (
@@ -439,6 +507,15 @@ def restore_backup(
                 os.replace(old_storage_bak, target_storage)
             raise
 
+    # Record restoration audit entry inside restored DB cleanly
+    _record_backup_audit(
+        target_db_path,
+        cfg,
+        action="backup_restored",
+        entity_id=str(manifest["backup_id"]),
+        details={"files_restored": len(details["files_manifest"].get("files", []))},
+    )
+
     return {
         "restored": True,
         "backup_id": manifest["backup_id"],
@@ -475,13 +552,15 @@ def prune_backups(
     *,
     keep_count: int | None = None,
     settings: Settings | None = None,
+    execute: bool = True,
 ) -> dict[str, Any]:
     cfg = settings or get_settings()
     keep = max(1, int(cfg.BACKUP_RETENTION_COUNT if keep_count is None else keep_count))
     items = list_backups(backup_dir, settings=cfg)
     removed: list[str] = []
     for old in items[keep:]:
-        p = Path(old["backup_path"])
-        shutil.rmtree(p, ignore_errors=True)
+        if execute:
+            p = Path(old["backup_path"])
+            shutil.rmtree(p, ignore_errors=True)
         removed.append(str(old["backup_id"]))
-    return {"kept": min(len(items), keep), "pruned": removed}
+    return {"kept": min(len(items), keep), "pruned": removed, "dry_run": not execute}

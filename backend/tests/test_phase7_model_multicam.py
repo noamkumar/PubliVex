@@ -194,7 +194,7 @@ def test_synthetic_multicam_real_buffalo_l_e2e_tracking_and_timeline(app_ctx, tm
                         {
                             "from": g.get("from_camera_code"),
                             "to": g.get("to_camera_code"),
-                            "seconds": g.get("gap_seconds"),
+                            "seconds": g.get("duration_seconds"),
                             "note": g.get("note"),
                         }
                         for g in tl_post["gaps"]

@@ -1,0 +1,74 @@
+{
+  "NotoSans-Bold.ttf": {
+    "bytes": 631484,
+    "sha256": "1df075a380fc7cb898acf64c1f7b3b4dd780de3caa860178bf929de35817a913",
+    "license": "OFL-1.1",
+    "copyright": "Copyright 2022 The Noto Project Authors (https://github.com/notofonts/latin-greek-cyrillic)",
+    "license_url": "https://scripts.sil.org/OFL",
+    "url": "https://raw.githubusercontent.com/notofonts/notofonts.github.io/main/fonts/NotoSans/hinted/ttf/NotoSans-Bold.ttf"
+  },
+  "NotoSans-Regular.ttf": {
+    "bytes": 621572,
+    "sha256": "478c558ea716033cd60c03438f628dfa75694dcf6b5f6d505a2f05fd2b4f3823",
+    "license": "OFL-1.1",
+    "copyright": "Copyright 2022 The Noto Project Authors (https://github.com/notofonts/latin-greek-cyrillic)",
+    "license_url": "https://scripts.sil.org/OFL",
+    "url": "https://raw.githubusercontent.com/notofonts/notofonts.github.io/main/fonts/NotoSans/hinted/ttf/NotoSans-Regular.ttf"
+  },
+  "NotoSansDevanagari-Bold.ttf": {
+    "bytes": 250176,
+    "sha256": "6a09c8d797cfc803d32cdc731e809424d74cbaff59f503de34ade421a08e5bc2",
+    "license": "OFL-1.1",
+    "copyright": "Copyright 2022 The Noto Project Authors (https://github.com/notofonts/devanagari)",
+    "license_url": "https://scripts.sil.org/OFL",
+    "url": "https://raw.githubusercontent.com/notofonts/notofonts.github.io/main/fonts/NotoSansDevanagari/hinted/ttf/NotoSansDevanagari-Bold.ttf"
+  },
+  "NotoSansDevanagari-Regular.ttf": {
+    "bytes": 243520,
+    "sha256": "4e3c66638958c3e2ab5d37f47a8deb89fffeb7be9985c665a519bbc7ba762313",
+    "license": "OFL-1.1",
+    "copyright": "Copyright 2022 The Noto Project Authors (https://github.com/notofonts/devanagari)",
+    "license_url": "https://scripts.sil.org/OFL",
+    "url": "https://raw.githubusercontent.com/notofonts/notofonts.github.io/main/fonts/NotoSansDevanagari/hinted/ttf/NotoSansDevanagari-Regular.ttf"
+  },
+  "NotoSansTelugu-Bold.ttf": {
+    "bytes": 243412,
+    "sha256": "ec98c4f82abfe52ebe00be298d39c469deb86cf027929987759ba1eab361fbb4",
+    "license": "OFL-1.1",
+    "copyright": "Copyright 2022 The Noto Project Authors (https://github.com/notofonts/telugu)",
+    "license_url": "https://scripts.sil.org/OFL",
+    "url": "https://raw.githubusercontent.com/notofonts/notofonts.github.io/main/fonts/NotoSansTelugu/hinted/ttf/NotoSansTelugu-Bold.ttf"
+  },
+  "NotoSansTelugu-Regular.ttf": {
+    "bytes": 235176,
+    "sha256": "b274780b69d1d23fe84b55e809a152cb2ac5306d33864b1f87622f6971871aae",
+    "license": "OFL-1.1",
+    "copyright": "Copyright 2022 The Noto Project Authors (https://github.com/notofonts/telugu)",
+    "license_url": "https://scripts.sil.org/OFL",
+    "url": "https://raw.githubusercontent.com/notofonts/notofonts.github.io/main/fonts/NotoSansTelugu/hinted/ttf/NotoSansTelugu-Regular.ttf"
+  },
+  "OFL-NotoSans.txt": {
+    "bytes": 4396,
+    "sha256": "cee9892f9f0cc8fe882c9e9537ee6a89621d86ee7ceaf70b02e2b2b1c25c061a",
+    "license": "OFL-1.1",
+    "copyright": "Copyright 2022 The Noto Project Authors (https://github.com/notofonts/latin-greek-cyrillic)",
+    "license_url": "https://scripts.sil.org/OFL",
+    "url": "https://raw.githubusercontent.com/notofonts/latin-greek-cyrillic/main/OFL.txt"
+  },
+  "OFL-NotoSansDevanagari.txt": {
+    "bytes": 4386,
+    "sha256": "a216f6f8d85c7228093e0ee5e258d9d377e6671f68acb4db1930b29583d0f331",
+    "license": "OFL-1.1",
+    "copyright": "Copyright 2022 The Noto Project Authors (https://github.com/notofonts/devanagari)",
+    "license_url": "https://scripts.sil.org/OFL",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/notosansdevanagari/OFL.txt"
+  },
+  "OFL-NotoSansTelugu.txt": {
+    "bytes": 4382,
+    "sha256": "481c72a8f1b4f645a7e6b10326be41b2da2c15cb470ff48a07fab773eed00102",
+    "license": "OFL-1.1",
+    "copyright": "Copyright 2022 The Noto Project Authors (https://github.com/notofonts/telugu)",
+    "license_url": "https://scripts.sil.org/OFL",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/notosanstelugu/OFL.txt"
+  }
+}

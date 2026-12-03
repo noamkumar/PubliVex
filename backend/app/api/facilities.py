@@ -3,7 +3,8 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, Response, status
 from sqlalchemy.orm import Session
 
-from app.auth.security import get_current_user, require_admin
+from app.auth.access import CameraScope, get_camera_scope
+from app.auth.security import require_admin
 from app.database.session import get_db
 from app.models.user import User
 from app.schemas.facility import FacilityCreate, FacilityOut, FacilityUpdate, LocationCreate, LocationNode, LocationUpdate
@@ -14,10 +15,10 @@ router = APIRouter(prefix="/api", tags=["facilities"])
 
 @router.get("/facilities", response_model=list[FacilityOut])
 def get_facilities(
-    _user: User = Depends(get_current_user),
+    scope: CameraScope = Depends(get_camera_scope),
     db: Session = Depends(get_db),
 ) -> list[FacilityOut]:
-    return facility_service.list_facilities(db)
+    return facility_service.list_facilities(db, scope=scope)
 
 
 @router.post("/facilities", response_model=FacilityOut, status_code=status.HTTP_201_CREATED)

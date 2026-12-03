@@ -1,20 +1,21 @@
 from __future__ import annotations
 
 import logging
-from multiprocessing.connection import Connection
 import os
+import pickle
+import queue
+import struct
 import sys
+import threading
 from pathlib import Path
 from typing import Any
 
-# Ensure repo root is on sys.path under Windows spawn
+# Ensure repo root is on sys.path under Windows spawn / subprocess launch
 _REPO_ROOT = str(Path(__file__).resolve().parents[1])
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
-from camera_engine.cctv.live import run_cctv_live_ingestion
 from camera_engine.frame_processor import configure_silent_opencv, scrub_sensitive_text
-from camera_engine.recorded.reader import run_recorded_ingestion
 
 
 def _silence_child_stdio_and_logging() -> None:
@@ -37,9 +38,11 @@ def _silence_child_stdio_and_logging() -> None:
     configure_silent_opencv()
 
 
-def ingest_worker_main(conn: Connection) -> None:
+def ingest_worker_main(conn: Any) -> None:
     """Spawned child worker entrypoint receiving source config via pipe (never argv/env)."""
     _silence_child_stdio_and_logging()
+    from camera_engine.cctv.live import run_cctv_live_ingestion
+    from camera_engine.recorded.reader import run_recorded_ingestion
 
     try:
         req = conn.recv()
@@ -187,3 +190,110 @@ def ingest_worker_main(conn: Connection) -> None:
             conn.close()
         except Exception:
             pass
+
+
+_EOF_SENTINEL = object()
+
+
+def _read_exact(stream: Any, n: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = stream.read(n - len(buf))
+        if not chunk:
+            raise EOFError("IPC pipe closed")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+class _StdioPipeConnection:
+    """Binary-safe length-prefixed pickle Connection over duplicated stdin/stdout descriptors."""
+
+    def __init__(self, in_fd: int, out_fd: int) -> None:
+        if os.name == "nt":
+            import msvcrt
+
+            msvcrt.setmode(in_fd, os.O_BINARY)
+            msvcrt.setmode(out_fd, os.O_BINARY)
+        self._rx = os.fdopen(in_fd, "rb", buffering=0)
+        self._tx = os.fdopen(out_fd, "wb", buffering=0)
+        self._tx_lock = threading.Lock()
+        self._rx_queue: queue.Queue[Any] = queue.Queue()
+        self._closed = False
+        self._reader = threading.Thread(target=self._read_loop, name="ingest-ipc-rx", daemon=True)
+        self._reader.start()
+
+    def _read_loop(self) -> None:
+        try:
+            while not self._closed:
+                hdr = _read_exact(self._rx, 4)
+                (size,) = struct.unpack(">I", hdr)
+                raw = _read_exact(self._rx, size)
+                obj = pickle.loads(raw)
+                self._rx_queue.put(obj)
+        except Exception:
+            self._rx_queue.put(_EOF_SENTINEL)
+
+    def poll(self, timeout: float = 0.0) -> bool:
+        if not self._rx_queue.empty():
+            return True
+        if timeout <= 0.0:
+            return False
+        try:
+            item = self._rx_queue.get(timeout=float(timeout))
+        except queue.Empty:
+            return False
+        self._rx_queue.put(item)
+        return True
+
+    def recv(self) -> Any:
+        item = self._rx_queue.get()
+        if item is _EOF_SENTINEL:
+            self._rx_queue.put(_EOF_SENTINEL)
+            raise EOFError("Parent IPC pipe closed")
+        return item
+
+    def send(self, payload: Any) -> None:
+        data = pickle.dumps(payload, protocol=pickle.HIGHEST_PROTOCOL)
+        frame = struct.pack(">I", len(data)) + data
+        with self._tx_lock:
+            self._tx.write(frame)
+            self._tx.flush()
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        for stream in (self._rx, self._tx):
+            try:
+                stream.close()
+            except Exception:
+                pass
+
+
+def main() -> None:
+    if "--stdio-ipc" not in sys.argv:
+        raise SystemExit("camera_engine.ingest_worker must be invoked by StreamManager with --stdio-ipc")
+    for _stream in (sys.stdout, sys.stderr):
+        try:
+            _stream.flush()
+        except Exception:
+            pass
+    in_fd = os.dup(0)
+    out_fd = os.dup(1)
+    try:
+        devnull_fd = os.open(os.devnull, os.O_RDWR)
+        try:
+            os.dup2(devnull_fd, 0)
+            os.dup2(devnull_fd, 1)
+            os.dup2(devnull_fd, 2)
+        finally:
+            if devnull_fd > 2:
+                os.close(devnull_fd)
+    except Exception:
+        pass
+    conn = _StdioPipeConnection(in_fd, out_fd)
+    ingest_worker_main(conn)
+
+
+if __name__ == "__main__":
+    main()

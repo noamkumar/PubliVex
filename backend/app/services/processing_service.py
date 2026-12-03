@@ -240,6 +240,16 @@ async def start_processing(
     if not cam.is_enabled:
         raise AppError(409, "CAMERA_DISABLED", "Camera is disabled. Enable it before starting processing.")
 
+    from app.services import authorization_service
+
+    authorization_service.check_facility_authorization_for_camera(
+        db,
+        camera_id=cam.id,
+        actor=actor,
+        settings=settings,
+        gate_name="processing_start",
+    )
+
     vs = cam.video_source
     sample_fps = float(
         payload.sample_fps
@@ -749,11 +759,18 @@ def get_all_processing_status(
     *,
     settings: Settings,
     runtime: Any,
+    scope: Any = None,
 ) -> dict[str, Any]:
-    cams = list(db.scalars(select(Camera).order_by(Camera.id.asc())).all())
+    stmt = select(Camera).order_by(Camera.id.asc())
+    if scope is not None:
+        stmt = scope.filter(stmt, Camera.id)
+    cams = list(db.scalars(stmt).all())
     items = []
+    active_scoped_count = 0
     for cam in cams:
         live = dict(runtime.stream_manager.get_camera_processing_summary(cam.id))
+        if live.get("state") in ACTIVE_PROCESSING_STATUSES:
+            active_scoped_count += 1
         analysis_sum = _live_analysis_for_camera(runtime, cam.id)
         live["analysis"] = analysis_sum
         latest_row = db.scalar(
@@ -786,7 +803,7 @@ def get_all_processing_status(
             }
         )
     return {
-        "active_count": runtime.stream_manager.active_count(),
+        "active_count": active_scoped_count if scope is not None and not scope.is_all else runtime.stream_manager.active_count(),
         "max_concurrent": settings.MAX_CONCURRENT_PROCESSING,
         "coverage_warn": settings.COVERAGE_WARN,
         "cameras": items,
@@ -798,13 +815,14 @@ def get_processing_session(
     *,
     session_id: str,
     runtime: Any,
+    scope: Any = None,
 ) -> ProcessingSessionOut:
     row = db.scalar(
         select(ProcessingSession)
         .options(joinedload(ProcessingSession.camera), joinedload(ProcessingSession.user))
         .where(ProcessingSession.id == session_id)
     )
-    if row is None:
+    if row is None or (scope is not None and not scope.allows(row.camera_id)):
         raise AppError(404, "SESSION_NOT_FOUND", "Processing session not found.")
     live = runtime.stream_manager.get_camera_processing_summary(row.camera_id)
     matched_live = live if (live and live.get("session_id") == row.id) else None
@@ -881,6 +899,7 @@ def list_processing_sessions(
     active_only: bool = False,
     limit: int = 50,
     runtime: Any = None,
+    scope: Any = None,
 ) -> list[ProcessingSessionOut]:
     stmt = (
         select(ProcessingSession)
@@ -888,6 +907,8 @@ def list_processing_sessions(
         .order_by(ProcessingSession.started_at.desc())
         .limit(max(1, min(200, limit)))
     )
+    if scope is not None:
+        stmt = scope.filter(stmt, ProcessingSession.camera_id)
     if camera_id is not None:
         stmt = stmt.where(ProcessingSession.camera_id == camera_id)
     if active_only:
@@ -1025,6 +1046,19 @@ def persist_ingest_event_sync(
                         "error_message": row.error_message,
                     },
                 )
+                if event.reason == "authorization_ended":
+                    record_audit_log(
+                        db,
+                        user_id=row.started_by,
+                        action="SESSION_STOPPED_AUTHORIZATION_ENDED",
+                        entity_type="authorization_record",
+                        entity_id=str(event.camera_id),
+                        details={
+                            "session_id": row.id,
+                            "camera_id": event.camera_id,
+                            "reason": "authorization_ended",
+                        },
+                    )
                 if row.analysis_enabled:
                     record_audit_log(
                         db,
@@ -1081,14 +1115,20 @@ def reconcile_stale_processing_sync(db: Session, *, reason: str = "server_restar
 def find_processing_revocations_sync(
     session_factory: sessionmaker[Session],
     active_sessions: list[tuple[int, str, int]],
+    *,
+    settings: Settings | None = None,
 ) -> list[tuple[int, str, str]]:
-    """Return list of (camera_id, session_id, reason) whose user/camera/assignment is no longer valid."""
+    """Return list of (camera_id, session_id, reason) whose user/camera/assignment/authorization is no longer valid."""
     if not active_sessions:
         return []
+    from app.services import authorization_service
+
     revocations: list[tuple[int, str, str]] = []
     with session_factory() as db:
         for cam_id, session_id, user_id in active_sessions:
-            cam = db.scalar(select(Camera).where(Camera.id == cam_id))
+            cam = db.scalar(
+                select(Camera).options(joinedload(Camera.location)).where(Camera.id == cam_id)
+            )
             if cam is None:
                 revocations.append((cam_id, session_id, "camera_deleted"))
                 continue
@@ -1099,6 +1139,16 @@ def find_processing_revocations_sync(
             if usr is None or not usr.is_active:
                 revocations.append((cam_id, session_id, "user_deactivated"))
                 continue
+            if settings is not None and settings.is_operational:
+                fac_id = cam.location.facility_id if cam.location is not None else None
+                active_auth = (
+                    authorization_service.get_active_authorization_for_facility(db, int(fac_id))
+                    if fac_id is not None
+                    else None
+                )
+                if active_auth is None:
+                    revocations.append((cam_id, session_id, "authorization_ended"))
+                    continue
             if usr.role != "admin" and cam.source_type == "MOBILE":
                 assigned = db.scalar(
                     select(CameraAssignment).where(

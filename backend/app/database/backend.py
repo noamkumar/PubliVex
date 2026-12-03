@@ -5,10 +5,12 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable, TypeVar
 
-from sqlalchemy import Engine, func
+from alembic.config import Config
+from alembic.script import ScriptDirectory
+from sqlalchemy import Engine, func, inspect as sa_inspect, text
 from sqlalchemy.orm import Session
 
-from app.config import Settings, get_settings
+from app.config import BACKEND_DIR, Settings, get_settings
 from app.database import sqlite_support
 
 _T = TypeVar("_T")
@@ -120,7 +122,7 @@ def pre_migration_backup(db_path: Path, backup_dir: Path) -> Path:
     return sqlite_support.sqlite_pre_migration_backup(db_path, backup_dir)
 
 
-def checkpoint(db_path: Path, *, busy_timeout_ms: int = 5000, analyze: bool = False) -> dict[str, Any]:
+def checkpoint(db_path: Path, *, busy_timeout_ms: int = 10000, analyze: bool = False) -> dict[str, Any]:
     return sqlite_support.sqlite_maintenance(
         db_path,
         busy_timeout_ms=busy_timeout_ms,
@@ -129,7 +131,7 @@ def checkpoint(db_path: Path, *, busy_timeout_ms: int = 5000, analyze: bool = Fa
     )
 
 
-def vacuum(db_path: Path, *, busy_timeout_ms: int = 5000, analyze: bool = True) -> dict[str, Any]:
+def vacuum(db_path: Path, *, busy_timeout_ms: int = 10000, analyze: bool = True) -> dict[str, Any]:
     return sqlite_support.sqlite_maintenance(
         db_path,
         busy_timeout_ms=busy_timeout_ms,
@@ -141,7 +143,7 @@ def vacuum(db_path: Path, *, busy_timeout_ms: int = 5000, analyze: bool = True) 
 def run_compaction_maintenance(
     db_path: Path,
     *,
-    busy_timeout_ms: int = 5000,
+    busy_timeout_ms: int = 10000,
     compact: bool = True,
     analyze: bool = True,
 ) -> dict[str, Any]:
@@ -188,7 +190,11 @@ def get_runtime_metrics(db: Session, *, settings: Settings) -> dict[str, Any]:
     return {
         "journal_mode": "external",
         "synchronous": "N/A",
+        "synchronous_raw": None,
         "busy_timeout_ms": 0,
+        "secure_delete": None,
+        "foreign_keys": None,
+        "pragmas": {},
         "size_bytes": 0,
         "wal_bytes": 0,
         "page_count": 0,
@@ -204,6 +210,20 @@ def read_snapshot_schema_version(db_path: Path) -> str | None:
 
 def read_snapshot_canaries(db_path: Path) -> dict[str, Any]:
     return sqlite_support.sqlite_read_canary_records(db_path)
+
+
+def count_active_sessions(
+    db_path: Path,
+    active_proc_statuses: tuple[str, ...],
+    active_stream_statuses: tuple[str, ...],
+) -> dict[str, int]:
+    if not sqlite_support.is_sqlite_url(f"sqlite:///{db_path.as_posix()}"):
+        return {"active_processing": 0, "active_streams": 0}
+    return sqlite_support.sqlite_count_active_sessions(
+        db_path,
+        active_proc_statuses,
+        active_stream_statuses,
+    )
 
 
 def check_upgrade_preconditions(
@@ -269,3 +289,76 @@ def verify_erasure_raw_bytes(
         url_str=url_str,
         needles=needles,
     )
+
+
+def get_code_alembic_head() -> tuple[str, list[str]]:
+    """Return (head_revision, all_ancestors_newest_first) from local Alembic scripts."""
+    cfg = Config(str(BACKEND_DIR / "alembic.ini"))
+    cfg.set_main_option("script_location", str(BACKEND_DIR / "app" / "database" / "alembic"))
+    script = ScriptDirectory.from_config(cfg)
+    head = script.get_current_head()
+    revs = [r.revision for r in script.walk_revisions(base="base", head=head)] if head else []
+    return str(head or ""), revs
+
+
+def check_database_revision_up_to_date(engine: Engine) -> tuple[bool, str | None, str]:
+    """Check whether database Alembic revision matches code head."""
+    head, ancestors = get_code_alembic_head()
+    insp = sa_inspect(engine)
+    if not insp.has_table("alembic_version"):
+        return True, None, head
+    with engine.connect() as conn:
+        row = conn.execute(text("SELECT version_num FROM alembic_version LIMIT 1")).fetchone()
+    db_rev = str(row[0]) if row and row[0] else None
+    if not db_rev or (head and db_rev != head and db_rev in ancestors) or (head and db_rev != head):
+        return False, db_rev, head
+    return True, db_rev, head
+
+
+def inspect_schema_indexes(db: Session) -> dict[str, dict[str, Any]]:
+    if sqlite_support.is_sqlite_session(db):
+        return sqlite_support.sqlite_inspect_schema_indexes(db)
+    bind = db.get_bind()
+    insp = sa_inspect(bind)
+    out: dict[str, dict[str, Any]] = {}
+    for tbl in sorted(insp.get_table_names()):
+        named_idx = {}
+        uniq_sigs: set[str] = set()
+        for ix in insp.get_indexes(tbl):
+            nm = ix.get("name")
+            cols = list(ix.get("column_names") or [])
+            if nm:
+                named_idx[nm] = {
+                    "name": nm,
+                    "unique": bool(ix.get("unique")),
+                    "columns": cols,
+                }
+            if ix.get("unique") and cols:
+                uniq_sigs.add(f"cols:{','.join(str(c) for c in cols)}")
+        for uq in insp.get_unique_constraints(tbl):
+            cols = list(uq.get("column_names") or [])
+            if cols:
+                uniq_sigs.add(f"cols:{','.join(str(c) for c in cols)}")
+        out[tbl] = {"named_indexes": named_idx, "unique_signatures": uniq_sigs, "all_indexes": list(named_idx.values())}
+    return out
+
+
+def check_required_indexes(
+    db: Session,
+    expected_indexes_by_table: dict[str, set[str]],
+    expected_uniques_by_table: dict[str, set[str]],
+) -> list[str]:
+    if sqlite_support.is_sqlite_session(db):
+        return sqlite_support.sqlite_check_required_indexes(
+            db,
+            expected_indexes_by_table,
+            expected_uniques_by_table,
+        )
+    info = inspect_schema_indexes(db)
+    missing: list[str] = []
+    for tbl, reqs in sorted(expected_indexes_by_table.items()):
+        if tbl in info:
+            present = set(info[tbl]["named_indexes"].keys())
+            for nm in sorted(reqs - present):
+                missing.append(f"{tbl}.{nm}")
+    return missing

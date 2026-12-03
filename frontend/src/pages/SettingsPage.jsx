@@ -1,40 +1,32 @@
 import { useCallback, useState } from 'react'
-import { AlertTriangle, BarChart3, Cpu, Pencil, Power, Save, Sliders, UserPlus, Users } from 'lucide-react'
-import { ConfirmModal } from '../components/ConfirmModal'
+import { AlertTriangle, BarChart3, Cpu, Save, Sliders, Users } from 'lucide-react'
+import {
+  AuditLogViewerPanel,
+  AuthorizationRecordsPanel,
+  SecurityStatusPanel,
+  UsersManagementPanel,
+} from '../components/AdminManagementPanels'
 import { DataStoragePanel } from '../components/DataStoragePanel'
 import { DataTable } from '../components/DataTable'
-import { DemoBadge } from '../components/DemoBadge'
 import { ErrorState } from '../components/ErrorState'
 import { FormField } from '../components/FormField'
 import { LoadingSpinner } from '../components/LoadingSpinner'
 import { StatusBadge } from '../components/StatusBadge'
 import { useAsyncData } from '../hooks/useAsyncData'
-import { useAuth } from '../hooks/useAuth'
 import { useToast } from '../hooks/useToast'
 import {
   getAdminStorageSummary,
-  getAuditLogs,
   getBackupInventory,
   getDetectionReviewStats,
   getIntegrityStatus,
   getMatchingSettings,
   getRetentionOverview,
-  getSettings,
   getSystemHealth,
-  saveUser,
-  setUserActive,
+  getUsers,
   updateMatchingSettings,
   warmupEngine,
 } from '../services/api'
 import { formatDateTime } from '../utils/formatters'
-import { validateDemoUserForm } from '../utils/validators'
-
-const EMPTY_USER_FORM = {
-  username: '',
-  displayName: '',
-  role: 'operator',
-  password: '',
-}
 
 function validateMatchingSettingsForm(form) {
   const errs = {}
@@ -66,13 +58,11 @@ function validateMatchingSettingsForm(form) {
 }
 
 export function SettingsPage() {
-  const { user: currentUser } = useAuth()
   const { addToast } = useToast()
 
   const fetcher = useCallback(async () => {
     const [
-      demoSettingsRes,
-      auditLogs,
+      users,
       health,
       matchingRes,
       reviewStats,
@@ -81,8 +71,7 @@ export function SettingsPage() {
       integrityStatus,
       backupInventory,
     ] = await Promise.all([
-      getSettings(),
-      getAuditLogs(),
+      getUsers().catch(() => []),
       getSystemHealth(),
       getMatchingSettings(),
       getDetectionReviewStats().catch(() => null),
@@ -92,8 +81,7 @@ export function SettingsPage() {
       getBackupInventory().catch(() => null),
     ])
     return {
-      ...demoSettingsRes,
-      auditLogs,
+      users: Array.isArray(users) ? users : [],
       health,
       matchingRes,
       reviewStats,
@@ -105,6 +93,7 @@ export function SettingsPage() {
   }, [])
 
   const { data, loading, error, reload } = useAsyncData(fetcher)
+  const [activeTab, setActiveTab] = useState('overview')
   const [warmingEngine, setWarmingEngine] = useState(false)
   const [warmupError, setWarmupError] = useState('')
 
@@ -113,15 +102,7 @@ export function SettingsPage() {
   const [savingMatching, setSavingMatching] = useState(false)
   const [matchingSaveError, setMatchingSaveError] = useState('')
 
-  const [editingUserId, setEditingUserId] = useState(null)
-  const [userForm, setUserForm] = useState(EMPTY_USER_FORM)
-  const [userTouched, setUserTouched] = useState({})
-  const [savingUser, setSavingUser] = useState(false)
-
-  const [confirmUser, setConfirmUser] = useState(null)
-  const [togglingUser, setTogglingUser] = useState(false)
-
-  if (loading && !data) return <LoadingSpinner label="Loading admin settings and audit log..." />
+  if (loading && !data) return <LoadingSpinner label="Loading admin settings and model status..." />
   if (error) return <ErrorState message={error} onRetry={reload} />
 
   const liveMatching = data?.matchingRes?.settings || {}
@@ -136,14 +117,10 @@ export function SettingsPage() {
   }
 
   const users = data?.users || []
-  const auditLogs = data?.auditLogs || []
   const reviewStats = data?.reviewStats || null
 
   const matchingErrors = validateMatchingSettingsForm(matchingForm)
   const isMatchingValid = Object.keys(matchingErrors).length === 0
-
-  const userErrors = validateDemoUserForm(userForm, users, editingUserId)
-  const isUserValid = Object.keys(userErrors).length === 0
 
   const handleSaveMatching = async (e) => {
     e.preventDefault()
@@ -170,6 +147,7 @@ export function SettingsPage() {
       })
       addToast('Saved face matching settings (takes effect for new frames only).', 'success')
       setMatchingDraft(null)
+      window.dispatchEvent(new CustomEvent('publivex:calibration-updated'))
       await reload()
     } catch (err) {
       const msg = err?.message || 'Failed to save matching settings.'
@@ -177,42 +155,6 @@ export function SettingsPage() {
       addToast(msg, 'error')
     } finally {
       setSavingMatching(false)
-    }
-  }
-
-  const handleSaveUser = async (e) => {
-    e.preventDefault()
-    setUserTouched({ username: true, displayName: true, role: true, password: true })
-    if (!isUserValid) return
-
-    setSavingUser(true)
-    try {
-      const saved = await saveUser(userForm, editingUserId, currentUser?.username || 'admin')
-      addToast(`${editingUserId ? 'Updated' : 'Created'} demo user "${saved.username}".`, 'success')
-      setEditingUserId(null)
-      setUserForm(EMPTY_USER_FORM)
-      setUserTouched({})
-      await reload()
-    } catch (err) {
-      addToast(err?.message || 'Failed to save demo user.', 'error')
-    } finally {
-      setSavingUser(false)
-    }
-  }
-
-  const handleConfirmUserToggle = async () => {
-    if (!confirmUser) return
-    setTogglingUser(true)
-    try {
-      const nextActive = !confirmUser.active
-      await setUserActive(confirmUser.id, nextActive, currentUser?.username || 'admin')
-      addToast(`${nextActive ? 'Reactivated' : 'Deactivated'} user "${confirmUser.username}".`, 'success')
-      setConfirmUser(null)
-      await reload()
-    } catch (err) {
-      addToast(err?.message || 'Failed to update user status.', 'error')
-    } finally {
-      setTogglingUser(false)
     }
   }
 
@@ -243,8 +185,9 @@ export function SettingsPage() {
       render: (row) => <span className="font-mono font-semibold text-slate-900">{row.username}</span>,
     },
     {
-      key: 'displayName',
+      key: 'display_name',
       header: 'Display Name',
+      render: (row) => <span>{row.display_name || row.displayName || row.username}</span>,
     },
     {
       key: 'role',
@@ -252,75 +195,48 @@ export function SettingsPage() {
       render: (row) => <span className="uppercase text-xs font-bold text-slate-700">{row.role}</span>,
     },
     {
-      key: 'active',
+      key: 'is_active',
       header: 'Status',
-      render: (row) => <StatusBadge status={row.active ? 'active' : 'inactive'} />,
-    },
-    {
-      key: 'actions',
-      header: 'Actions',
       render: (row) => (
-        <div className="flex items-center gap-1.5">
-          <button
-            type="button"
-            onClick={() => {
-              setEditingUserId(row.id)
-              setUserForm({
-                username: row.username,
-                displayName: row.displayName,
-                role: row.role,
-                password: '',
-              })
-              setUserTouched({})
-            }}
-            className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
-          >
-            <Pencil className="h-3.5 w-3.5" />
-            Edit
-          </button>
-          <button
-            type="button"
-            onClick={() => setConfirmUser(row)}
-            className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
-          >
-            <Power className="h-3.5 w-3.5" />
-            {row.active ? 'Deactivate' : 'Reactivate'}
-          </button>
-        </div>
+        <StatusBadge status={(row.is_active ?? row.active ?? true) ? 'active' : 'inactive'} />
       ),
-    },
-  ]
-
-  const auditColumns = [
-    {
-      key: 'timestamp',
-      header: 'Timestamp',
-      render: (row) => <span className="text-xs text-slate-600">{formatDateTime(row.timestamp)}</span>,
-    },
-    {
-      key: 'actor',
-      header: 'Actor',
-      render: (row) => <span className="font-mono text-xs font-semibold">{row.actor}</span>,
-    },
-    {
-      key: 'action',
-      header: 'Action',
-      render: (row) => <span className="rounded bg-slate-100 px-2 py-0.5 font-mono text-xs">{row.action}</span>,
-    },
-    {
-      key: 'target',
-      header: 'Target',
-      render: (row) => <span className="text-xs font-medium text-slate-800">{row.target}</span>,
-    },
-    {
-      key: 'details',
-      header: 'Details',
-      render: (row) => <span className="text-xs text-slate-600">{row.details}</span>,
     },
   ]
 
   return (
     <div className="space-y-6">
+      <div role="tablist" aria-label="Settings sections" className="flex flex-wrap gap-2 border-b border-slate-200 pb-3">
+        {[
+          { id: 'overview', label: 'Matching, Engine & Storage' },
+          { id: 'users', label: 'Users & Permissions' },
+          { id: 'authorization', label: 'Authorization Records' },
+          { id: 'audit', label: 'Audit Log' },
+          { id: 'security', label: 'Security Check' },
+        ].map((tab) => (
+          <button
+            key={tab.id}
+            type="button"
+            role="tab"
+            aria-selected={activeTab === tab.id}
+            onClick={() => setActiveTab(tab.id)}
+            className={`rounded-lg px-3.5 py-1.5 text-xs sm:text-sm font-semibold transition-colors ${
+              activeTab === tab.id
+                ? 'bg-sky-600 text-white'
+                : 'border border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
+            }`}
+          >
+            {tab.label}
+          </button>
+        ))}
+      </div>
+
+      {activeTab === 'users' && <UsersManagementPanel onReload={reload} />}
+      {activeTab === 'authorization' && <AuthorizationRecordsPanel />}
+      {activeTab === 'audit' && <AuditLogViewerPanel />}
+      {activeTab === 'security' && <SecurityStatusPanel />}
+
+      {activeTab === 'overview' && (
+        <div className="space-y-6">
       {/* Real Matching Policy & Model Status Row */}
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
         <form
@@ -656,136 +572,31 @@ export function SettingsPage() {
         onReload={reload}
       />
 
-      {/* Demo Users Management */}
-      <section className="space-y-4">
-        <div className="flex items-center justify-between">
-          <h2 className="text-base font-semibold text-slate-900 flex items-center gap-2">
-            <Users className="h-4 w-4 text-sky-600" />
-            Demo Users
-          </h2>
-          <DemoBadge />
-        </div>
-
-        <DataTable columns={userColumns} data={users} keyField="id" />
-
-        <form onSubmit={handleSaveUser} noValidate className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm space-y-4">
-          <div className="flex items-center justify-between border-b border-slate-100 pb-3">
-            <h3 className="text-sm font-semibold text-slate-900 flex items-center gap-2">
-              <UserPlus className="h-4 w-4 text-sky-600" />
-              {editingUserId ? 'Edit Demo User' : 'Add Demo User'}
-            </h3>
-            {editingUserId && (
-              <button
-                type="button"
-                onClick={() => {
-                  setEditingUserId(null)
-                  setUserForm(EMPTY_USER_FORM)
-                  setUserTouched({})
-                }}
-                className="text-xs font-medium text-sky-700 hover:underline"
-              >
-                Cancel Edit
-              </button>
-            )}
-          </div>
-
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
-            <FormField id="user-username" label="Username" required error={userTouched.username ? userErrors.username : ''}>
-              <input
-                id="user-username"
-                type="text"
-                value={userForm.username}
-                onChange={(e) => setUserForm((prev) => ({ ...prev, username: e.target.value }))}
-                onBlur={() => setUserTouched((prev) => ({ ...prev, username: true }))}
-                placeholder="operator_2"
-                className="rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-sky-500 focus:outline-none"
-              />
-            </FormField>
-
-            <FormField
-              id="user-display-name"
-              label="Display Name"
-              required
-              error={userTouched.displayName ? userErrors.displayName : ''}
-            >
-              <input
-                id="user-display-name"
-                type="text"
-                value={userForm.displayName}
-                onChange={(e) => setUserForm((prev) => ({ ...prev, displayName: e.target.value }))}
-                onBlur={() => setUserTouched((prev) => ({ ...prev, displayName: true }))}
-                placeholder="Day Shift Operator"
-                className="rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-sky-500 focus:outline-none"
-              />
-            </FormField>
-
-            <FormField id="user-role" label="Role" required error={userTouched.role ? userErrors.role : ''}>
-              <select
-                id="user-role"
-                value={userForm.role}
-                onChange={(e) => setUserForm((prev) => ({ ...prev, role: e.target.value }))}
-                className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus:border-sky-500 focus:outline-none"
-              >
-                <option value="operator">operator</option>
-                <option value="admin">admin</option>
-              </select>
-            </FormField>
-
-            <FormField
-              id="user-password"
-              label={editingUserId ? 'New Password (optional)' : 'Demo Password'}
-              required={!editingUserId}
-              error={userTouched.password ? userErrors.password : ''}
-            >
-              <input
-                id="user-password"
-                type="password"
-                autoComplete="new-password"
-                value={userForm.password}
-                onChange={(e) => setUserForm((prev) => ({ ...prev, password: e.target.value }))}
-                onBlur={() => setUserTouched((prev) => ({ ...prev, password: true }))}
-                placeholder="Min 6 characters"
-                className="rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-sky-500 focus:outline-none"
-              />
-            </FormField>
-          </div>
-
-          <button
-            type="submit"
-            disabled={!isUserValid || savingUser}
-            className="rounded-lg bg-sky-600 px-4 py-2 text-sm font-semibold text-white hover:bg-sky-700 disabled:opacity-50"
-          >
-            {savingUser ? 'Saving...' : editingUserId ? 'Update Demo User' : 'Add Demo User'}
-          </button>
-        </form>
-      </section>
-
-      {/* Audit Log Table */}
-      <section className="space-y-3">
-        <div className="flex items-center justify-between">
+      {/* Authorized Staff Accounts (SQLite users table) */}
+      <section className="space-y-3" data-testid="registered-staff-accounts">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <h2 className="text-base font-semibold text-slate-900">Audit Log (Demo + Session Actions)</h2>
-            <p className="text-xs text-slate-500">Shows seeded demo entries plus entries recorded in this session.</p>
+            <h2 className="text-base font-semibold text-slate-900 flex items-center gap-2">
+              <Users className="h-4 w-4 text-sky-600" />
+              Authorized Staff Accounts
+            </h2>
+            <p className="text-xs text-slate-500">
+              Accounts are stored in SQLite and managed via the server CLI (
+              <code className="font-mono text-[11px]">python -m app.cli create-user</code>).
+            </p>
           </div>
-          <DemoBadge />
         </div>
-        <DataTable columns={auditColumns} data={auditLogs} keyField="id" />
-      </section>
 
-      <ConfirmModal
-        open={Boolean(confirmUser)}
-        title={confirmUser?.active ? 'Deactivate Demo User' : 'Reactivate Demo User'}
-        message={
-          confirmUser?.active
-            ? `Deactivate demo user "${confirmUser?.username}"? They will not be able to sign in until reactivated.`
-            : `Reactivate demo user "${confirmUser?.username}"?`
-        }
-        confirmLabel={confirmUser?.active ? 'Deactivate' : 'Reactivate'}
-        variant={confirmUser?.active ? 'danger' : 'primary'}
-        loading={togglingUser}
-        onConfirm={handleConfirmUserToggle}
-        onCancel={() => setConfirmUser(null)}
-      />
+        <DataTable
+          columns={userColumns}
+          data={users}
+          keyField="id"
+          emptyTitle="No staff accounts loaded"
+          emptyDescription="Use CLI user management or check backend connectivity."
+        />
+      </section>
+        </div>
+      )}
     </div>
   )
 }

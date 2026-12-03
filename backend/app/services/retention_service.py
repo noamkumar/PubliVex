@@ -15,8 +15,9 @@ from app.errors import AppError
 from app.models.audit import AuditLog
 from app.models.camera import Camera, MediaObject, VideoSource
 from app.models.detection import Detection, SystemSetting
+from app.models.floor_plan import ReportExport
 from app.models.processing import ProcessingSession
-from app.models.retention import RetentionRun
+from app.models.retention import Alert, RetentionRun
 from app.models.user import User
 from app.services.audit_service import record_audit_log
 from app.storage import InvalidStorageKeyError, MediaStorageError, MediaStore, normalize_media_kind
@@ -34,6 +35,8 @@ def default_retention_policy(settings: Settings) -> dict[str, Any]:
         "evidence_rejected_days": int(settings.RETENTION_EVIDENCE_REJECTED_DAYS),
         "uploaded_video_days": int(settings.RETENTION_UPLOADED_VIDEO_DAYS),
         "audit_log_days": int(settings.RETENTION_AUDIT_LOG_DAYS),
+        "alerts_days": int(settings.RETENTION_ALERTS_DAYS),
+        "report_exports_days": int(settings.RETENTION_REPORT_EXPORTS_DAYS),
         "autorun": bool(settings.RETENTION_AUTORUN),
         "interval_hours": int(settings.RETENTION_INTERVAL_HOURS),
     }
@@ -47,6 +50,8 @@ def validate_retention_policy_patch(raw: dict[str, Any], current: dict[str, Any]
         "evidence_rejected_days": (1, 3650),
         "uploaded_video_days": (1, 3650),
         "audit_log_days": (30, 3650),
+        "alerts_days": (0, 3650),
+        "report_exports_days": (0, 3650),
         "interval_hours": (1, 720),
     }
     fields_err: dict[str, str] = {}
@@ -131,6 +136,10 @@ def _find_retention_targets(
     rej_cut = ref_now - timedelta(days=int(policy["evidence_rejected_days"]))
     vid_cut = ref_now - timedelta(days=int(policy["uploaded_video_days"]))
     aud_cut = ref_now - timedelta(days=int(policy["audit_log_days"]))
+    alerts_days = int(policy.get("alerts_days", 0))
+    exports_days = int(policy.get("report_exports_days", 0))
+    alerts_cut = (ref_now - timedelta(days=alerts_days)) if alerts_days > 0 else None
+    exports_cut = (ref_now - timedelta(days=exports_days)) if exports_days > 0 else None
 
     # Expired detection evidence crops (detections metadata stays; only crop MediaObject is marked)
     det_rows = list(
@@ -200,6 +209,16 @@ def _find_retention_targets(
     audit_expired_count = int(
         db.scalar(select(func.count(AuditLog.id)).where(AuditLog.event_time <= aud_cut)) or 0
     )
+    alerts_expired_count = (
+        int(db.scalar(select(func.count(Alert.id)).where(Alert.created_at <= alerts_cut)) or 0)
+        if alerts_cut is not None
+        else 0
+    )
+    exports_expired_count = (
+        int(db.scalar(select(func.count(ReportExport.id)).where(ReportExport.created_at <= exports_cut)) or 0)
+        if exports_cut is not None
+        else 0
+    )
 
     reclaimable_bytes = (
         sum(x[2] for x in ev_unverified_ids)
@@ -216,6 +235,8 @@ def _find_retention_targets(
             "evidence_rejected": to_utc_iso(rej_cut),
             "uploaded_video": to_utc_iso(vid_cut),
             "audit_log": to_utc_iso(aud_cut),
+            "alerts": to_utc_iso(alerts_cut) if alerts_cut is not None else None,
+            "report_exports": to_utc_iso(exports_cut) if exports_cut is not None else None,
         },
         "counts": {
             "evidence_unverified": len(ev_unverified_ids),
@@ -223,6 +244,8 @@ def _find_retention_targets(
             "evidence_rejected": len(ev_rejected_ids),
             "uploaded_videos": len(expired_video_items),
             "audit_logs": audit_expired_count,
+            "alerts": alerts_expired_count,
+            "report_exports": exports_expired_count,
         },
         "reclaimable_bytes": reclaimable_bytes,
         "_targets": {
@@ -231,6 +254,8 @@ def _find_retention_targets(
             "evidence_rejected": ev_rejected_ids,
             "uploaded_videos": expired_video_items,
             "audit_cutoff": aud_cut,
+            "alerts_cutoff": alerts_cut,
+            "report_exports_cutoff": exports_cut,
         },
     }
 
@@ -478,11 +503,21 @@ def execute_retention_sync(
             )
             local_marked.extend(vid_media_ids)
 
-        # Expired audit logs (keep retention_runs & erasure_records)
+        # Expired audit logs, alerts & report exports (0 = keep; floor plans and placements NEVER auto-deleted)
         aud_res = session.execute(
             delete(AuditLog).where(AuditLog.event_time <= targets["audit_cutoff"])
         )
         audit_deleted = int(aud_res.rowcount or 0)
+        alerts_deleted = 0
+        if targets["alerts_cutoff"] is not None:
+            al_res = session.execute(delete(Alert).where(Alert.created_at <= targets["alerts_cutoff"]))
+            alerts_deleted = int(al_res.rowcount or 0)
+        exports_deleted = 0
+        if targets["report_exports_cutoff"] is not None:
+            exp_res = session.execute(
+                delete(ReportExport).where(ReportExport.created_at <= targets["report_exports_cutoff"])
+            )
+            exports_deleted = int(exp_res.rowcount or 0)
 
         run_row = RetentionRun(
             run_type="scheduled" if source == "scheduled" else "execute",
@@ -494,6 +529,8 @@ def execute_retention_sync(
             purged_counts_json={
                 "media_marked_pending": len(local_marked),
                 "audit_logs_deleted": audit_deleted,
+                "alerts_deleted": alerts_deleted,
+                "report_exports_deleted": exports_deleted,
                 "media_files_purged": 0,
                 "media_files_failed": 0,
             },
@@ -513,6 +550,8 @@ def execute_retention_sync(
                 "source": source,
                 "media_marked_pending": len(local_marked),
                 "audit_logs_deleted": audit_deleted,
+                "alerts_deleted": alerts_deleted,
+                "report_exports_deleted": exports_deleted,
                 **counts,
             },
         )

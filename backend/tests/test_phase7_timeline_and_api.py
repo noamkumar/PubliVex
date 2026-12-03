@@ -341,10 +341,10 @@ def test_timeline_lists_inactive_person_audit_throttle_rbac_and_health(app_ctx) 
         db.commit()
         pid = person.id
 
-    # Health check reflects phase 7 and tracking_enabled
+    # Health check reflects phase 10A and tracking_enabled
     health = client.get("/api/system/health")
     assert health.status_code == 200
-    assert health.json()["phase"] == "8"
+    assert health.json()["phase"] == "10A"
     assert health.json()["analysis"]["tracking_enabled"] is True
 
     # Unauthenticated fails

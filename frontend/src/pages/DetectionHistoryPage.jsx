@@ -72,7 +72,7 @@ export function DetectionHistoryPage() {
         page,
         page_size: pageSize,
       }),
-      getPersons({ page_size: 200 }),
+      getPersons({ page_size: 50 }),
       getCameras(),
     ])
     return {

@@ -8,6 +8,7 @@ from typing import Any
 from sqlalchemy import asc, case, desc, func, or_, select, update
 from sqlalchemy.orm import Session, joinedload, selectinload
 
+from app.auth.access import HUMAN_VERIFICATION_NOTICE
 from app.config import Settings
 from app.database.backend import (
     begin_write as immediate_transaction,
@@ -178,8 +179,11 @@ def list_detections_sync(
     sort: str = "newest",
     page: int = 1,
     page_size: int = 20,
+    scope: Any = None,
 ) -> DetectionListResponse:
     filters: list[Any] = []
+    if scope is not None and not scope.is_all:
+        filters.append(scope.predicate(Detection.camera_id))
 
     if q and q.strip():
         raw_q = q.strip()
@@ -277,7 +281,7 @@ def list_detections_sync(
     return DetectionListResponse(items=items, total=total, page=safe_page, page_size=capped_size)
 
 
-def _load_detection_full_or_404(db: Session, detection_id: int) -> Detection:
+def _load_detection_full_or_404(db: Session, detection_id: int, *, scope: Any = None) -> Detection:
     row = db.scalar(
         select(Detection)
         .options(
@@ -289,7 +293,7 @@ def _load_detection_full_or_404(db: Session, detection_id: int) -> Detection:
         )
         .where(Detection.id == detection_id)
     )
-    if row is None:
+    if row is None or (scope is not None and not scope.allows(row.camera_id)):
         raise AppError(404, "DETECTION_NOT_FOUND", "Detection event not found.")
     return row
 
@@ -299,8 +303,9 @@ def get_detection_detail_sync(
     detection_id: int,
     *,
     storage_backend: str = "local",
+    scope: Any = None,
 ) -> DetectionDetailOut:
-    row = _load_detection_full_or_404(db, detection_id)
+    row = _load_detection_full_or_404(db, detection_id, scope=scope)
     calibration = MatchingSettingsManager.get_calibration(db)
     base = _serialize_detection_base(row)
     reviews = [
@@ -341,8 +346,9 @@ def get_decrypted_detection_evidence_sync(
     detection_id: int,
     actor: User,
     settings: Settings,
+    scope: Any = None,
 ) -> bytes:
-    row = _load_detection_full_or_404(db, detection_id)
+    row = _load_detection_full_or_404(db, detection_id, scope=scope)
     if row.media is None or not row.media.is_active:
         raise AppError(404, "MEDIA_MISSING", "Encrypted detection evidence is not available.")
     store = build_media_store(settings)
@@ -370,6 +376,7 @@ def review_detection_sync(
     detection_id: int,
     payload: DetectionReviewRequest,
     actor: User,
+    scope: Any = None,
 ) -> DetectionDetailOut:
     with immediate_transaction(db, auto_commit=False):
         row_state = db.execute(
@@ -377,7 +384,7 @@ def review_detection_sync(
                 Detection.id == detection_id
             )
         ).first()
-        if row_state is None:
+        if row_state is None or (scope is not None and not scope.allows(row_state.camera_id)):
             raise AppError(404, "DETECTION_NOT_FOUND", "Detection event not found.")
         current_status = row_state.review_status
         expected_status = (
@@ -420,6 +427,16 @@ def review_detection_sync(
         )
         db.add(rev)
 
+        from app.services.alert_service import apply_detection_review_to_alert_sync
+
+        apply_detection_review_to_alert_sync(
+            db,
+            detection_id=detection_id,
+            decision=payload.decision,
+            actor=actor,
+            now=now,
+        )
+
         record_audit_log(
             db,
             user_id=actor.id,
@@ -437,12 +454,14 @@ def review_detection_sync(
         db.commit()
         db.expire_all()
 
-    return get_detection_detail_sync(db, detection_id)
+    return get_detection_detail_sync(db, detection_id, scope=scope)
 
 
-def get_review_stats_sync(db: Session, *, since: str | None = None) -> ReviewStatsResponse:
+def get_review_stats_sync(db: Session, *, since: str | None = None, scope: Any = None) -> ReviewStatsResponse:
     since_dt = _parse_iso_utc(since, field_name="since")
     stmt = select(Detection.similarity_score, Detection.review_status)
+    if scope is not None and not scope.is_all:
+        stmt = scope.filter(stmt, Detection.camera_id)
     if since_dt is not None:
         stmt = stmt.where(Detection.created_at >= since_dt)
 
@@ -484,22 +503,7 @@ def get_review_stats_sync(db: Session, *, since: str | None = None) -> ReviewSta
     )
 
 
-def get_dashboard_detection_counts_sync(db: Session) -> dict[str, int]:
-    total_events = int(db.scalar(select(func.count(Detection.id))) or 0)
-    pending_reviews = int(
-        db.scalar(select(func.count(Detection.id)).where(Detection.review_status == "pending")) or 0
-    )
-    cutoff_15m = utc_now() - timedelta(minutes=15)
-    recent_15m = int(
-        db.scalar(
-            select(func.count(Detection.id)).where(
-                func.coalesce(Detection.event_time, Detection.ingested_at) >= cutoff_15m
-            )
-        )
-        or 0
-    )
-    return {
-        "total_detections": total_events,
-        "pending_reviews": pending_reviews,
-        "detections_last_15m": recent_15m,
-    }
+def get_dashboard_detection_counts_sync(db: Session, *, scope: Any = None) -> dict[str, int]:
+    from app.services import analytics_service
+
+    return analytics_service.get_dashboard_detection_counts_sync(db, scope=scope)

@@ -11,6 +11,7 @@ All production file I/O (reference images, detection evidence crops, uploaded vi
   - `detection_evidence` (legacy alias `detected_face_crop` mapped transparently) -> `<STORAGE_ROOT>/detected_faces` (**Fernet-encrypted via `BIOMETRIC_ENCRYPTION_KEY`**)
   - `video` -> `<STORAGE_ROOT>/videos` (raw uploaded MP4/video files; too large/stream-seekable via OpenCV)
   - `report` -> `<STORAGE_ROOT>/reports`
+  - `floor_plan` -> `<STORAGE_ROOT>/floor_plans` (PNG/JPEG site schematics, unencrypted topological diagrams served exclusively behind admin/operator auth)
 - **Strict Key Safety & Atomic Writes**:
   - Every key must match `^[0-9a-f]{32}\.[a-z0-9]{1,8}$` (no `/`, `\`, `..`, NUL bytes, or unvalidated filenames).
   - Resolved paths are double-checked via `Path.resolve().is_relative_to(kind_dir)`.
@@ -55,10 +56,10 @@ Only users with `role == 'admin'` can access `GET /api/persons/{id}/erase/previe
 1. **Preview**: Shows impact counts (`embeddings_count`, `media_count`, `detections_count`, `reviews_count`, `track_links_count`).
 2. **Confirmation**: Requires `confirm_case_ref == person.case_ref`, `reason_category` in `{request, error_entry, court_order, test_data, retention_policy, other}`, and `len(reason.strip()) >= 10`.
 3. **Atomic DB Erasure (`BEGIN IMMEDIATE`)**:
-   - Captures related `face_embeddings`, `detections`, `track_events`, orphan `tracks` (only unreferenced tracks), and referenced `media_objects`.
-   - Marks affected `media_objects` `delete_state='pending'`, deletes `track_events`, orphan `tracks`, `detection_reviews`, `detections`, `face_embeddings`, and `persons`.
+   - Captures related `face_embeddings`, `detections`, `track_events`, orphan `tracks` (only unreferenced tracks), linked `alerts` (`potential_match` alerts referencing deleted detections or `person_id`), and referenced `media_objects`.
+   - Marks affected `media_objects` `delete_state='pending'`, deletes `alerts`, `track_events`, orphan `tracks`, `detection_reviews`, `detections`, `face_embeddings`, and `persons`.
    - Scrubs prior `audit_logs` rows whose `entity_id` or JSON `details` referenced `person_id`, `case_ref`, or `display_name`.
 4. **Gallery & Media Cleanup**: Calls `gallery_cache.invalidate()` so subsequent frames never match the erased identity, then purges physical files via `purge_pending_media_sync`.
 5. **WAL Checkpoint + Raw SQLite Byte Verification**:
    - Runs `PRAGMA wal_checkpoint(TRUNCATE)`. Because `PRAGMA secure_delete=ON` overwrites freed B-Tree space with zeros, freed pages are scrubbed automatically; if UTF-8 bytes of `case_ref` or `display_name` (when >= 4 chars) still appear in `.db` or `.db-wal`, a full `VACUUM` + checkpoint runs as fallback.
-   - Records `db_verified_clean` and `raw_bytes_verified_clean` booleans on a **non-PII `ErasureRecord` tombstone** (`ERASE-000001`, reason category, counts, admin ID) and an `audit_logs` entry containing zero personal data or storage keys.
+   - Records `db_verified_clean` and `raw_bytes_verified_clean` booleans on a **non-PII `ErasureRecord` tombstone** (`ERASE-000001`, `reason_category`, `reason="redacted"`—validated free-text justification is never written to SQLite/WAL—counts including `alerts_deleted`, admin ID) and an `audit_logs` entry containing zero personal data or storage keys. Similarly, `report_exports` stores `reason_category` and `note="redacted"` (or `NULL` when omitted) with zero export note text, person identifiers, or stored report files.

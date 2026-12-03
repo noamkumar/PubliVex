@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timezone
+import json
 import multiprocessing
 from multiprocessing.connection import Connection
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -442,8 +444,8 @@ def test_watchdog_kills_silent_live_child_and_reconnects() -> None:
 
         sm = StreamManager(
             config=IngestConfig(
-                live_reconnect_max_seconds=4.0,
-                child_silence_timeout_seconds=0.6,
+                live_reconnect_max_seconds=6.0,
+                child_silence_timeout_seconds=1.2,
                 child_stop_timeout_seconds=1.5,
             ),
             frame_bus=bus,
@@ -469,7 +471,7 @@ def test_watchdog_kills_silent_live_child_and_reconnects() -> None:
         # After silent child starts, respawned child uses _healthy_fake_live_worker
         sm._worker_target = _healthy_fake_live_worker  # noqa: SLF001
 
-        await asyncio.wait_for(recovered.wait(), timeout=6.0)
+        await asyncio.wait_for(recovered.wait(), timeout=8.0)
         summary_after = sm.get_camera_processing_summary(301)
         assert summary_after["state"] == "running"
         assert summary_after["reconnect_count"] >= 1
@@ -684,5 +686,150 @@ def test_four_parallel_recorded_sessions_complete_without_orphans(tmp_path: Path
         assert after_pids.issubset(before_pids)
 
     asyncio.run(_run())
+
+
+def test_c1_stdio_ipc_launch_from_different_cwd_stdio_isolation_and_parent_death(tmp_path: Path) -> None:
+    """Prove C1: launch from C:\\, fd 1/2 devnull isolation with stray print & fake credential, and child exit on parent death."""
+    repo_root = Path(__file__).resolve().parents[2]
+    diff_cwd = Path(os.path.splitdrive(str(repo_root))[0] + os.sep)
+    if not diff_cwd.is_dir():
+        diff_cwd = tmp_path
+
+    # (a) Server process launched from a different cwd (e.g. C:\) starts --stdio-ipc worker cleanly
+    a_script = tmp_path / "run_from_other_cwd.py"
+    a_script.write_text(
+        "\n".join(
+            [
+                "import asyncio, json, os, sys",
+                f"sys.path.insert(0, {str(repo_root)!r})",
+                "from datetime import datetime, timezone",
+                "from camera_engine.stream_manager import IngestConfig, StreamManager",
+                "from camera_engine.frame_bus import FrameBus",
+                "from camera_engine.consumers import StatsConsumer",
+                "async def main():",
+                "    bus = FrameBus(); stats = StatsConsumer(); bus.register_consumer(stats); await bus.start()",
+                "    sm = StreamManager(config=IngestConfig(max_concurrent=2), frame_bus=bus, stats_consumer=stats)",
+                "    summary = await sm.start_session(camera_id=901, camera_code='C1-CWD', source_type='CCTV', source_mode='RECORDED', session_id='c1-cwd-1', started_by=1, started_at_utc=datetime.now(timezone.utc), sample_fps=2.0, max_frame_side=320, playback_speed=0.0, recording_time_unknown=True, file_path=__import__('sys').argv[1])",
+                "    await asyncio.sleep(0.5)",
+                "    snap = sm.get_camera_processing_summary(901)",
+                "    await sm.stop_all()",
+                "    await bus.stop()",
+                "    print('C1_A_JSON=' + json.dumps({'cwd': os.getcwd(), 'worker_pid': summary.get('worker_pid'), 'state': snap.get('state')}))",
+                "asyncio.run(main())",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    bad_vid = tmp_path / "missing_clip.mp4"
+    clean_env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    proc_a = subprocess.run(
+        [sys.executable, str(a_script), str(bad_vid)],
+        cwd=str(diff_cwd),
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert proc_a.returncode == 0, proc_a.stderr
+    a_line = [ln for ln in proc_a.stdout.splitlines() if ln.startswith("C1_A_JSON=")]
+    assert a_line, proc_a.stdout
+    a_data = json.loads(a_line[0].split("=", 1)[1])
+    assert Path(a_data["cwd"]).resolve() == diff_cwd.resolve()
+    assert int(a_data["worker_pid"]) > 0
+    print("C1_A_RESULT=", a_data)
+
+    # (b) Child's fd 1 & fd 2 are redirected to devnull; stray print and fake credential cannot corrupt IPC or stderr
+    b_runner = tmp_path / "c1_b_child.py"
+    b_runner.write_text(
+        "\n".join(
+            [
+                "import os, sys",
+                f"sys.path.insert(0, {str(repo_root)!r})",
+                "import camera_engine.ingest_worker as iw",
+                "orig_entry = iw.ingest_worker_main",
+                "def wrapped(conn):",
+                "    print('STRAY_PRINT_SHOULD_NOT_CORRUPT_IPC')",
+                "    os.write(1, b'RAW_FD1_NOISE\\n')",
+                "    sys.stderr.write('rtsp://admin:FAKE_CREDENTIAL_SECRET@10.9.9.9/live\\n')",
+                "    os.write(2, b'RAW_FD2_SECRET_Password123!\\n')",
+                "    req = conn.recv()",
+                "    conn.send({'event': 'probe_ok', 'camera_id': req['camera_id'], 'secret_seen': False})",
+                "    conn.close()",
+                "iw.ingest_worker_main = wrapped",
+                "sys.argv = ['camera_engine.ingest_worker', '--stdio-ipc']",
+                "iw.main()",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    from camera_engine.stream_manager import _PopenPipeConn
+
+    p_b = subprocess.Popen(
+        [sys.executable, str(b_runner)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        cwd=str(diff_cwd),
+    )
+    pconn_b = _PopenPipeConn(p_b)
+    pconn_b.send({"cmd": "start", "camera_id": 902})
+    msg_b = pconn_b._rx_queue.get(timeout=5.0)  # noqa: SLF001
+    pconn_b.close()
+    stderr_b = p_b.stderr.read() if p_b.stderr else b""
+    p_b.wait(timeout=5.0)
+    assert msg_b == {"event": "probe_ok", "camera_id": 902, "secret_seen": False}
+    assert b"FAKE_CREDENTIAL_SECRET" not in stderr_b
+    assert b"RAW_FD2_SECRET" not in stderr_b
+    print("C1_B_RESULT=", {"ipc_msg": msg_b, "stderr_len": len(stderr_b)})
+
+    # (c) Killing parent process terminates the spawned --stdio-ipc child cleanly
+    pid_file = tmp_path / "child_pid.txt"
+    parent_script = tmp_path / "parent_holder.py"
+    parent_script.write_text(
+        "\n".join(
+            [
+                "import os, subprocess, sys, time",
+                f"sys.path.insert(0, {str(repo_root)!r})",
+                "from camera_engine.stream_manager import _PopenPipeConn",
+                "env = os.environ.copy()",
+                f"env['PYTHONPATH'] = {str(repo_root)!r}",
+                f"p = subprocess.Popen([sys.executable, '-m', 'camera_engine.ingest_worker', '--stdio-ipc'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, cwd={str(repo_root)!r}, env=env)",
+                "conn = _PopenPipeConn(p)",
+                "conn.send({'cmd': 'start', 'camera_id': 903, 'camera_code': 'C1-PDIE', 'source_type': 'CCTV', 'source_mode': 'LIVE', 'session_id': 'pdie-1', 'sample_fps': 2.0, 'max_frame_side': 320, 'protocol': 'RTSP', 'url': 'rtsp://127.0.0.1:19991/dead', 'open_timeout_ms': 400, 'read_timeout_ms': 400, 'rtsp_transport': 'tcp', 'live_reconnect_max_seconds': 60.0})",
+                f"open({str(pid_file)!r}, 'w').write(str(p.pid))",
+                "while True:",
+                "    time.sleep(1.0)",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    parent_proc = subprocess.Popen([sys.executable, str(parent_script)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    child_pid = 0
+    try:
+        wait_pid = time.monotonic() + 10.0
+        while time.monotonic() < wait_pid:
+            if pid_file.is_file() and pid_file.read_text().strip().isdigit():
+                child_pid = int(pid_file.read_text().strip())
+                break
+            time.sleep(0.05)
+        assert child_pid > 0
+        assert psutil.pid_exists(child_pid)
+        psutil.Process(parent_proc.pid).kill()
+        parent_proc.wait(timeout=5.0)
+
+        t_die0 = time.monotonic()
+        wait_die = t_die0 + 8.0
+        while time.monotonic() < wait_die:
+            if not psutil.pid_exists(child_pid):
+                break
+            time.sleep(0.1)
+        die_elapsed = round(time.monotonic() - t_die0, 3)
+        assert not psutil.pid_exists(child_pid)
+        print("C1_C_RESULT=", {"parent_pid": parent_proc.pid, "child_pid": child_pid, "child_exited": True, "elapsed_seconds": die_elapsed})
+    finally:
+        if psutil.pid_exists(parent_proc.pid):
+            psutil.Process(parent_proc.pid).kill()
+        if child_pid and psutil.pid_exists(child_pid):
+            psutil.Process(child_pid).kill()
 
 

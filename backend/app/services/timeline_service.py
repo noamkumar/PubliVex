@@ -9,8 +9,9 @@ from typing import Any, Callable, Literal
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session, joinedload
 
+from app.auth.access import CAMERA_SCOPE_NOTICE, load_camera_scope
 from app.config import Settings
-from app.database.backend import casefold_search as unicode_casefold_contains
+from app.database.backend import casefold_search as unicode_casefold_contains, write_with_retry
 from app.database.base import to_utc_iso, utc_now
 from app.errors import AppError
 from app.models.biometric import FaceEmbedding, Person
@@ -233,6 +234,7 @@ def list_timeline_persons_sync(
     case_type: str | None = None,
     status_filter: str | None = None,
     with_events_only: bool = False,
+    scope: Any = None,
 ) -> TimelinePersonListResponse:
     stmt = (
         select(Person)
@@ -256,16 +258,17 @@ def list_timeline_persons_sync(
         return TimelinePersonListResponse(items=[], total=0)
 
     pids = [p.id for p in persons]
-    dets = list(
-        db.scalars(
-            select(Detection)
-            .options(joinedload(Detection.track_links).joinedload(TrackEvent.track))
-            .where(Detection.person_id.in_(pids))
-        )
-        .unique()
-        .all()
+    det_stmt = (
+        select(Detection)
+        .options(joinedload(Detection.track_links).joinedload(TrackEvent.track))
+        .where(Detection.person_id.in_(pids))
     )
-    cams = {c.id: c for c in db.scalars(select(Camera)).all()}
+    cam_stmt = select(Camera)
+    if scope is not None and not scope.is_all:
+        det_stmt = scope.filter(det_stmt, Detection.camera_id)
+        cam_stmt = scope.filter(cam_stmt, Camera.id)
+    dets = list(db.scalars(det_stmt).unique().all())
+    cams = {c.id: c for c in db.scalars(cam_stmt).all()}
 
     by_person: dict[int, list[Detection]] = defaultdict(list)
     for d in dets:
@@ -376,19 +379,25 @@ def _record_throttled_timeline_audit(
             while len(_timeline_audit_last) > 512:
                 _timeline_audit_last.popitem(last=False)
     if should_record:
-        record_audit_log(
-            db,
-            user_id=actor.id,
-            action="person_timeline_viewed",
-            entity_type="person",
-            entity_id=person.case_ref,
-            details={
-                "person_id": person.id,
-                "status_filter": status_filter,
-                "events_returned": event_count,
-            },
-        )
-        db.commit()
+        actor_id = int(actor.id)
+        person_id_val = int(person.id)
+        case_ref_val = person.case_ref
+
+        def _audit_tx(session: Session) -> None:
+            record_audit_log(
+                session,
+                user_id=actor_id,
+                action="person_timeline_viewed",
+                entity_type="person",
+                entity_id=case_ref_val,
+                details={
+                    "person_id": person_id_val,
+                    "status_filter": status_filter,
+                    "events_returned": event_count,
+                },
+            )
+
+        write_with_retry(db, _audit_tx, immediate=True)
 
 
 def get_person_timeline_sync(
@@ -402,6 +411,7 @@ def get_person_timeline_sync(
     to_ts: str | None = None,
     camera_id: int | None = None,
     clock: Callable[[], float] = time.monotonic,
+    record_audit: bool = True,
 ) -> PersonTimelineResponse:
     if status_filter not in _VALID_STATUS_FILTERS:
         raise AppError(
@@ -422,28 +432,28 @@ def get_person_timeline_sync(
     if person is None:
         raise AppError(404, "PERSON_NOT_FOUND", "Enrolled person not found.")
 
-    all_dets = list(
-        db.scalars(
-            select(Detection)
-            .options(
-                joinedload(Detection.media),
-                joinedload(Detection.track_links).joinedload(TrackEvent.track),
-            )
-            .where(Detection.person_id == person_id)
-            .order_by(Detection.id.asc())
-        )
-        .unique()
-        .all()
-    )
+    scope = load_camera_scope(db, actor)
 
-    cams = list(
-        db.scalars(
-            select(Camera).options(
-                joinedload(Camera.location),
-                joinedload(Camera.video_source).joinedload(VideoSource.upload_media),
-            )
-        ).all()
+    det_stmt = (
+        select(Detection)
+        .options(
+            joinedload(Detection.media),
+            joinedload(Detection.track_links).joinedload(TrackEvent.track),
+        )
+        .where(Detection.person_id == person_id)
+        .order_by(Detection.id.asc())
     )
+    if not scope.is_all:
+        det_stmt = scope.filter(det_stmt, Detection.camera_id)
+    all_dets = list(db.scalars(det_stmt).unique().all())
+
+    cam_stmt = select(Camera).options(
+        joinedload(Camera.location),
+        joinedload(Camera.video_source).joinedload(VideoSource.upload_media),
+    )
+    if not scope.is_all:
+        cam_stmt = scope.filter(cam_stmt, Camera.id)
+    cams = list(db.scalars(cam_stmt).all())
     cam_map = {c.id: c for c in cams}
     facs = {f.id: f for f in db.scalars(select(Facility)).all()}
     all_locs = list(db.scalars(select(Location)).all())
@@ -656,7 +666,10 @@ def get_person_timeline_sync(
         visit_bounds.append((v_adj_first, v_adj_last, first_it["row"].camera_id, first_it["row"].camera_code_snapshot))
 
     # Build chronological gaps with real per-camera processing coverage & unknown-clock session counts
-    all_sessions = list(db.scalars(select(ProcessingSession).order_by(ProcessingSession.started_at.desc())).all())
+    sess_stmt = select(ProcessingSession).order_by(ProcessingSession.started_at.desc())
+    if not scope.is_all:
+        sess_stmt = scope.filter(sess_stmt, ProcessingSession.camera_id)
+    all_sessions = list(db.scalars(sess_stmt).all())
     unknown_clock_sessions_count = sum(1 for ps in all_sessions if bool(ps.recording_time_unknown))
     now_utc = utc_now()
 
@@ -787,14 +800,15 @@ def get_person_timeline_sync(
         )
     camera_records.sort(key=lambda r: (r.first_seen_at or "", r.camera_code))
 
-    _record_throttled_timeline_audit(
-        db,
-        actor=actor,
-        person=person,
-        status_filter=status_filter,
-        event_count=len(filtered),
-        clock=clock,
-    )
+    if record_audit:
+        _record_throttled_timeline_audit(
+            db,
+            actor=actor,
+            person=person,
+            status_filter=status_filter,
+            event_count=len(filtered),
+            clock=clock,
+        )
 
     return PersonTimelineResponse(
         person=person_summary,
@@ -812,6 +826,7 @@ def get_person_timeline_sync(
         has_same_person_overlap=has_same_person_overlap,
         truncated=truncated,
         truncation_message=truncation_message,
+        camera_scope_notice=CAMERA_SCOPE_NOTICE if not scope.is_all else None,
         first_sighting=first_sighting_out,
         last_confirmed_sighting=last_confirmed_out,
         visits=visits_out,
@@ -821,16 +836,23 @@ def get_person_timeline_sync(
     )
 
 
-def list_timeline_cameras_sync(db: Session) -> TimelineCamerasResponse:
-    cams = list(db.scalars(select(Camera).options(joinedload(Camera.location)).order_by(Camera.id.asc())).all())
+def list_timeline_cameras_sync(db: Session, *, scope: Any = None) -> TimelineCamerasResponse:
+    cam_stmt = select(Camera).options(joinedload(Camera.location)).order_by(Camera.id.asc())
+    det_stmt = select(Detection)
+    sess_stmt = select(ProcessingSession)
+    if scope is not None and not scope.is_all:
+        cam_stmt = scope.filter(cam_stmt, Camera.id)
+        det_stmt = scope.filter(det_stmt, Detection.camera_id)
+        sess_stmt = scope.filter(sess_stmt, ProcessingSession.camera_id)
+    cams = list(db.scalars(cam_stmt).all())
     facs = {f.id: f for f in db.scalars(select(Facility)).all()}
     all_locs = list(db.scalars(select(Location)).all())
     locs_by_fac: dict[int, dict[int, Location]] = defaultdict(dict)
     for loc in all_locs:
         locs_by_fac[loc.facility_id][loc.id] = loc
 
-    dets = list(db.scalars(select(Detection)).all())
-    sessions = list(db.scalars(select(ProcessingSession)).all())
+    dets = list(db.scalars(det_stmt).all())
+    sessions = list(db.scalars(sess_stmt).all())
 
     dets_by_cam: dict[int, list[Detection]] = defaultdict(list)
     for d in dets:

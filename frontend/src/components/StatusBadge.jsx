@@ -1,5 +1,5 @@
 const STATUS_STYLES = {
-  // Real Camera Phase 2 / 3 statuses
+  // Camera statuses
   configured: 'bg-sky-50 text-sky-800 border-sky-200',
   online: 'bg-emerald-50 text-emerald-800 border-emerald-200',
   connecting: 'bg-sky-100 text-sky-800 border-sky-300',
@@ -7,7 +7,11 @@ const STATUS_STYLES = {
   offline: 'bg-amber-50 text-amber-800 border-amber-200',
   error: 'bg-red-50 text-red-800 border-red-200',
   disabled: 'bg-slate-100 text-slate-600 border-slate-300',
-  demo: 'bg-amber-50 text-amber-800 border-amber-200',
+
+  // Placement statuses
+  placed: 'bg-emerald-50 text-emerald-800 border-emerald-200',
+  unplaced: 'bg-slate-100 text-slate-700 border-slate-300',
+  stale: 'bg-amber-100 text-amber-900 border-amber-300',
 
   // Phase 5 processing statuses
   idle: 'bg-slate-100 text-slate-600 border-slate-300',
@@ -42,10 +46,12 @@ const STATUS_STYLES = {
   not_loaded: 'bg-amber-50 text-amber-800 border-amber-200',
   loading: 'bg-sky-50 text-sky-800 border-sky-200',
 
-  // Alert statuses
+  // Alert statuses & priorities (Phase 9)
+  open: 'bg-rose-50 text-rose-800 border-rose-200',
   acknowledged: 'bg-sky-50 text-sky-800 border-sky-200',
-  unacknowledged: 'bg-rose-50 text-rose-800 border-rose-200',
-  demo_only: 'bg-purple-50 text-purple-800 border-purple-200',
+  resolved: 'bg-emerald-50 text-emerald-800 border-emerald-200',
+  normal: 'bg-slate-100 text-slate-700 border-slate-300',
+  elevated: 'bg-amber-100 text-amber-900 border-amber-300',
 
   // Case types
   'missing child': 'bg-orange-50 text-orange-800 border-orange-200',

@@ -70,7 +70,13 @@ def test_auth_login_and_rbac_enforcement(app_ctx):
 
     me_op = client.get("/api/auth/me", headers=op_hdr)
     assert me_op.status_code == 200
-    assert me_op.json() == {"username": "operator", "role": "operator"}
+    me_data = me_op.json()
+    assert me_data["username"] == "operator"
+    assert me_data["role"] == "operator"
+    assert sorted(me_data["permissions"]) == ["biometric_view", "enroll", "processing_control", "review"]
+    assert me_data["camera_scope"]["type"] == "all"
+    assert me_data["must_change_password"] is False
+    assert me_data["deployment_mode"] == "demo"
 
     # Operator can GET cameras & facilities
     assert client.get("/api/cameras", headers=op_hdr).status_code == 200

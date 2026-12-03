@@ -11,6 +11,7 @@ from fastapi import UploadFile
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session, joinedload
 
+from app.auth.access import CameraScope, load_camera_scope
 from app.config import Settings
 from app.database.backend import (
     begin_write as immediate_transaction,
@@ -20,6 +21,7 @@ from app.database.base import to_utc_iso, utc_now
 from app.errors import AppError
 from app.models.camera import Camera, MediaObject, ProtectedConfig, VideoSource
 from app.models.facility import Facility, Location
+from app.models.floor_plan import CameraPlacement, FloorPlan
 from app.models.mobile import CameraAssignment
 from app.models.user import User
 from app.schemas.camera import (
@@ -31,6 +33,7 @@ from app.schemas.camera import (
     FacilityRef,
     LocationRef,
     MediaRef,
+    PlacementRef,
     ProbeDetails,
     SourceOut,
 )
@@ -38,6 +41,7 @@ from app.schemas.mobile import AssignedOperatorOut, StreamSummaryOut
 from app.schemas.processing import ProcessingSummaryOut
 from app.services.audit_service import record_audit_log
 from app.services.facility_service import build_location_path
+from app.services.floorplan_service import evaluate_placement_status
 from app.storage import InvalidStorageKeyError, MediaStorageError, MediaStore, build_media_store
 from app.services.secrets_service import (
     decrypt_secret_payload,
@@ -130,6 +134,7 @@ def serialize_camera(
     gateway: Any = None,
     stream_manager: Any = None,
     assignments_override: list[tuple[CameraAssignment, User]] | None = None,
+    placement_override: tuple[CameraPlacement | None, FloorPlan | None] | None = None,
 ) -> CameraOut:
     loc = camera.location or db.scalar(select(Location).where(Location.id == camera.location_id))
     assert loc is not None
@@ -202,6 +207,14 @@ def serialize_camera(
         processing_dict = stream_manager.get_camera_processing_summary(camera.id)
         processing_out = ProcessingSummaryOut(**processing_dict)
 
+    if placement_override is not None:
+        pl_row, fp_row = placement_override
+    else:
+        pl_row = db.scalar(select(CameraPlacement).where(CameraPlacement.camera_id == camera.id))
+        fp_row = db.get(FloorPlan, pl_row.floor_plan_id) if pl_row is not None else None
+    eval_pl = evaluate_placement_status(camera, pl_row, fp_row, by_id)
+    placement_out = PlacementRef(**eval_pl)
+
     return CameraOut(
         id=camera.id,
         camera_id=camera.camera_code,
@@ -223,6 +236,7 @@ def serialize_camera(
         processing=processing_out,
         assigned_operators=assigned_operators,
         is_assigned_to_me=is_assigned_to_me,
+        placement=placement_out,
     )
 
 
@@ -269,6 +283,8 @@ def list_cameras(
         stmt = stmt.where(Camera.source_mode == source_mode)
     if facility_id is not None:
         stmt = stmt.where(Location.facility_id == facility_id)
+    if current_user is not None:
+        stmt = load_camera_scope(db, current_user).filter(stmt, Camera.id)
     if q and q.strip():
         stmt = stmt.where(
             or_(
@@ -278,7 +294,20 @@ def list_cameras(
         )
 
     cameras = list(db.scalars(stmt.order_by(Camera.id.asc())).unique().all())
-    assignments_map = _load_assignments_map(db, [cam.id for cam in cameras])
+    cam_ids = [cam.id for cam in cameras]
+    assignments_map = _load_assignments_map(db, cam_ids)
+    pl_rows = (
+        list(db.scalars(select(CameraPlacement).where(CameraPlacement.camera_id.in_(cam_ids))).all())
+        if cam_ids
+        else []
+    )
+    fp_ids = sorted({p.floor_plan_id for p in pl_rows})
+    fp_map = (
+        {fp.id: fp for fp in db.scalars(select(FloorPlan).where(FloorPlan.id.in_(fp_ids))).all()}
+        if fp_ids
+        else {}
+    )
+    pl_by_cam = {p.camera_id: (p, fp_map.get(p.floor_plan_id)) for p in pl_rows}
     return [
         serialize_camera(
             db,
@@ -287,6 +316,7 @@ def list_cameras(
             gateway=gateway,
             stream_manager=stream_manager,
             assignments_override=assignments_map.get(cam.id, []),
+            placement_override=pl_by_cam.get(cam.id, (None, None)),
         )
         for cam in cameras
     ]
@@ -300,6 +330,8 @@ def get_camera(
     gateway: Any = None,
     stream_manager: Any = None,
 ) -> CameraOut:
+    if current_user is not None:
+        load_camera_scope(db, current_user).require_camera(camera_id)
     return serialize_camera(
         db,
         _load_camera_or_404(db, camera_id),

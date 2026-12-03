@@ -20,7 +20,7 @@ class MediaObject(Base):
     __tablename__ = "media_objects"
     __table_args__ = (
         CheckConstraint(
-            "media_type IN ('video', 'reference_face', 'person_reference', 'detection_evidence', 'detected_face_crop', 'report')",
+            "media_type IN ('video', 'reference_face', 'person_reference', 'detection_evidence', 'detected_face_crop', 'report', 'floor_plan')",
             name="ck_media_objects_media_type",
         ),
         CheckConstraint(

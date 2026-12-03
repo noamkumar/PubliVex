@@ -10,10 +10,17 @@ import time
 from sqlalchemy import func, select
 
 from ai_engine.worker import FaceEngineClient, FaceEngineConfig, FaceEngineError
-from app.auth.security import hash_password
+from app.auth.security import hash_password, revoke_user_sessions, validate_password_policy
 from app.config import get_settings
 from app.database.session import build_engine, get_session_factory
-from app.models.user import User
+
+_DEFAULT_GET_SESSION_FACTORY = get_session_factory
+from app.errors import AppError
+from app.models.camera import Camera, MediaObject, VideoSource
+from app.models.facility import Facility, Location
+from app.models.floor_plan import FloorPlan
+from app.models.user import ALL_USER_PERMISSIONS, User, UserPermission
+from app.services.audit_service import record_audit_log
 from app.ops.backup import (
     BackupError,
     create_backup,
@@ -22,23 +29,26 @@ from app.ops.backup import (
     restore_backup,
     verify_backup,
 )
-from app.services import person_service
+from app.services import floorplan_service, person_service, report_service
 from app.services.analysis.evaluator import run_face_evaluation
 from app.services.analysis.settings_store import MatchingSettingsManager
-from app.services.image_intake import normalize_and_reencode_image
+from app.services.image_intake import normalize_and_reencode_floorplan_bytes, normalize_and_reencode_image
 from app.services.integrity_service import check_integrity_sync
 from app.services.maintenance_service import MaintenanceBlockedError, db_upgrade, run_sqlite_maintenance
-from app.storage import LocalMediaStore
+from app.storage import LocalMediaStore, build_media_store
 from sqlalchemy.orm import sessionmaker
 
 USERNAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{2,63}$")
 MIN_PASSWORD_LENGTH = 10
 
 
-def _prompt_password() -> str:
-    pwd = getpass.getpass("Password (min 10 characters): ")
-    if len(pwd) < MIN_PASSWORD_LENGTH:
-        raise ValueError(f"Password must be at least {MIN_PASSWORD_LENGTH} characters.")
+def _prompt_password(*, username: str) -> str:
+    settings = get_settings()
+    pwd = getpass.getpass(f"Password (min {settings.PASSWORD_MIN_LENGTH} characters, max 72 UTF-8 bytes): ")
+    try:
+        validate_password_policy(pwd, username=username, settings=settings)
+    except AppError as exc:
+        raise ValueError(exc.message) from exc
     confirm = getpass.getpass("Confirm password: ")
     if pwd != confirm:
         raise ValueError("Passwords did not match.")
@@ -52,71 +62,126 @@ def cmd_create_user(args: argparse.Namespace) -> int:
         return 2
 
     try:
-        plain_password = _prompt_password()
+        plain_password = _prompt_password(username=username)
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
 
-    session_factory = get_session_factory()
-    with session_factory() as db:
-        existing = db.scalar(select(User).where(func.lower(User.username) == username.lower()))
-        if existing is not None:
-            print(f"Error: user '{username}' already exists.", file=sys.stderr)
-            return 1
-        user = User(
-            username=username,
-            password_hash=hash_password(plain_password),
-            role=args.role,
-            is_active=True,
-        )
-        db.add(user)
-        db.commit()
-        db.refresh(user)
-        print(f"Created user id={user.id} username={user.username} role={user.role} active={user.is_active}")
+    engine, session_factory = _open_cli_session_factory(getattr(args, "database_url", None))
+    try:
+        with session_factory() as db:
+            existing = db.scalar(select(User).where(func.lower(User.username) == username.lower()))
+            if existing is not None:
+                print(f"Error: user '{username}' already exists.", file=sys.stderr)
+                return 1
+            user = User(
+                username=username,
+                password_hash=hash_password(plain_password),
+                role=args.role,
+                is_active=True,
+                must_change_password=True,
+                camera_scope="all",
+            )
+            db.add(user)
+            db.flush()
+            if args.role == "operator":
+                for perm in ALL_USER_PERMISSIONS:
+                    db.add(UserPermission(user_id=user.id, permission=perm))
+            record_audit_log(
+                db,
+                user_id=None,
+                action="USER_CREATED",
+                entity_type="user",
+                entity_id=str(user.id),
+                details={"source": "cli", "role": user.role, "must_change_password": True},
+            )
+            db.commit()
+            db.refresh(user)
+            print(
+                f"Created user id={user.id} username={user.username} role={user.role} "
+                f"active={user.is_active} must_change_password={user.must_change_password}"
+            )
+    finally:
+        if engine is not None:
+            engine.dispose()
     return 0
 
 
 def cmd_list_users(_args: argparse.Namespace) -> int:
-    session_factory = get_session_factory()
-    with session_factory() as db:
-        users = list(db.scalars(select(User).order_by(User.id.asc())).all())
-        print(f"{'ID':<4} {'USERNAME':<24} {'ROLE':<10} {'ACTIVE':<8} {'CREATED_AT'}")
-        for u in users:
-            print(f"{u.id:<4} {u.username:<24} {u.role:<10} {str(u.is_active):<8} {u.created_at.isoformat()}")
+    engine, session_factory = _open_cli_session_factory(getattr(_args, "database_url", None))
+    try:
+        with session_factory() as db:
+            users = list(db.scalars(select(User).order_by(User.id.asc())).all())
+            print(f"{'ID':<4} {'USERNAME':<24} {'ROLE':<10} {'ACTIVE':<8} {'CREATED_AT'}")
+            for u in users:
+                print(f"{u.id:<4} {u.username:<24} {u.role:<10} {str(u.is_active):<8} {u.created_at.isoformat()}")
+    finally:
+        if engine is not None:
+            engine.dispose()
     return 0
 
 
 def cmd_deactivate_user(args: argparse.Namespace) -> int:
     username = args.username.strip()
-    session_factory = get_session_factory()
-    with session_factory() as db:
-        user = db.scalar(select(User).where(func.lower(User.username) == username.lower()))
-        if user is None:
-            print(f"Error: user '{username}' not found.", file=sys.stderr)
-            return 1
-        user.is_active = False
-        db.commit()
-        print(f"Deactivated user '{user.username}'. Active mobile streams will end via SessionGuard.")
+    engine, session_factory = _open_cli_session_factory(getattr(args, "database_url", None))
+    try:
+        with session_factory() as db:
+            user = db.scalar(select(User).where(func.lower(User.username) == username.lower()))
+            if user is None:
+                print(f"Error: user '{username}' not found.", file=sys.stderr)
+                return 1
+            user.is_active = False
+            revoked = revoke_user_sessions(db, user_id=user.id, reason="deactivated")
+            record_audit_log(
+                db,
+                user_id=None,
+                action="USER_DEACTIVATED",
+                entity_type="user",
+                entity_id=str(user.id),
+                details={"source": "cli", "revoked_sessions": len(revoked)},
+            )
+            db.commit()
+            print(
+                f"Deactivated user '{user.username}' (revoked_sessions={len(revoked)}). "
+                "Active mobile streams will end via SessionGuard."
+            )
+    finally:
+        if engine is not None:
+            engine.dispose()
     return 0
 
 
 def cmd_reset_password(args: argparse.Namespace) -> int:
     username = args.username.strip()
     try:
-        plain_password = _prompt_password()
+        plain_password = _prompt_password(username=username)
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
 
-    session_factory = get_session_factory()
-    with session_factory() as db:
-        user = db.scalar(select(User).where(func.lower(User.username) == username.lower()))
-        if user is None:
-            print(f"Error: user '{username}' not found.", file=sys.stderr)
-            return 1
-        user.password_hash = hash_password(plain_password)
-        db.commit()
-        print(f"Password updated for user '{user.username}'.")
+    engine, session_factory = _open_cli_session_factory(getattr(args, "database_url", None))
+    try:
+        with session_factory() as db:
+            user = db.scalar(select(User).where(func.lower(User.username) == username.lower()))
+            if user is None:
+                print(f"Error: user '{username}' not found.", file=sys.stderr)
+                return 1
+            user.password_hash = hash_password(plain_password)
+            user.must_change_password = True
+            revoked = revoke_user_sessions(db, user_id=user.id, reason="password_change")
+            record_audit_log(
+                db,
+                user_id=None,
+                action="USER_PASSWORD_RESET",
+                entity_type="user",
+                entity_id=str(user.id),
+                details={"source": "cli", "must_change_password": True, "revoked_sessions": len(revoked)},
+            )
+            db.commit()
+            print(f"Password updated for user '{user.username}' (must_change_password=True).")
+    finally:
+        if engine is not None:
+            engine.dispose()
     return 0
 
 
@@ -291,6 +356,11 @@ def cmd_db_upgrade(args: argparse.Namespace) -> int:
         f"integrity_ok={res['integrity_ok']} foreign_key_ok={res['foreign_key_ok']} "
         f"vacuumed={res['vacuumed']} size={res['size_before_bytes']}->{res['size_after_bytes']}"
     )
+    if res.get("premigration_backup"):
+        print(
+            f"NOTE: Pre-migration backup at {res['premigration_backup']} holds pre-migration data; "
+            "verify upgrade health and delete it if no longer needed."
+        )
     return 0
 
 
@@ -345,10 +415,14 @@ def cmd_backup_create(args: argparse.Namespace) -> int:
             database_url=args.database_url,
             storage_root=Path(args.storage_root) if args.storage_root else None,
             backup_dir=Path(args.backup_dir) if args.backup_dir else None,
+            include_videos=bool(args.include_videos),
+            allow_active=bool(args.allow_active),
         )
     except (BackupError, ValueError, Exception) as exc:
         print(f"Error: backup create failed: {exc}", file=sys.stderr)
         return 1
+    if res.get("include_videos"):
+        print("WARNING: raw uploaded videos are unencrypted inside the encrypted backup archive.", file=sys.stderr)
     print(
         f"backup created id={res['backup_id']} files={res['file_count']} "
         f"cipher_bytes={res['ciphertext_bytes']} sha256={res['ciphertext_sha256'][:16]}... "
@@ -391,8 +465,9 @@ def cmd_backup_prune(args: argparse.Namespace) -> int:
         Path(args.backup_dir) if args.backup_dir else None,
         keep_count=args.keep,
         settings=settings,
+        execute=bool(args.execute),
     )
-    print(f"backup prune ok kept={res['kept']} pruned={len(res['pruned'])} {res['pruned']}")
+    print(f"backup prune dry_run={res['dry_run']} kept={res['kept']} candidates={len(res['pruned'])} {res['pruned']}")
     return 0
 
 
@@ -423,15 +498,9 @@ def cmd_check_integrity(args: argparse.Namespace) -> int:
     settings = get_settings()
     custom_store = None
     if args.storage_root:
-        root = Path(args.storage_root).resolve()
-        custom_store = LocalMediaStore(
-            {
-                "reference_face": root / "reference_faces",
-                "detection_evidence": root / "detected_faces",
-                "video": root / "videos",
-                "report": root / "reports",
-            }
-        )
+        from app.storage import build_storage_kind_dirs
+
+        custom_store = LocalMediaStore(build_storage_kind_dirs(Path(args.storage_root)))
 
     engine = None
     try:
@@ -463,6 +532,364 @@ def cmd_check_integrity(args: argparse.Namespace) -> int:
         f"marked_missing={report['marked_missing_detections']}"
     )
     return 0 if report["healthy"] else 1
+
+
+def _open_cli_session_factory(database_url: str | None) -> tuple[Any, sessionmaker]:
+    if database_url is None and get_session_factory is not _DEFAULT_GET_SESSION_FACTORY:
+        return None, get_session_factory()
+    settings = get_settings()
+    target_url = database_url or settings.DATABASE_URL
+    engine = build_engine(target_url, settings=settings)
+    return engine, sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
+
+
+def cmd_sample_floorplans_create(args: argparse.Namespace) -> int:
+    settings = get_settings()
+    engine, sf = _open_cli_session_factory(getattr(args, "database_url", None))
+    try:
+        if args.create_locations:
+            if settings.is_operational:
+                with sf() as db:
+                    from app.services.audit_service import record_audit_log
+                    from app.database.backend import write_with_retry
+
+                    write_with_retry(
+                        db,
+                        lambda s: record_audit_log(
+                            s,
+                            user_id=None,
+                            action="OPERATIONAL_MODE_GATE_REFUSED",
+                            entity_type="cli",
+                            entity_id="sample-floorplans",
+                            details={"gate": "sample_floorplans_create_locations"},
+                        ),
+                        immediate=True,
+                    )
+                print(
+                    "Refused: sample-floorplans --create-locations cannot run when DEPLOYMENT_MODE=operational.",
+                    file=sys.stderr,
+                )
+                return 1
+            with sf() as db:
+                res = floorplan_service.create_sample_floorplans(
+                    out_dir=Path(args.out),
+                    db=db,
+                    create_locations=True,
+                )
+        else:
+            res = floorplan_service.create_sample_floorplans(
+                out_dir=Path(args.out),
+                db=None,
+                create_locations=False,
+            )
+    finally:
+        if engine is not None:
+            engine.dispose()
+
+    print(
+        f"sample-floorplans ok files={len(res['files_written'])} "
+        f"out={res['output_dir']} locations_created={len(res['locations_created'])}"
+    )
+    return 0
+
+
+def cmd_pdf_font_test(args: argparse.Namespace) -> int:
+    settings = get_settings()
+    out_path = Path(args.out).resolve()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    pdf_bytes = report_service.generate_pdf_font_test_bytes(settings, generated_by="cli")
+    out_path.write_bytes(pdf_bytes)
+    print(f"pdf-font-test ok file={out_path} bytes={len(pdf_bytes)}")
+    return 0
+
+
+def cmd_demo_prepare(args: argparse.Namespace) -> int:
+    from app.database.base import utc_now
+    from app.services.seed_service import seed_initial_data
+    from tools.make_synthetic_multicam import _blank_background, _load_face_patch, _paste_patch, _write_clip
+
+    settings = get_settings()
+    if settings.is_operational:
+        engine, sf = _open_cli_session_factory(getattr(args, "database_url", None))
+        try:
+            with sf() as db:
+                from app.services.audit_service import record_audit_log
+                from app.database.backend import write_with_retry
+
+                write_with_retry(
+                    db,
+                    lambda s: record_audit_log(
+                        s,
+                        user_id=None,
+                        action="OPERATIONAL_MODE_GATE_REFUSED",
+                        entity_type="cli",
+                        entity_id="demo-prepare",
+                        details={"gate": "demo_prepare"},
+                    ),
+                    immediate=True,
+                )
+        finally:
+            if engine is not None:
+                engine.dispose()
+        print("Refused: demo-prepare cannot run when DEPLOYMENT_MODE=operational.", file=sys.stderr)
+        return 1
+    if args.storage_root:
+        settings = settings.model_copy(update={"STORAGE_ROOT": str(Path(args.storage_root).resolve())})
+
+    spec = (
+        floorplan_service.SAMPLE_STATION_SPEC
+        if args.facility == "station"
+        else floorplan_service.SAMPLE_MALL_SPEC
+    )
+    out_plans_dir = (
+        Path(__file__).resolve().parents[1] / "assets" / "sample_floorplans"
+    )
+    demo_media_dir = Path(__file__).resolve().parents[1] / "demo_media"
+    store = build_media_store(settings)
+    store.ensure_dirs()
+
+    engine, sf = _open_cli_session_factory(getattr(args, "database_url", None))
+    try:
+        with sf() as db:
+            admin = db.scalar(
+                select(User).where(User.role == "admin", User.is_active.is_(True)).order_by(User.id.asc())
+            )
+            if admin is None:
+                seed_initial_data(db, settings)
+                admin = db.scalar(
+                    select(User).where(User.role == "admin", User.is_active.is_(True)).order_by(User.id.asc())
+                )
+            if admin is None:
+                print(
+                    "Error: no active admin user exists. Create one first with python -m app.cli create-user --role admin.",
+                    file=sys.stderr,
+                )
+                return 2
+
+            sample_res = floorplan_service.create_sample_floorplans(
+                out_dir=out_plans_dir,
+                db=db,
+                create_locations=True,
+                actor_user_id=admin.id,
+            )
+
+            fac = db.scalar(select(Facility).where(Facility.name == spec["facility_name"]))
+            assert fac is not None
+            locs_by_name = {
+                loc.name: loc
+                for loc in db.scalars(
+                    select(Location).where(Location.facility_id == fac.id)
+                ).all()
+            }
+
+            plans_by_loc_id: dict[int, FloorPlan] = {}
+            plans_ready = 0
+            for idx, floor in enumerate(spec["floors"]):
+                loc = locs_by_name[floor["location_name"]]
+                existing_plan = db.scalar(
+                    select(FloorPlan).where(
+                        FloorPlan.facility_id == fac.id,
+                        FloorPlan.location_id == loc.id,
+                        FloorPlan.name == floor["plan_name"],
+                        FloorPlan.is_active.is_(True),
+                    )
+                )
+                if existing_plan is None:
+                    png_bytes = Path(out_plans_dir / floor["filename"]).read_bytes()
+                    processed = normalize_and_reencode_floorplan_bytes(png_bytes, settings=settings)
+                    created_plan = floorplan_service.upload_floor_plan_sync(
+                        db,
+                        facility_id=fac.id,
+                        location_id=loc.id,
+                        name=floor["plan_name"],
+                        image=processed,
+                        sort_order=idx,
+                        replace_active=True,
+                        actor=admin,
+                        settings=settings,
+                        store=store,
+                    )
+                    existing_plan = db.get(FloorPlan, created_plan["id"])
+                assert existing_plan is not None
+                plans_by_loc_id[loc.id] = existing_plan
+                plans_ready += 1
+
+            if args.facility == "station":
+                cam_specs = [
+                    ("DEMO-CAM-1", "DEMO Station Entrance", "Entrance", 0.30, 0.55),
+                    ("DEMO-CAM-2", "DEMO Ticket Counter", "Ticket Counter", 0.35, 0.52),
+                    ("DEMO-CAM-3", "DEMO Platform 1 (Gap)", "Platform 1", 0.52, 0.50),
+                    ("DEMO-CAM-4", "DEMO Platform 2", "Platform 2", 0.68, 0.50),
+                ]
+            else:
+                cam_specs = [
+                    ("DEMO-CAM-1", "DEMO Mall Ground Atrium", "Ground Floor", 0.30, 0.55),
+                    ("DEMO-CAM-2", "DEMO Mall First Floor", "First Floor", 0.36, 0.52),
+                    ("DEMO-CAM-3", "DEMO Mall Second Floor (Gap)", "Second Floor", 0.55, 0.50),
+                    ("DEMO-CAM-4", "DEMO Mall Parking Bay", "Parking Area", 0.68, 0.50),
+                ]
+
+            patch_face = None
+            if args.clips_from:
+                src_photo = Path(args.clips_from).resolve()
+                if not src_photo.is_file():
+                    print(f"Error: --clips-from photo not found: {src_photo}", file=sys.stderr)
+                    return 2
+                patch_face = _load_face_patch(src_photo, size=(160, 190))
+
+            cams_ready = 0
+            clips_attached = 0
+            for idx, (cam_code, cam_name, loc_name, x_n, y_n) in enumerate(cam_specs, start=1):
+                loc = locs_by_name[loc_name]
+                cam = db.scalar(select(Camera).where(Camera.camera_code == cam_code))
+                now = utc_now()
+                if cam is None:
+                    cam = Camera(
+                        camera_code=cam_code,
+                        name=cam_name,
+                        source_type="CCTV",
+                        source_mode="RECORDED",
+                        location_id=loc.id,
+                        is_enabled=True,
+                        status="configured",
+                        created_at=now,
+                        updated_at=now,
+                    )
+                    db.add(cam)
+                    db.flush()
+                    vs = VideoSource(
+                        camera_id=cam.id,
+                        protocol="UPLOAD",
+                        has_credentials=False,
+                        enabled=True,
+                    )
+                    db.add(vs)
+                    db.commit()
+                else:
+                    cam.name = cam_name
+                    cam.location_id = loc.id
+                    cam.source_type = "CCTV"
+                    cam.source_mode = "RECORDED"
+                    cam.is_enabled = True
+                    cam.updated_at = now
+                    db.commit()
+
+                plan = plans_by_loc_id[loc.id]
+                floorplan_service.place_camera_sync(
+                    db,
+                    camera_id=cam.id,
+                    floor_plan_id=plan.id,
+                    x_norm=x_n,
+                    y_norm=y_n,
+                    note="DEMO camera placement",
+                    actor=admin,
+                )
+                cams_ready += 1
+
+                if patch_face is not None:
+                    clip_path = demo_media_dir / f"demo_cam_{idx}.mp4"
+                    frames = []
+                    total_frames = 16
+                    for f_i in range(total_frames):
+                        bg = _blank_background(640, 480, cam_code, seed=idx * 100 + f_i)
+                        if idx != 3 and 3 <= f_i <= 13:
+                            frames.append(_paste_patch(bg, patch_face, 220 + (f_i - 3) * 8, 135))
+                        else:
+                            frames.append(bg)
+                    clip_meta = _write_clip(clip_path, frames, fps=4.0)
+                    stored_vid = store.put_file("video", clip_path, ext="mp4")
+                    vid_media = MediaObject(
+                        storage_key=stored_vid.storage_key,
+                        media_type="video",
+                        mime_type="video/mp4",
+                        size_bytes=stored_vid.size_bytes,
+                        checksum=stored_vid.checksum,
+                        original_filename=clip_path.name,
+                        duration_seconds=clip_meta["duration_seconds"],
+                        is_active=True,
+                    )
+                    db.add(vid_media)
+                    db.flush()
+                    vs_row = db.scalar(select(VideoSource).where(VideoSource.camera_id == cam.id))
+                    if vs_row is None:
+                        vs_row = VideoSource(camera_id=cam.id, protocol="UPLOAD", enabled=True)
+                        db.add(vs_row)
+                    vs_row.protocol = "UPLOAD"
+                    vs_row.upload_media_id = vid_media.id
+                    vs_row.enabled = True
+                    cam.status = "configured"
+                    cam.last_test_message = "DEMO synthetic clip attached"
+                    db.commit()
+                    clips_attached += 1
+    finally:
+        if engine is not None:
+            engine.dispose()
+
+    print(
+        f"demo-prepare ok facility={args.facility} plans={plans_ready} "
+        f"cameras={cams_ready} clips_attached={clips_attached} "
+        f"locations_created={len(sample_res['locations_created'])}"
+    )
+    return 0
+
+
+def cmd_authz_matrix(args: argparse.Namespace) -> int:
+    from pathlib import Path
+
+    from app.auth.matrix import (
+        render_authorization_matrix_markdown,
+        verify_route_policies,
+        write_authorization_matrix_doc,
+    )
+    from app.main import create_app
+
+    app = create_app()
+    mismatches = verify_route_policies(app)
+    if mismatches:
+        for err in mismatches:
+            print(f"authz-matrix error: {err}")
+        return 1
+    if args.write:
+        from app.services.audit_service import write_audit_actions_doc
+
+        target = Path(args.out).resolve() if args.out else None
+        written = write_authorization_matrix_doc(app, target)
+        print(f"Wrote authorization matrix: {written}")
+        if not args.out:
+            aud_written = write_audit_actions_doc()
+            print(f"Wrote audit actions doc: {aud_written}")
+    else:
+        print(render_authorization_matrix_markdown(app))
+    return 0
+
+
+def cmd_security_check(args: argparse.Namespace) -> int:
+    import json
+
+    from app.services.security_check_service import run_security_check_sync
+
+    settings = get_settings()
+    engine, sf = _open_cli_session_factory(getattr(args, "database_url", None))
+    try:
+        with sf() as db:
+            report = run_security_check_sync(db, settings=settings, check_host_acls=True)
+    finally:
+        if engine is not None:
+            engine.dispose()
+
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        print(
+            f"security-check overall={report['overall_status']} mode={report['deployment_mode']} "
+            f"pass={report['summary']['pass']} warn={report['summary']['warn']} fail={report['summary']['fail']}"
+        )
+        for chk in report["checks"]:
+            print(f"[{chk['status']}] {chk['id']}: {chk['message']}")
+            if chk.get("remediation"):
+                print(f"       remediation: {chk['remediation']}")
+
+    return 1 if report["summary"]["fail"] > 0 else 0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -520,6 +947,8 @@ def build_parser() -> argparse.ArgumentParser:
     pb_create.add_argument("--database-url", required=False, help="Override SQLite DATABASE_URL")
     pb_create.add_argument("--storage-root", required=False, help="Override STORAGE_ROOT")
     pb_create.add_argument("--backup-dir", required=False, help="Override BACKUP_DIR")
+    pb_create.add_argument("--include-videos", action="store_true", help="Include raw uploaded videos (excluded by default)")
+    pb_create.add_argument("--allow-active", action="store_true", help="Allow backup while processing/stream sessions are active")
     pb_create.set_defaults(func=cmd_backup_create)
 
     pb_verify = bak_sub.add_parser("verify", help="Verify backup archive signatures, hashes, and SQLite integrity")
@@ -531,9 +960,10 @@ def build_parser() -> argparse.ArgumentParser:
     pb_list.add_argument("--backup-dir", required=False, help="Override BACKUP_DIR")
     pb_list.set_defaults(func=cmd_backup_list)
 
-    pb_prune = bak_sub.add_parser("prune", help="Remove backups beyond retention count")
+    pb_prune = bak_sub.add_parser("prune", help="Remove backups beyond retention count (dry-run by default)")
     pb_prune.add_argument("--keep", type=int, required=False, help="Number of newest backups to retain")
     pb_prune.add_argument("--backup-dir", required=False, help="Override BACKUP_DIR")
+    pb_prune.add_argument("--execute", action="store_true", help="Actually delete pruned backup directories")
     pb_prune.set_defaults(func=cmd_backup_prune)
 
     p_restore = sub.add_parser("restore", help="Verify and restore encrypted backup to target database & storage")
@@ -552,6 +982,35 @@ def build_parser() -> argparse.ArgumentParser:
     p_int.add_argument("--database-url", required=False, help="Override SQLite DATABASE_URL")
     p_int.add_argument("--storage-root", required=False, help="Override STORAGE_ROOT")
     p_int.set_defaults(func=cmd_check_integrity)
+
+    p_sfp = sub.add_parser("sample-floorplans", help="Generate clean sample floor-plan PNG assets and optional DB locations")
+    sfp_sub = p_sfp.add_subparsers(dest="sample_floorplans_cmd", required=True)
+    p_sfp_create = sfp_sub.add_parser("create", help="Create sample floor-plan PNG files in --out directory")
+    p_sfp_create.add_argument("--out", required=True, help="Destination directory for sample PNG assets")
+    p_sfp_create.add_argument("--create-locations", action="store_true", help="Create sample facilities and floor locations in DB")
+    p_sfp_create.add_argument("--database-url", required=False, help="Override SQLite DATABASE_URL")
+    p_sfp_create.set_defaults(func=cmd_sample_floorplans_create)
+
+    p_font = sub.add_parser("pdf-font-test", help="Generate a 1-page PDF testing Latin, Devanagari, Telugu & replacement fallback")
+    p_font.add_argument("--out", required=True, help="Output PDF path")
+    p_font.set_defaults(func=cmd_pdf_font_test)
+
+    p_demo = sub.add_parser("demo-prepare", help="Idempotently prepare sample floor plans, DEMO cameras, placements, and optional synthetic clips")
+    p_demo.add_argument("--facility", choices=("station", "mall"), default="station", help="Sample facility preset")
+    p_demo.add_argument("--clips-from", required=False, help="Optional volunteer face photo path to render 4 local synthetic MP4s")
+    p_demo.add_argument("--database-url", required=False, help="Override SQLite DATABASE_URL")
+    p_demo.add_argument("--storage-root", required=False, help="Override STORAGE_ROOT")
+    p_demo.set_defaults(func=cmd_demo_prepare)
+
+    p_authz = sub.add_parser("authz-matrix", help="Verify and print/write the live FastAPI authorization matrix")
+    p_authz.add_argument("--write", action="store_true", help="Write docs/authorization-matrix.md and docs/audit-actions.md")
+    p_authz.add_argument("--out", required=False, help="Optional custom Markdown output path")
+    p_authz.set_defaults(func=cmd_authz_matrix)
+
+    p_sec = sub.add_parser("security-check", help="Run host, TLS, key, password, permission, time-sync, and operational security checks")
+    p_sec.add_argument("--json", action="store_true", help="Print JSON output")
+    p_sec.add_argument("--database-url", required=False, help="Override SQLite DATABASE_URL")
+    p_sec.set_defaults(func=cmd_security_check)
 
     return parser
 

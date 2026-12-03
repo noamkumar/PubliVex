@@ -30,18 +30,18 @@ def _validate_host_literal(host: str, field_name: str) -> None:
         raise AppError(422, "VALIDATION_ERROR", "Hostname is required.", {field_name: "Hostname is required."})
 
     lower_host = host.lower().strip("[]")
-    if lower_host == "0.0.0.0":
+    try:
+        ip_obj = ipaddress.ip_address(lower_host)
+    except ValueError:
+        return
+
+    if ip_obj.is_unspecified:
         raise AppError(
             422,
             "VALIDATION_ERROR",
             "Host 0.0.0.0 is not allowed.",
             {field_name: "Host 0.0.0.0 is not allowed."},
         )
-
-    try:
-        ip_obj = ipaddress.ip_address(lower_host)
-    except ValueError:
-        return
 
     if isinstance(ip_obj, ipaddress.IPv4Address) and ip_obj in LINK_LOCAL_V4:
         raise AppError(

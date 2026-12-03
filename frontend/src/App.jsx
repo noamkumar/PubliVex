@@ -5,9 +5,11 @@ import { ToastProvider } from './context/ToastContext'
 import { MainLayout } from './layouts/MainLayout'
 import { AlertsPage } from './pages/AlertsPage'
 import { CameraManagementPage } from './pages/CameraManagementPage'
+import { ChangePasswordPage } from './pages/ChangePasswordPage'
 import { DashboardPage } from './pages/DashboardPage'
 import { DetectionHistoryPage } from './pages/DetectionHistoryPage'
 import { FaceRegistrationPage } from './pages/FaceRegistrationPage'
+import { FloorPlansPage } from './pages/FloorPlansPage'
 import { LoginPage } from './pages/LoginPage'
 import { MobileCameraPage } from './pages/MobileCamera'
 import { MonitoringPage } from './pages/MonitoringPage'
@@ -22,6 +24,14 @@ export function AppRoutes() {
   return (
     <Routes>
       <Route path="/login" element={<LoginPage />} />
+      <Route
+        path="/change-password"
+        element={
+          <ProtectedRoute allowedRoles={['admin', 'operator']} allowDuringPasswordChange>
+            <ChangePasswordPage />
+          </ProtectedRoute>
+        }
+      />
 
       <Route
         element={
@@ -45,6 +55,14 @@ export function AppRoutes() {
           element={
             <ProtectedRoute allowedRoles={['admin']}>
               <CameraManagementPage />
+            </ProtectedRoute>
+          }
+        />
+        <Route
+          path="/floor-plans"
+          element={
+            <ProtectedRoute allowedRoles={['admin']}>
+              <FloorPlansPage />
             </ProtectedRoute>
           }
         />

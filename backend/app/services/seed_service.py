@@ -6,29 +6,35 @@ from sqlalchemy.orm import Session
 from app.auth.security import hash_password
 from app.config import Settings
 from app.models.facility import Facility, Location
-from app.models.user import User
+from app.models.user import ALL_USER_PERMISSIONS, User, UserPermission
 
 
 def seed_initial_data(db: Session, settings: Settings) -> None:
     """Seed initial demo/bootstrap users and optional example facilities on an empty database."""
     user_count = db.scalar(select(func.count(User.id))) or 0
     if user_count == 0:
-        db.add_all(
-            [
-                User(
-                    username="admin",
-                    password_hash=hash_password(settings.SEED_ADMIN_PASSWORD),
-                    role="admin",
-                    is_active=True,
-                ),
-                User(
-                    username="operator",
-                    password_hash=hash_password(settings.SEED_OPERATOR_PASSWORD),
-                    role="operator",
-                    is_active=True,
-                ),
-            ]
+        admin_user = User(
+            username="admin",
+            display_name="Administrator",
+            password_hash=hash_password(settings.SEED_ADMIN_PASSWORD),
+            role="admin",
+            is_active=True,
+            must_change_password=True,
+            camera_scope="all",
         )
+        op_user = User(
+            username="operator",
+            display_name="Operator",
+            password_hash=hash_password(settings.SEED_OPERATOR_PASSWORD),
+            role="operator",
+            is_active=True,
+            must_change_password=True,
+            camera_scope="all",
+        )
+        db.add_all([admin_user, op_user])
+        db.flush()
+        for perm in ALL_USER_PERMISSIONS:
+            db.add(UserPermission(user_id=op_user.id, permission=perm))
         db.flush()
 
     if settings.SEED_EXAMPLE_FACILITIES:

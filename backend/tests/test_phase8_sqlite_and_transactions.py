@@ -438,3 +438,281 @@ def test_event_writer_dedup_across_restart_and_inactive_guard(app_ctx) -> None:
     assert set(store.list_keys("detection_evidence")) == files_before
     with SessionLocal() as db:
         assert db.scalar(select(func.count(Detection.id)).where(Detection.person_id == p_id)) == 1
+
+
+def test_sqlite_multithread_pragmas_health_match_and_begin_immediate_sql(app_ctx, tmp_path: Path) -> None:
+    """Verify C2 configured PRAGMAs across threads & /api/system/health, plus BEGIN IMMEDIATE SQL emission."""
+    import threading
+    from sqlalchemy import event
+
+    client: TestClient = app_ctx["client"]
+    engine = app_ctx["engine"]
+    SessionLocal = app_ctx["SessionLocal"]
+    cfg = app_ctx["app"].state.mobile_runtime.settings
+
+    # 1) Read PRAGMAs from fresh sessions across 4 worker threads
+    sync_code_map = {0: "OFF", 1: "NORMAL", 2: "FULL", 3: "EXTRA"}
+
+    def _read_thread_pragmas(_idx: int) -> dict[str, object]:
+        with SessionLocal() as db:
+            return {
+                "foreign_keys": int(db.execute(text("PRAGMA foreign_keys")).scalar()),
+                "journal_mode": str(db.execute(text("PRAGMA journal_mode")).scalar()).lower(),
+                "synchronous": int(db.execute(text("PRAGMA synchronous")).scalar()),
+                "busy_timeout": int(db.execute(text("PRAGMA busy_timeout")).scalar()),
+                "secure_delete": int(db.execute(text("PRAGMA secure_delete")).scalar()),
+            }
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(_read_thread_pragmas, range(4)))
+
+    for r in results:
+        assert r["foreign_keys"] == 1
+        assert r["journal_mode"] == "wal"
+        assert sync_code_map[int(r["synchronous"])] == cfg.SQLITE_SYNCHRONOUS.upper()
+        assert r["busy_timeout"] == cfg.SQLITE_BUSY_TIMEOUT_MS
+        assert r["secure_delete"] == 1
+
+    # 2) Verify /api/system/health reports live PRAGMAs matching configured defaults (FULL + 10000)
+    health_resp = client.get("/api/system/health")
+    assert health_resp.status_code == 200
+    db_info = health_resp.json()["database"]
+    assert db_info["journal_mode"] == "wal"
+    assert db_info["synchronous"] == cfg.SQLITE_SYNCHRONOUS.upper() == "FULL"
+    assert db_info["synchronous_raw"] == 2
+    assert db_info["busy_timeout_ms"] == cfg.SQLITE_BUSY_TIMEOUT_MS == 10000
+    assert db_info["secure_delete"] is True
+    assert db_info["foreign_keys"] is True
+    assert db_info["pragmas"] == {
+        "synchronous": 2,
+        "synchronous_name": "FULL",
+        "busy_timeout": 10000,
+        "journal_mode": "wal",
+        "secure_delete": 1,
+        "foreign_keys": 1,
+    }
+
+    # 3) Custom configured values also propagate cleanly into a dedicated app engine
+    custom_db = tmp_path / "custom_pragma.db"
+    custom_cfg = cfg.model_copy(
+        update={
+            "DATABASE_URL": f"sqlite:///{custom_db.as_posix()}",
+            "SQLITE_SYNCHRONOUS": "NORMAL",
+            "SQLITE_BUSY_TIMEOUT_MS": 6500,
+        }
+    )
+    eng_custom = build_engine(custom_cfg.DATABASE_URL, settings=custom_cfg)
+    sql_emitted: list[str] = []
+
+    @event.listens_for(eng_custom, "before_cursor_execute")
+    def _record_sql(_conn, _cursor, statement, _params, _ctx, _many) -> None:
+        if statement.strip().upper().startswith("BEGIN"):
+            sql_emitted.append(statement.strip().upper())
+
+    try:
+        Base.metadata.create_all(eng_custom)
+        from sqlalchemy.orm import sessionmaker as _sm
+
+        LocalCustom = _sm(bind=eng_custom, autoflush=False, autocommit=False, expire_on_commit=False)
+        with LocalCustom() as s:
+            assert s.execute(text("PRAGMA synchronous")).scalar() == 1
+            assert s.execute(text("PRAGMA busy_timeout")).scalar() == 6500
+            sql_emitted.clear()
+            with immediate_transaction(s):
+                s.execute(text("SELECT 1"))
+            assert "BEGIN IMMEDIATE" in sql_emitted, sql_emitted
+
+            sql_emitted.clear()
+            run_with_sqlite_retry(s, lambda sess: sess.execute(text("SELECT 1")), immediate=True)
+            assert "BEGIN IMMEDIATE" in sql_emitted, sql_emitted
+    finally:
+        eng_custom.dispose()
+
+
+def test_sqlite_busy_retry_succeeds_within_budget_and_hindi_wildcards(app_ctx, tmp_path: Path) -> None:
+    """Verify transient lock retry succeeds cleanly + Hindi/wildcard search escaping."""
+    import threading
+    import time
+    from sqlalchemy.orm import sessionmaker as _sm
+
+    db_file: Path = app_ctx["db_file"]
+    settings = app_ctx["settings"]
+    client: TestClient = app_ctx["client"]
+    SessionLocal = app_ctx["SessionLocal"]
+    admin_hdr = auth_header(client, "admin", "admin123")
+    op_hdr = auth_header(client, "operator", "operator123")
+
+    # 1) Lock held briefly on another connection (< retry budget) -> succeeds after retry
+    reset_sqlite_stats()
+    low_cfg = settings.model_copy(update={"SQLITE_BUSY_TIMEOUT_MS": 500, "SQLITE_WRITE_RETRIES": 5})
+    eng2 = build_engine(settings.DATABASE_URL, settings=low_cfg)
+    lock_acquired = threading.Event()
+
+    def _brief_locker() -> None:
+        conn = sqlite3.connect(db_file, isolation_level=None, timeout=1.0)
+        try:
+            conn.execute("BEGIN EXCLUSIVE")
+            lock_acquired.set()
+            time.sleep(0.18)
+            conn.execute("ROLLBACK")
+        finally:
+            conn.close()
+
+    t = threading.Thread(target=_brief_locker, daemon=True)
+    t.start()
+    assert lock_acquired.wait(timeout=3.0)
+    try:
+        Local2 = _sm(bind=eng2, autoflush=False, autocommit=False, expire_on_commit=False)
+        with Local2() as s2:
+            res = run_with_sqlite_retry(s2, lambda sess: int(sess.execute(text("SELECT 42")).scalar() or 0), immediate=True)
+            assert res == 42
+    finally:
+        t.join(timeout=3.0)
+        eng2.dispose()
+
+    # 2) Hindi search + LIKE wildcard escaping (% and _ and \)
+    with SessionLocal() as db:
+        _seed_person_with_embedding(db, settings, case_ref="CASE-HI-1", display_name="प्रिया शर्मा")
+        _seed_person_with_embedding(db, settings, case_ref="CASE-WC_50%", display_name="Wild_Card%User\\Test")
+        db.commit()
+
+    r_hi = client.get("/api/persons", headers=op_hdr, params={"q": "प्रिया"})
+    assert r_hi.status_code == 200
+    assert [x["case_ref"] for x in r_hi.json()["items"]] == ["CASE-HI-1"]
+
+    r_pct = client.get("/api/persons", headers=op_hdr, params={"q": "%"})
+    assert r_pct.status_code == 200
+    assert [x["case_ref"] for x in r_pct.json()["items"]] == ["CASE-WC_50%"]
+
+    r_und = client.get("/api/persons", headers=op_hdr, params={"q": "WC_50"})
+    assert r_und.status_code == 200
+    assert [x["case_ref"] for x in r_und.json()["items"]] == ["CASE-WC_50%"]
+
+
+def test_phase8_concurrent_8_requests_limits_and_duplicate_conflicts(app_ctx, tmp_path: Path) -> None:
+    """8 concurrent enable-camera, 8 concurrent start-session, and 8 duplicate case_ref/camera_code races."""
+    client: TestClient = app_ctx["client"]
+    SessionLocal = app_ctx["SessionLocal"]
+    settings = app_ctx["settings"]
+    admin_hdr = auth_header(client, "admin", "admin123")
+
+    fac = client.post("/api/facilities", headers=admin_hdr, json={"name": "ConcHub", "facility_type": "custom"}).json()
+    loc = client.post(
+        f"/api/facilities/{fac['id']}/locations",
+        headers=admin_hdr,
+        json={"name": "ConcGate", "location_type": "zone"},
+    ).json()
+
+    # Create 8 disabled cameras sequentially, then race 8 simultaneous /enable calls (limit = 4)
+    cam_ids: list[int] = []
+    for i in range(8):
+        r = client.post(
+            "/api/cameras",
+            headers=admin_hdr,
+            json={
+                "camera_code": f"CONC-CAM-{i}",
+                "name": f"Conc Cam {i}",
+                "source_type": "MOBILE",
+                "source_mode": "LIVE",
+                "facility_id": fac["id"],
+                "location_id": loc["id"],
+                "is_enabled": False,
+            },
+        )
+        assert r.status_code == 201
+        cam_ids.append(int(r.json()["id"]))
+
+    def _enable_one(cid: int) -> int:
+        return client.post(f"/api/cameras/{cid}/enable", headers=admin_hdr).status_code
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        enable_codes = list(pool.map(_enable_one, cam_ids))
+    assert enable_codes.count(200) == 4
+    assert enable_codes.count(409) == 4
+
+    # 8 concurrent duplicate camera_code creates -> exactly 1 succeeds (201), rest get 409
+    def _create_dup_cam(_idx: int) -> int:
+        return client.post(
+            "/api/cameras",
+            headers=admin_hdr,
+            json={
+                "camera_code": "CONC-DUP-CODE",
+                "name": "Duplicate Race Cam",
+                "source_type": "CCTV",
+                "source_mode": "RECORDED",
+                "facility_id": fac["id"],
+                "location_id": loc["id"],
+                "is_enabled": False,
+            },
+        ).status_code
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        cam_dup_codes = list(pool.map(_create_dup_cam, range(8)))
+    assert cam_dup_codes.count(201) == 1
+    assert cam_dup_codes.count(409) == 7
+
+    # 8 concurrent duplicate case_ref person profile creates -> exactly 1 succeeds (201), rest get 409
+    def _create_dup_person(_idx: int) -> int:
+        return client.post(
+            "/api/persons",
+            headers=admin_hdr,
+            json={
+                "case_ref": "CONC-DUP-PERSON",
+                "display_name": "Race Person",
+                "case_type": "other",
+            },
+        ).status_code
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        p_dup_codes = list(pool.map(_create_dup_person, range(8)))
+    assert p_dup_codes.count(201) == 1
+    assert p_dup_codes.count(409) == 7
+
+    # 8 concurrent processing session reservations across 8 separate DB sessions -> at most 4 active
+    from app.errors import AppError as _AppError
+    from app.models.camera import Camera as _Camera
+
+    with SessionLocal() as db:
+        admin_user = db.scalar(select(User).where(User.username == "admin"))
+        admin_id = admin_user.id
+        for idx, cid in enumerate(cam_ids):
+            c_row = db.get(_Camera, cid)
+            c_row.is_enabled = True
+            c_row.status = "configured"
+        db.commit()
+
+    def _reserve_session(cid: int) -> str:
+        import uuid
+
+        with SessionLocal() as s:
+            try:
+                with immediate_transaction(s, auto_commit=False):
+                    active_total = s.scalar(
+                        select(func.count(ProcessingSession.id)).where(
+                            ProcessingSession.status.in_(("starting", "running", "reconnecting", "waiting_for_source", "stopping"))
+                        )
+                    ) or 0
+                    if active_total >= settings.MAX_CONCURRENT_PROCESSING:
+                        s.rollback()
+                        raise _AppError(409, "PROCESSING_LIMIT_REACHED", "limit")
+                    s.add(
+                        ProcessingSession(
+                            id=uuid.uuid4().hex,
+                            camera_id=cid,
+                            source_type="MOBILE",
+                            source_mode="LIVE",
+                            status="starting",
+                            sample_fps=2.0,
+                            max_frame_side=960,
+                            started_by=admin_id,
+                        )
+                    )
+                    s.commit()
+                    return "ok"
+            except _AppError as exc:
+                return exc.code
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        sess_outcomes = list(pool.map(_reserve_session, cam_ids))
+    assert sess_outcomes.count("ok") == 4
+    assert sess_outcomes.count("PROCESSING_LIMIT_REACHED") == 4

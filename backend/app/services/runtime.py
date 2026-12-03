@@ -66,6 +66,14 @@ class MobileRuntime:
                 "stream": event.summary,
             }
         )
+        await self.status_hub.broadcast_notification(
+            {
+                "type": "camera_status",
+                "camera_id": event.camera_id,
+                "status": status_value,
+                "reason": event.reason,
+            }
+        )
 
         if event.event_type == "session_ended":
             await self.status_hub.notify_mobile_session(
@@ -122,6 +130,7 @@ class AppRuntime(MobileRuntime):
         analysis_scheduler: Any = None,
         face_match_consumer: Any = None,
         retention_worker: Any = None,
+        health_monitor: Any = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
@@ -137,6 +146,7 @@ class AppRuntime(MobileRuntime):
         self.analysis_scheduler = analysis_scheduler
         self.face_match_consumer = face_match_consumer
         self.retention_worker = retention_worker
+        self.health_monitor = health_monitor
 
     async def on_analysis_state_change(self, camera_id: int, analysis_summary: dict[str, Any]) -> None:
         from app.services import processing_service
@@ -211,6 +221,15 @@ class AppRuntime(MobileRuntime):
             await self.status_hub.maybe_broadcast_stats(event.camera_id + 1_000_000, payload)
         else:
             await self.status_hub.broadcast_status(payload)
+            await self.status_hub.broadcast_notification(
+                {
+                    "type": "camera_status",
+                    "camera_id": event.camera_id,
+                    "camera_code": event.camera_code,
+                    "status": event.camera_status,
+                    "reason": event.reason,
+                }
+            )
             await self.frame_hub.broadcast_status(
                 event.camera_id,
                 {
@@ -233,6 +252,7 @@ def build_mobile_runtime(
     testing_fake_face_engine: FakeFaceEngine | None = None,
 ) -> AppRuntime:
     import asyncio
+    from app.services.alert_service import CameraHealthMonitor
     from app.services.analysis.event_writer import EventWriter
     from app.services.analysis.gallery_cache import GalleryCache
     from app.services.analysis.scheduler import AnalysisScheduler, FaceMatchConsumer
@@ -247,6 +267,14 @@ def build_mobile_runtime(
     frame_hub = FramePreviewHub(ticket_ttl_seconds=settings.WS_TICKET_TTL_SECONDS)
     rate_limiter = mobile_service.SignalingRateLimiter(max_per_min=settings.SIGNALING_RATE_LIMIT_PER_MIN)
     enroll_rate_limiter = mobile_service.SignalingRateLimiter(max_per_min=settings.ENROLL_RATE_LIMIT_PER_MIN)
+
+    async def _on_candidate_persisted(summary: dict[str, Any]) -> None:
+        det_ws = summary.get("detection_ws_payload")
+        if det_ws is not None:
+            await status_hub.broadcast_notification(det_ws)
+        al_ws = summary.get("alert_ws_payload")
+        if al_ws is not None:
+            await status_hub.broadcast_notification(al_ws)
 
     face_cfg = FaceEngineConfig(
         model_name=settings.FACE_MODEL_NAME,
@@ -267,8 +295,14 @@ def build_mobile_runtime(
     media_store.ensure_dirs()
     settings_manager = MatchingSettingsManager(settings)
     gallery_cache = GalleryCache(settings)
-    event_writer = EventWriter(settings=settings, session_factory=session_factory, media_store=media_store)
+    event_writer = EventWriter(
+        settings=settings,
+        session_factory=session_factory,
+        media_store=media_store,
+        on_candidate_persisted=_on_candidate_persisted,
+    )
     retention_worker = RetentionWorker(settings=settings, session_factory=session_factory, store=media_store)
+    health_monitor = CameraHealthMonitor(settings=settings, session_factory=session_factory)
 
     gw_config = MobileGatewayConfig(
         max_width=settings.MOBILE_VIDEO_MAX_WIDTH,
@@ -357,6 +391,7 @@ def build_mobile_runtime(
     )
     analysis_scheduler.attach_pipeline(stream_manager=stream_manager, frame_bus=frame_bus)
     session_guard.attach_stream_manager(stream_manager)
+    session_guard.attach_ws_hubs(status_hub=status_hub, frame_hub=frame_hub, settings=settings)
 
     runtime = AppRuntime(
         settings=settings,
@@ -380,7 +415,9 @@ def build_mobile_runtime(
         analysis_scheduler=analysis_scheduler,
         face_match_consumer=face_match_consumer,
         retention_worker=retention_worker,
+        health_monitor=health_monitor,
     )
+    health_monitor.attach_runtime(runtime)
     return runtime
 
 

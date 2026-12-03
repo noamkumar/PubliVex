@@ -19,7 +19,7 @@ Outside `sqlite_support.py`, `backend.py`, and Alembic migrations (`backend/app/
 
 | Concern | Current SQLite Implementation (`sqlite_support.py`) |
 | --- | --- |
-| Connection lifecycle & PRAGMAs | `connect` listener sets `isolation_level = None`, registers `casefold(1)` deterministic UDF, and runs `PRAGMA foreign_keys=ON`, `journal_mode=WAL`, `synchronous=NORMAL`, `busy_timeout=5000`, `wal_autocheckpoint=1000`, `temp_store=MEMORY`, `secure_delete=ON`. |
+| Connection lifecycle & PRAGMAs | `connect` listener sets `isolation_level = None`, registers `casefold(1)` deterministic UDF, and runs `PRAGMA foreign_keys=ON`, `journal_mode=WAL`, `synchronous=FULL`, `busy_timeout=10000`, `wal_autocheckpoint=1000`, `temp_store=MEMORY`, `secure_delete=ON`. |
 | Write serialization | `begin` listener honors thread-local `BEGIN DEFERRED` / `BEGIN IMMEDIATE`; `sqlite_begin_immediate()` closes any prior read-only snapshot cleanly before `BEGIN IMMEDIATE`; `sqlite_write_with_retry()` retries transient `SQLITE_BUSY` with exponential backoff (`503 DB_BUSY`). |
 | Unicode search | `sqlite_casefold_contains()` invokes registered SQLite `casefold(col)` UDF with `LIKE ... ESCAPE '\'`. |
 | Timestamps (`UTCTimestamp`) | Stores canonical 27-char UTC ISO strings (`YYYY-MM-DDTHH:MM:SS.ffffffZ`) in SQLite; returns aware UTC `datetime` on read. |

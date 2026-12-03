@@ -16,14 +16,100 @@ vi.mock('../services/api', async (importOriginal) => {
     fetchPersonImageBlob: vi.fn(),
     getTimelinePersons: vi.fn(),
     getPersonTimeline: vi.fn(),
+    getPersonTimelineMap: vi.fn(),
+    getAlerts: vi.fn(),
+    getAlertsSummary: vi.fn(),
+    getPersonReport: vi.fn(),
+    getDashboardSummary: vi.fn(),
+    getDashboardSeries: vi.fn(),
   }
 })
 
 describe('Detection History (Real Phase 6), Chronological Timeline Gaps, Alerts, and Reports', () => {
   beforeEach(() => {
-    api.resetDemoData()
     vi.clearAllMocks()
     api.getCameras.mockResolvedValue([{ id: 3, camera_id: 'CAM-03', name: 'North Gate' }])
+    api.getAlertsSummary.mockResolvedValue({ open_total: 1, elevated_open: 0, acknowledged_total: 0, unacked_warn_count: 0 })
+    api.getAlerts.mockResolvedValue({
+      items: [
+        {
+          id: 11,
+          alert_type: 'camera_offline',
+          priority: 'normal',
+          severity: 'medium',
+          status: 'open',
+          resolution: null,
+          camera_id: 3,
+          camera_code: 'CAM-03',
+          camera_name: 'North Gate',
+          location_path: 'Station / North',
+          occurrence_count: 1,
+          age_seconds: 120,
+          is_unacked_warn: false,
+          created_at: '2026-11-30T10:00:00Z',
+          created_at_display: '2026-11-30 10:00:00 UTC',
+        },
+      ],
+      total: 1,
+      page: 1,
+      page_size: 25,
+    })
+    api.getPersonTimelineMap.mockResolvedValue({
+      person: { person_id: 10, case_ref: 'CASE-003' },
+      legend: 'Numbers show the order of sightings, not a route. Gaps are unknown.',
+      plans: [],
+      unplaced_cameras: [],
+      stale_placements: [],
+      unplaced_events: [],
+    })
+    api.getPersonReport.mockResolvedValue({
+      header: {
+        report_type: 'person',
+        policy: 'confirmed_and_pending',
+        timezone: 'UTC',
+        generated_by: 'operator',
+        generated_at_local: '2026-11-30 10:05:00 UTC',
+        calibration: { calibrated: false, label: 'NOT CALIBRATED' },
+        disclaimer: 'Scores are similarity values, not identity probabilities.',
+      },
+      sections: [],
+      totals: { persons: 0, total_events: 0, verified: 0, pending: 0, rejected: 0, unplaced_events: 0 },
+    })
+    api.getDashboardSummary.mockResolvedValue({
+      timezone: 'UTC',
+      generated_at_local: '2026-11-30 10:05:00 UTC',
+      calibration: { calibrated: false, label: 'NOT CALIBRATED' },
+      kpis: {
+        registered_faces: 7,
+        total_active_persons: 7,
+        cameras_online: 1,
+        cameras_enabled: 1,
+        cameras_total: 1,
+        max_active_sources: 4,
+        active_processing_sources: 0,
+        max_concurrent_processing: 4,
+        candidate_events_today: 2,
+        verified_today: 1,
+        pending_today: 1,
+        rejected_today: 0,
+        reviewed_today: 1,
+        pending_reviews: 4,
+        total_detections: 12,
+        open_alerts: 1,
+        elevated_open_alerts: 0,
+      },
+      live_candidate_feed: [],
+      recent_alerts: [],
+      camera_strip: [{ id: 3, camera_code: 'CAM-03', name: 'North Gate', location_path: 'Station / North', is_enabled: true, status: 'online' }],
+      processing_rows: [{ camera_id: 3, camera_code: 'CAM-03', location_path: 'Station / North', session_state: 'idle', analysis_state: 'off', coverage_ratio: 0, low_coverage_warning: false }],
+      compact_floor_plans: [],
+    })
+    api.getDashboardSeries.mockResolvedValue({
+      timezone: 'UTC',
+      buckets: [],
+      by_camera: [],
+      totals: { placed_total: 0, time_unknown_count: 0 },
+    })
     api.getPersons.mockResolvedValue({
       items: [{ id: 10, case_ref: 'CASE-003', display_name: 'Sample Case' }],
       total: 7,
@@ -283,7 +369,7 @@ describe('Detection History (Real Phase 6), Chronological Timeline Gaps, Alerts,
     renderWithApp('/tracking', OPERATOR_USER)
 
     await waitFor(() => {
-      expect(screen.getByText('Cross-Camera Sighting Timeline')).toBeInTheDocument()
+      expect(screen.getByText(/Cross-Camera Sighting Timeline/i)).toBeInTheDocument()
     })
 
     await waitFor(() => {
@@ -295,35 +381,37 @@ describe('Detection History (Real Phase 6), Chronological Timeline Gaps, Alerts,
     expect(within(screen.getByRole('banner')).queryByText('DEMO DATA')).not.toBeInTheDocument()
   })
 
-  it('renders Alerts tabs, Reports with disabled Phase 9 PDF button, and Dashboard real camera status without DEMO badge', async () => {
+  it('renders real Phase 9 Alerts tabs, operator-disabled Reports Export, and live Dashboard metrics without DEMO badge', async () => {
     renderWithApp('/alerts', OPERATOR_USER)
     await waitFor(() => {
-      expect(screen.getByText(/Camera-disconnect alerts are demo only/i)).toBeInTheDocument()
+      expect(screen.getByText(/Similarity scores are not probabilities; human verification is required/i)).toBeInTheDocument()
     })
-    fireEvent.click(screen.getByRole('tab', { name: 'Camera disconnected' }))
+    fireEvent.click(screen.getByRole('tab', { name: 'Camera Offline' }))
     await waitFor(() => {
-      expect(screen.getByText(/Demo Camera Disconnect: DEMO-CAM-05/i)).toBeInTheDocument()
+      expect(within(screen.getByTestId('alerts-list')).getByText(/CAM-03/)).toBeInTheDocument()
     })
 
+    cleanup()
     renderWithApp('/reports', OPERATOR_USER)
     await waitFor(() => {
-      expect(screen.getByText('Demo Incident & Detection Reports')).toBeInTheDocument()
+      expect(screen.getByText('Operational Sighting & Audit Reports')).toBeInTheDocument()
     })
-    const pdfBtn = screen.getByRole('button', { name: /Export PDF \(Phase 9\)/i })
-    expect(pdfBtn).toBeDisabled()
+    const exportBtn = screen.getByTestId('reports-export-button')
+    expect(exportBtn).toBeDisabled()
+    expect(screen.getByTestId('export-admin-only-note')).toHaveTextContent('Export requires an administrator')
 
     cleanup()
     renderWithApp('/', OPERATOR_USER)
     await waitFor(() => {
-      expect(screen.getByText('Detections per Camera (Demo)')).toBeInTheDocument()
-      expect(screen.getByTestId('dashboard-camera-status')).toBeInTheDocument()
+      expect(screen.getByText('Candidate Events Series')).toBeInTheDocument()
+      expect(screen.getByText('Processing Coverage & Camera Strip')).toBeInTheDocument()
     })
-    expect(screen.getByTestId('dashboard-camera-status').textContent).not.toContain('DEMO DATA')
+    expect(within(screen.getByRole('main')).queryByText('DEMO DATA')).not.toBeInTheDocument()
     const cardsSection = screen.getByLabelText('Dashboard summary cards')
     const facesCardTitle = within(cardsSection).getByText('Registered Faces')
     const facesCard = facesCardTitle.closest('div').parentElement.parentElement
     expect(facesCard.textContent).toContain('7')
-    expect(facesCard.textContent).toContain('Active enrolled in DB')
+    expect(facesCard.textContent).toContain('7 active profiles')
     expect(facesCard.textContent).not.toContain('DEMO DATA')
   })
 })

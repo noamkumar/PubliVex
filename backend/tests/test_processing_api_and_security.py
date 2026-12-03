@@ -282,9 +282,9 @@ def test_end_to_end_recorded_processing_frames_ws_and_status_ws(app_ctx, tmp_pat
     files_after = {p.name for p in storage_dir.rglob("*") if p.is_file()}
     assert files_before == files_after
 
-    # /api/system/health reflects phase 8
+    # /api/system/health reflects phase 10A
     h = client.get("/api/system/health")
-    assert h.status_code == 200 and h.json()["phase"] == "8"
+    assert h.status_code == 200 and h.json()["phase"] == "10A"
 
 
 def test_concurrency_limit_of_four_and_stop_disable_revocation_and_reconcile(
@@ -316,7 +316,10 @@ def test_concurrency_limit_of_four_and_stop_disable_revocation_and_reconcile(
     Base.metadata.create_all(bind=engine)
     SL = sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
     with SL() as sdb:
+        from tests.conftest import clear_test_must_change_password
+
         seed_initial_data(sdb, settings_5)
+        clear_test_must_change_password(sdb)
     app5 = create_app(custom_settings=settings_5)
 
     def _override():
@@ -449,7 +452,10 @@ def test_rtsp_secret_never_leaks_and_startup_reconcile(tmp_path: Path, caplog) -
     Base.metadata.create_all(bind=engine)
     SL = sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
     with SL() as db:
+        from tests.conftest import clear_test_must_change_password
+
         seed_initial_data(db, cfg)
+        clear_test_must_change_password(db)
         # Seed a stale crashed processing session from a prior run to verify startup reconcile
         from app.models.facility import Facility, Location
 
@@ -684,7 +690,10 @@ def test_rtsp_credential_isolation_across_cmdline_env_logs_stdio_db_and_api(tmp_
     Base.metadata.create_all(bind=engine)
     SL = sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
     with SL() as sdb:
+        from tests.conftest import clear_test_must_change_password
+
         seed_initial_data(sdb, cfg)
+        clear_test_must_change_password(sdb)
     app = create_app(custom_settings=cfg)
 
     def _over():

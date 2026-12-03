@@ -1,8 +1,7 @@
 # PubliVex
 
 Public-safety monitoring console.
-**Current status:** Phase 8 (Camera Registry & Clock Skew Offsets, Mobile WebRTC Streaming, Face Enrollment, Normalized Video Ingestion, Face Matching & Verification, Within-Camera ByteTrack, Cross-Camera Chronological Sighting Timeline, and Persistent SQLite WAL Storage, Retention, Admin Erasure, Integrity Verification, and Encrypted Backup/Restore).
-Alerts and reports remain **DEMO DATA** until Phase 9.
+**Current status:** Phase 10A (Security Hardening & Local Single-Machine Deployment — revocable DB sessions, brute-force lockout, forced first-login password change, operator camera scopes & 4 biometric permissions, `demo` vs `operational` authorization-record gates, TLS >= 1.2 serving via `python -m app.serve`, static SPA + CSP/security headers, secret-redacting rotating logs, admin audit viewer, configuration security checker, dependency/secret scans, and Windows PowerShell deployment scripts). All demo fixtures and mock APIs remain removed.
 
 ---
 
@@ -86,6 +85,27 @@ python -m app.cli deactivate-user --username patrol1
 
 Run inside `PubliVex\backend`:
 
+### Security & Deployment Operations (Phase 10A)
+
+See [docs/deployment.md](docs/deployment.md), [docs/administrator-guide.md](docs/administrator-guide.md), [docs/responsible-use.md](docs/responsible-use.md), [docs/authorization-matrix.md](docs/authorization-matrix.md), [docs/audit-actions.md](docs/audit-actions.md), [docs/security-scan-results.md](docs/security-scan-results.md), and [docs/phase10a-test-coverage.md](docs/phase10a-test-coverage.md).
+
+```powershell
+# Automated first-time Windows setup (or .\deploy\setup.ps1 -WhatIf)
+.\deploy\setup.ps1
+
+# Host/TLS/permission security check & live authorization matrix generation
+cd PubliVex\backend
+.\.venv\Scripts\python.exe -m app.cli security-check
+.\.venv\Scripts\python.exe -m app.cli authz-matrix --write
+
+# Dependency & secret scans (requires pip install -r requirements-dev.txt)
+.\.venv\Scripts\python.exe tools\security_scans.py
+.\.venv\Scripts\python.exe tools\scan_secrets.py
+
+# Production-mode single-worker HTTPS/HTTP + static SPA server
+.\.venv\Scripts\python.exe -m app.serve
+```
+
 #### SQLite Upgrades, Maintenance, Backups & Integrity (Phase 8)
 
 ```powershell
@@ -102,9 +122,14 @@ Run inside `PubliVex\backend`:
 # Integrity verification & WAL maintenance
 .\.venv\Scripts\python.exe -m app.cli check-integrity --deep --record
 .\.venv\Scripts\python.exe -m app.cli db-maintenance
+
+# Sample floor plans, PDF Noto font smoke sheet & walkthrough staging (Phase 9)
+.\.venv\Scripts\python.exe -m app.cli sample-floorplans create --out .\assets\sample_floorplans --create-locations
+.\.venv\Scripts\python.exe -m app.cli pdf-font-test --out .\pdf_font_test.pdf
+.\.venv\Scripts\python.exe -m app.cli demo-prepare --facility station --clips-from tests\fixtures\faces\person_a_front.jpg
 ```
 
-See [docs/data-model.md](docs/data-model.md), [docs/storage-and-retention.md](docs/storage-and-retention.md), [docs/backup-restore.md](docs/backup-restore.md), [docs/sqlite-operations.md](docs/sqlite-operations.md), and [docs/phase8-test-coverage.md](docs/phase8-test-coverage.md).
+See [docs/dashboard-alerts-reports.md](docs/dashboard-alerts-reports.md), [docs/floor-plans.md](docs/floor-plans.md), [docs/demo-walkthrough.md](docs/demo-walkthrough.md), [docs/data-model.md](docs/data-model.md), [docs/storage-and-retention.md](docs/storage-and-retention.md), [docs/backup-restore.md](docs/backup-restore.md), [docs/sqlite-operations.md](docs/sqlite-operations.md), [docs/phase8-test-coverage.md](docs/phase8-test-coverage.md), [docs/phase9-test-coverage.md](docs/phase9-test-coverage.md), and [docs/phase10a-test-coverage.md](docs/phase10a-test-coverage.md).
 
 #### Calibration & Test / Load Suites
 
@@ -126,6 +151,7 @@ python tools\ingest_load_test.py
 python tools\analysis_load_test.py --cctv-only --ort-intra-threads 4 --ort-inter-threads 1
 python tools\make_synthetic_multicam.py
 python tools\phase8_benchmarks.py --rows 100000 --iterations 25 --contention-seconds 30
+python tools\phase9_benchmarks.py
 ```
 
 *(Live RTSP server tests and CCTV load benchmarks use `mediamtx` via `MEDIAMTX_PATH` or `PATH`; see [docs/video-ingestion.md](docs/video-ingestion.md), [docs/face-matching.md](docs/face-matching.md), [docs/tracking-and-timeline.md](docs/tracking-and-timeline.md), [docs/matching-thresholds.md](docs/matching-thresholds.md), [docs/phase6-test-coverage.md](docs/phase6-test-coverage.md), and [docs/phase7-test-coverage.md](docs/phase7-test-coverage.md). For CPU deployments on 8–12+ logical CPUs, setting `FACE_ORT_INTRA_OP_THREADS=4` and `FACE_ORT_INTER_OP_THREADS=1` in `.env` is recommended; default `0` uses ONNX Runtime defaults.)*

@@ -8,6 +8,13 @@ import inspect
 import logging
 import multiprocessing
 from multiprocessing.connection import Connection
+import os
+from pathlib import Path
+import pickle
+import queue
+import struct
+import subprocess
+import sys
 import threading
 import time
 from typing import Any, Awaitable, Callable
@@ -23,6 +30,120 @@ from camera_engine.mobile.gateway import MobileStreamManager
 from camera_engine.mobile.sampler import MobileSlotSampler
 
 logger = logging.getLogger(__name__)
+_REPO_ROOT = str(Path(__file__).resolve().parents[1])
+_IPC_EOF = object()
+
+
+def _read_exact_stream(stream: Any, n: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = stream.read(n - len(buf))
+        if not chunk:
+            raise EOFError("Child IPC stdout closed")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+class _PopenPipeConn:
+    """Connection-compatible parent wrapper over subprocess.Popen stdin/stdout binary frames."""
+
+    def __init__(self, popen: subprocess.Popen[bytes]) -> None:
+        self._popen = popen
+        self._tx = popen.stdin
+        self._rx = popen.stdout
+        self._tx_lock = threading.Lock()
+        self._rx_queue: queue.Queue[Any] = queue.Queue()
+        self._closed = False
+        self._reader = threading.Thread(target=self._rx_loop, name=f"popen-rx-{popen.pid}", daemon=True)
+        self._reader.start()
+
+    def _rx_loop(self) -> None:
+        try:
+            assert self._rx is not None
+            while not self._closed:
+                hdr = _read_exact_stream(self._rx, 4)
+                (size,) = struct.unpack(">I", hdr)
+                raw = _read_exact_stream(self._rx, size)
+                self._rx_queue.put(pickle.loads(raw))
+        except Exception:
+            self._rx_queue.put(_IPC_EOF)
+
+    def poll(self, timeout: float = 0.0) -> bool:
+        if not self._rx_queue.empty():
+            return True
+        if timeout <= 0.0:
+            return False
+        try:
+            item = self._rx_queue.get(timeout=float(timeout))
+        except queue.Empty:
+            return False
+        self._rx_queue.put(item)
+        return True
+
+    def recv(self) -> Any:
+        item = self._rx_queue.get()
+        if item is _IPC_EOF:
+            self._rx_queue.put(_IPC_EOF)
+            raise EOFError("Ingestion subprocess closed stdout")
+        return item
+
+    def send(self, payload: Any) -> None:
+        if self._closed or self._tx is None:
+            raise BrokenPipeError("Subprocess stdin closed")
+        data = pickle.dumps(payload, protocol=pickle.HIGHEST_PROTOCOL)
+        frame = struct.pack(">I", len(data)) + data
+        with self._tx_lock:
+            self._tx.write(frame)
+            self._tx.flush()
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        for stream in (self._tx, self._rx):
+            if stream is not None:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+
+
+class _PopenProcessAdapter:
+    """Process-like adapter over subprocess.Popen matching multiprocessing.Process methods."""
+
+    def __init__(self, popen: subprocess.Popen[bytes]) -> None:
+        self._popen = popen
+
+    @property
+    def pid(self) -> int:
+        return int(self._popen.pid)
+
+    @property
+    def exitcode(self) -> int | None:
+        return self._popen.poll()
+
+    def is_alive(self) -> bool:
+        return self._popen.poll() is None
+
+    def terminate(self) -> None:
+        self._popen.terminate()
+
+    def kill(self) -> None:
+        self._popen.kill()
+
+    def join(self, timeout: float | None = None) -> None:
+        try:
+            self._popen.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            pass
+
+    def close(self) -> None:
+        for stream in (self._popen.stdin, self._popen.stdout, self._popen.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
 
 
 class StreamManagerError(Exception):
@@ -209,6 +330,7 @@ class StreamManager:
 
         self._ctx = multiprocessing.get_context("spawn")
         self._sessions: dict[int, _ActiveIngestSession] = {}
+        self._pump_tasks: set[asyncio.Task[Any]] = set()
         self._camera_locks: dict[int, asyncio.Lock] = {}
         self._ended_ingest_counts: OrderedDict[str, dict[str, Any]] = OrderedDict()
 
@@ -435,19 +557,41 @@ class StreamManager:
             await self._spawn_worker_for_session(sess)
             self._sessions[camera_id] = sess
             sess.pump_task = asyncio.create_task(self._session_pump(sess))
+            self._pump_tasks.add(sess.pump_task)
+            sess.pump_task.add_done_callback(self._pump_tasks.discard)
             sess.watchdog_task = asyncio.create_task(self._watchdog_loop(sess))
             return self.get_camera_processing_summary(camera_id)
 
     async def _spawn_worker_for_session(self, sess: _ActiveIngestSession) -> None:
-        parent_conn, child_conn = self._ctx.Pipe(duplex=True)
-        proc = self._ctx.Process(
-            target=self._worker_target,
-            args=(child_conn,),
-            name=f"publivex-ingest-{sess.camera_id}",
-            daemon=True,
-        )
-        proc.start()
-        child_conn.close()
+        proc: Any
+        parent_conn: Any
+        if self._worker_target is ingest_worker_main:
+            # Launch lightweight isolated subprocess directly (avoids Windows spawn re-importing pytest/FastAPI __main__)
+            child_env = os.environ.copy()
+            existing_pp = child_env.get("PYTHONPATH", "")
+            child_env["PYTHONPATH"] = (
+                f"{_REPO_ROOT}{os.pathsep}{existing_pp}" if existing_pp else _REPO_ROOT
+            )
+            popen = subprocess.Popen(
+                [sys.executable, "-m", "camera_engine.ingest_worker", "--stdio-ipc"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                cwd=_REPO_ROOT,
+                env=child_env,
+            )
+            parent_conn = _PopenPipeConn(popen)
+            proc = _PopenProcessAdapter(popen)
+        else:
+            parent_conn, child_conn = self._ctx.Pipe(duplex=True)
+            proc = self._ctx.Process(
+                target=self._worker_target,
+                args=(child_conn,),
+                name=f"publivex-ingest-{sess.camera_id}",
+                daemon=True,
+            )
+            proc.start()
+            child_conn.close()
 
         payload = sess.start_payload
         try:
@@ -709,28 +853,43 @@ class StreamManager:
 
     async def _handle_session_control_msg(self, sess: _ActiveIngestSession, msg: dict[str, Any]) -> None:
         ev = msg.get("event")
-        if msg.get("reconnect_count") is not None:
-            sess.reconnect_count = max(sess.reconnect_count, int(msg["reconnect_count"]))
         cam_status = msg.get("camera_status")
 
         if ev == "status":
             next_state = str(msg.get("status") or sess.state)
-            sess.state = next_state
-            if next_state == "running":
-                sess.last_error = None
-            elif next_state == "reconnecting":
-                sess.last_error = msg.get("message")
-            await self._emit(
-                self._build_event(
-                    sess,
-                    event="status",
-                    status=next_state,
-                    camera_status=cam_status,
-                    reason=msg.get("message"),
-                    error_message=sess.last_error,
-                )
+            next_reconnect_count = (
+                max(sess.reconnect_count, int(msg["reconnect_count"]))
+                if msg.get("reconnect_count") is not None
+                else sess.reconnect_count
             )
+            if next_state == "running":
+                next_last_error = None
+            elif next_state == "reconnecting":
+                next_last_error = msg.get("message")
+            else:
+                next_last_error = sess.last_error
+
+            ev_obj = self._build_event(
+                sess,
+                event="status",
+                status=next_state,
+                camera_status=cam_status,
+                reason=msg.get("message"),
+                error_message=next_last_error,
+            )
+            ev_obj.reconnect_count = next_reconnect_count
+            ev_obj.summary["reconnect_count"] = next_reconnect_count
+            # Emit (persisting Camera.status to SQLite) before updating in-memory
+            # sess.state/reconnect_count so API polls do not read stale camera_status.
+            await self._emit(ev_obj)
+            if not sess.terminal_sent and self._sessions.get(sess.camera_id) is sess:
+                sess.reconnect_count = next_reconnect_count
+                sess.state = next_state
+                sess.last_error = next_last_error
             return
+
+        if msg.get("reconnect_count") is not None:
+            sess.reconnect_count = max(sess.reconnect_count, int(msg["reconnect_count"]))
 
         if ev == "completed":
             sess.frames_decoded = int(msg.get("frames_decoded") or sess.frames_decoded)
@@ -1029,6 +1188,9 @@ class StreamManager:
     async def stop_all(self, *, reason: str = "server_shutdown") -> None:
         for cam_id in list(self._sessions.keys()):
             await self.stop_session(cam_id, reason=reason)
+        pending_pumps = [t for t in self._pump_tasks if not t.done()]
+        if pending_pumps:
+            await asyncio.gather(*pending_pumps, return_exceptions=True)
         await self.frame_bus.stop()
 
     def health_snapshot(self) -> dict[str, Any]:

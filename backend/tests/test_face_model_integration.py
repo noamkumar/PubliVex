@@ -334,7 +334,10 @@ def test_real_engine_api_register_restart_and_reenroll(tmp_path: Path):
     Base.metadata.create_all(bind=engine_1)
     SL1 = sessionmaker(bind=engine_1, autoflush=False, autocommit=False, expire_on_commit=False)
     with SL1() as db:
+        from tests.conftest import clear_test_must_change_password
+
         seed_initial_data(db, test_settings)
+        clear_test_must_change_password(db)
 
     def _make_wired_app(sl):
         app_inst = create_app(custom_settings=test_settings)

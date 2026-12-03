@@ -411,7 +411,10 @@ def test_onnxruntime_unavailable_and_health_when_model_absent(tmp_path: Path):
     Base.metadata.create_all(bind=engine)
     SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
     with SessionLocal() as db:
+        from tests.conftest import clear_test_must_change_password
+
         seed_initial_data(db, settings)
+        clear_test_must_change_password(db)
         op = db.scalar(select(User).where(User.username == "operator"))
         assert op is not None
         media = MediaObject(

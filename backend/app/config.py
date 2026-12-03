@@ -122,9 +122,9 @@ class Settings(BaseSettings):
     STORAGE_ROOT: str = "./storage"
     BACKUP_DIR: str = "./backups"
     SQLITE_WAL_AUTOCHECKPOINT: int = 1000
-    SQLITE_BUSY_TIMEOUT_MS: int = 5000
-    SQLITE_SYNCHRONOUS: str = "NORMAL"
-    SQLITE_WRITE_RETRIES: int = 3
+    SQLITE_BUSY_TIMEOUT_MS: int = 10000
+    SQLITE_SYNCHRONOUS: str = "FULL"
+    SQLITE_WRITE_RETRIES: int = 5
     DB_VACUUM_ON_UPGRADE: bool = True
     RETENTION_EVIDENCE_UNVERIFIED_DAYS: int = 30
     RETENTION_EVIDENCE_VERIFIED_DAYS: int = 180
@@ -136,6 +136,49 @@ class Settings(BaseSettings):
     RETENTION_PURGE_INTERVAL_SECONDS: int = 60
     BACKUP_RETENTION_COUNT: int = 7
     BACKUP_MAX_AGE_HOURS: int = 48
+
+    # Phase 9: Live dashboard, alerts, floor plans & reports
+    ALERT_COOLDOWN_SECONDS: float = 300.0
+    ALERT_RECONCILE_INTERVAL_SECONDS: float = 60.0
+    ALERT_UNACKED_WARN_SECONDS: int = 300
+    OFFLINE_ALERT_GRACE_SECONDS: float = 30.0
+    HEALTH_MONITOR_INTERVAL_SECONDS: float = 5.0
+    NOTIFY_MAX_CLIENTS: int = 20
+    FLOORPLAN_MAX_MB: int = 10
+    FLOORPLAN_MAX_PIXELS: int = 25_000_000
+    FLOORPLAN_MAX_SIDE: int = 4096
+    REPORT_EXPORT_ROLES: str = "admin"
+    REPORT_MAX_CSV_ROWS: int = 50000
+    REPORT_MAX_PDF_ROWS: int = 2000
+    REPORT_MAX_PDF_PHOTOS: int = 200
+    REPORT_DEFAULT_TZ: str = "UTC"
+    DASHBOARD_CACHE_SECONDS: float = 3.0
+    RETENTION_ALERTS_DAYS: int = 0
+    RETENTION_REPORT_EXPORTS_DAYS: int = 0
+    PDF_FONT_DIR: str = "./assets/fonts"
+
+    # Phase 10A: Security hardening and local deployment
+    DEPLOYMENT_MODE: str = "demo"
+    HOST: str = "127.0.0.1"
+    PORT: int = 8443
+    TLS_CERT_FILE: str = ""
+    TLS_KEY_FILE: str = ""
+    ALLOW_INSECURE_LAN: bool = False
+    STATIC_DIR: str = "../frontend/dist"
+    HSTS_ENABLED: bool = False
+    DEBUG_DOCS: bool = False
+    DEBUG: bool = False
+    SESSION_MAX_HOURS: int = 8
+    SESSION_IDLE_MINUTES: int = 30
+    PASSWORD_MIN_LENGTH: int = 12
+    LOGIN_MAX_FAILURES: int = 5
+    LOGIN_FAILURE_WINDOW_MINUTES: int = 15
+    LOGIN_LOCKOUT_MINUTES: int = 15
+    LOGIN_MAX_FAILURES_PER_IP: int = 20
+    LOG_DIR: str = "./logs"
+    LOG_LEVEL: str = "INFO"
+    LOG_RETENTION_DAYS: int = 30
+    AUTH_FAILURE_RETENTION_DAYS: int = 7
 
     @staticmethod
     def _resolve_relative(raw: str, anchor: Path) -> Path:
@@ -182,6 +225,21 @@ class Settings(BaseSettings):
         return self.storage_root_path / "reports"
 
     @property
+    def storage_floor_plans_dir(self) -> Path:
+        return self.storage_root_path / "floor_plans"
+
+    @property
+    def pdf_font_dir_path(self) -> Path:
+        raw = Path(self.PDF_FONT_DIR or "./assets/fonts")
+        if not raw.is_absolute():
+            return (BACKEND_DIR / raw).resolve()
+        return raw
+
+    @property
+    def report_export_roles_set(self) -> set[str]:
+        return {r.strip().lower() for r in (self.REPORT_EXPORT_ROLES or "").split(",") if r.strip()}
+
+    @property
     def backup_dir_path(self) -> Path:
         raw = (self.BACKUP_DIR or "").strip() or "./backups"
         return self._resolve_relative(raw, BACKEND_DIR)
@@ -200,6 +258,39 @@ class Settings(BaseSettings):
     @property
     def ice_stun_urls_list(self) -> list[str]:
         return [url.strip() for url in self.ICE_STUN_URLS.split(",") if url.strip()]
+
+    @property
+    def deployment_mode_normalized(self) -> str:
+        return (self.DEPLOYMENT_MODE or "demo").strip().lower()
+
+    @property
+    def is_operational(self) -> bool:
+        return self.deployment_mode_normalized == "operational"
+
+    @property
+    def is_loopback_host(self) -> bool:
+        h = (self.HOST or "127.0.0.1").strip().lower()
+        return h in {"127.0.0.1", "localhost", "::1"}
+
+    @property
+    def static_dir_path(self) -> Path:
+        raw = (self.STATIC_DIR or "../frontend/dist").strip() or "../frontend/dist"
+        return self._resolve_relative(raw, BACKEND_DIR)
+
+    @property
+    def log_dir_path(self) -> Path:
+        raw = (self.LOG_DIR or "./logs").strip() or "./logs"
+        return self._resolve_relative(raw, BACKEND_DIR)
+
+    @property
+    def tls_cert_path(self) -> Path | None:
+        raw = (self.TLS_CERT_FILE or "").strip()
+        return self._resolve_relative(raw, REPO_ROOT) if raw else None
+
+    @property
+    def tls_key_path(self) -> Path | None:
+        raw = (self.TLS_KEY_FILE or "").strip()
+        return self._resolve_relative(raw, REPO_ROOT) if raw else None
 
 
 def validate_security_settings(settings: Settings) -> None:
@@ -235,6 +326,10 @@ def validate_security_settings(settings: Settings) -> None:
     if bio_key == enc_key:
         raise RuntimeError(
             "BIOMETRIC_ENCRYPTION_KEY must be distinct from SECRETS_ENCRYPTION_KEY."
+        )
+    if jwt_secret in {enc_key, bio_key}:
+        raise RuntimeError(
+            "JWT_SECRET must be distinct from SECRETS_ENCRYPTION_KEY and BIOMETRIC_ENCRYPTION_KEY."
         )
 
     if not (settings.FACE_MODEL_NAME or "").strip():
@@ -403,6 +498,72 @@ def validate_security_settings(settings: Settings) -> None:
         raise RuntimeError("BACKUP_RETENTION_COUNT must be between 1 and 365.")
     if not (1 <= settings.BACKUP_MAX_AGE_HOURS <= 8760):
         raise RuntimeError("BACKUP_MAX_AGE_HOURS must be between 1 and 8760.")
+
+    if not (0.0 <= settings.ALERT_COOLDOWN_SECONDS <= 86400.0):
+        raise RuntimeError("ALERT_COOLDOWN_SECONDS must be between 0 and 86400.")
+    if not (1.0 <= settings.ALERT_RECONCILE_INTERVAL_SECONDS <= 86400.0):
+        raise RuntimeError("ALERT_RECONCILE_INTERVAL_SECONDS must be between 1 and 86400.")
+    if not (1 <= settings.ALERT_UNACKED_WARN_SECONDS <= 86400):
+        raise RuntimeError("ALERT_UNACKED_WARN_SECONDS must be between 1 and 86400.")
+    if not (0.0 <= settings.OFFLINE_ALERT_GRACE_SECONDS <= 86400.0):
+        raise RuntimeError("OFFLINE_ALERT_GRACE_SECONDS must be between 0 and 86400.")
+    if not (0.1 <= settings.HEALTH_MONITOR_INTERVAL_SECONDS <= 3600.0):
+        raise RuntimeError("HEALTH_MONITOR_INTERVAL_SECONDS must be between 0.1 and 3600.")
+    if not (1 <= settings.NOTIFY_MAX_CLIENTS <= 500):
+        raise RuntimeError("NOTIFY_MAX_CLIENTS must be between 1 and 500.")
+    if not (1 <= settings.FLOORPLAN_MAX_MB <= 100):
+        raise RuntimeError("FLOORPLAN_MAX_MB must be between 1 and 100.")
+    if not (10_000 <= settings.FLOORPLAN_MAX_PIXELS <= 100_000_000):
+        raise RuntimeError("FLOORPLAN_MAX_PIXELS must be between 10000 and 100000000.")
+    if not (256 <= settings.FLOORPLAN_MAX_SIDE <= 16384):
+        raise RuntimeError("FLOORPLAN_MAX_SIDE must be between 256 and 16384.")
+    if not settings.report_export_roles_set or not settings.report_export_roles_set.issubset({"admin", "operator"}):
+        raise RuntimeError("REPORT_EXPORT_ROLES must contain one or more of: admin, operator.")
+    if not (1 <= settings.REPORT_MAX_CSV_ROWS <= 500_000):
+        raise RuntimeError("REPORT_MAX_CSV_ROWS must be between 1 and 500000.")
+    if not (1 <= settings.REPORT_MAX_PDF_ROWS <= 50_000):
+        raise RuntimeError("REPORT_MAX_PDF_ROWS must be between 1 and 50000.")
+    if not (0 <= settings.REPORT_MAX_PDF_PHOTOS <= 5_000):
+        raise RuntimeError("REPORT_MAX_PDF_PHOTOS must be between 0 and 5000.")
+    try:
+        from zoneinfo import ZoneInfo
+
+        ZoneInfo((settings.REPORT_DEFAULT_TZ or "UTC").strip())
+    except Exception as exc:
+        raise RuntimeError(f"REPORT_DEFAULT_TZ is not a valid IANA timezone: {settings.REPORT_DEFAULT_TZ!r}") from exc
+    if not (0.0 <= settings.DASHBOARD_CACHE_SECONDS <= 300.0):
+        raise RuntimeError("DASHBOARD_CACHE_SECONDS must be between 0 and 300.")
+    if settings.RETENTION_ALERTS_DAYS < 0 or settings.RETENTION_ALERTS_DAYS > 3650:
+        raise RuntimeError("RETENTION_ALERTS_DAYS must be between 0 and 3650.")
+    if settings.RETENTION_REPORT_EXPORTS_DAYS < 0 or settings.RETENTION_REPORT_EXPORTS_DAYS > 3650:
+        raise RuntimeError("RETENTION_REPORT_EXPORTS_DAYS must be between 0 and 3650.")
+
+    if settings.deployment_mode_normalized not in {"demo", "operational"}:
+        raise RuntimeError("DEPLOYMENT_MODE must be 'demo' or 'operational'.")
+    if not (1 <= settings.PORT <= 65535):
+        raise RuntimeError("PORT must be between 1 and 65535.")
+    if any("*" in origin for origin in settings.cors_origins_list):
+        raise RuntimeError("CORS_ORIGINS cannot contain wildcard '*' — use explicit origin URLs.")
+    if not (1 <= settings.SESSION_MAX_HOURS <= 168):
+        raise RuntimeError("SESSION_MAX_HOURS must be between 1 and 168.")
+    if not (1 <= settings.SESSION_IDLE_MINUTES <= 1440):
+        raise RuntimeError("SESSION_IDLE_MINUTES must be between 1 and 1440.")
+    if not (8 <= settings.PASSWORD_MIN_LENGTH <= 72):
+        raise RuntimeError("PASSWORD_MIN_LENGTH must be between 8 and 72.")
+    if not (1 <= settings.LOGIN_MAX_FAILURES <= 100):
+        raise RuntimeError("LOGIN_MAX_FAILURES must be between 1 and 100.")
+    if not (1 <= settings.LOGIN_FAILURE_WINDOW_MINUTES <= 1440):
+        raise RuntimeError("LOGIN_FAILURE_WINDOW_MINUTES must be between 1 and 1440.")
+    if not (1 <= settings.LOGIN_LOCKOUT_MINUTES <= 1440):
+        raise RuntimeError("LOGIN_LOCKOUT_MINUTES must be between 1 and 1440.")
+    if not (1 <= settings.LOGIN_MAX_FAILURES_PER_IP <= 1000):
+        raise RuntimeError("LOGIN_MAX_FAILURES_PER_IP must be between 1 and 1000.")
+    if (settings.LOG_LEVEL or "INFO").strip().upper() not in {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}:
+        raise RuntimeError("LOG_LEVEL must be one of DEBUG, INFO, WARNING, ERROR, CRITICAL.")
+    if settings.LOG_RETENTION_DAYS < 1 or settings.LOG_RETENTION_DAYS > 3650:
+        raise RuntimeError("LOG_RETENTION_DAYS must be between 1 and 3650.")
+    if settings.AUTH_FAILURE_RETENTION_DAYS < 1 or settings.AUTH_FAILURE_RETENTION_DAYS > 365:
+        raise RuntimeError("AUTH_FAILURE_RETENTION_DAYS must be between 1 and 365.")
 
 
 @lru_cache

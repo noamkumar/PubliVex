@@ -10,6 +10,7 @@ import {
 } from 'lucide-react'
 import { FormField } from '../components/FormField'
 import { StatusBadge } from '../components/StatusBadge'
+import { useAuth } from '../hooks/useAuth'
 import { useToast } from '../hooks/useToast'
 import { analyzePhoto, registerPerson } from '../services/api'
 import { formatDateTime } from '../utils/formatters'
@@ -32,6 +33,8 @@ function getCheckIcon(status) {
 }
 
 export function FaceRegistrationPage() {
+  const { hasPermission } = useAuth()
+  const canEnroll = typeof hasPermission === 'function' ? hasPermission('enroll') : true
   const { addToast } = useToast()
 
   const [form, setForm] = useState(INITIAL_FORM)
@@ -183,6 +186,13 @@ export function FaceRegistrationPage() {
         </div>
       </div>
 
+      {!canEnroll && (
+        <div role="alert" className="rounded-xl border border-amber-300 bg-amber-50 p-4 text-xs sm:text-sm font-medium text-amber-950">
+          Your account does not have the <code className="font-mono">enroll</code> permission required to analyze or
+          enrol reference photos.
+        </div>
+      )}
+
       {serverBannerError && (
         <div role="alert" className="rounded-xl border border-red-200 bg-red-50 p-4 text-xs sm:text-sm text-red-800">
           {serverBannerError}
@@ -229,7 +239,7 @@ export function FaceRegistrationPage() {
               <button
                 type="button"
                 onClick={handleAnalyzePhoto}
-                disabled={!form.photoFile || Boolean(clientErrors.photoFile) || analyzing}
+                disabled={!canEnroll || !form.photoFile || Boolean(clientErrors.photoFile) || analyzing}
                 className="inline-flex items-center gap-1.5 rounded-lg border border-sky-600 bg-sky-50 px-3.5 py-2 text-xs font-semibold text-sky-800 hover:bg-sky-100 disabled:cursor-not-allowed disabled:opacity-50"
               >
                 <Cpu className="h-4 w-4" />
@@ -344,7 +354,7 @@ export function FaceRegistrationPage() {
           <div className="flex flex-wrap items-center justify-end gap-3 pt-2 border-t border-slate-100">
             <button
               type="submit"
-              disabled={!canSubmit}
+              disabled={!canEnroll || !canSubmit}
               className="rounded-lg bg-sky-600 px-5 py-2 text-sm font-semibold text-white hover:bg-sky-700 transition-colors disabled:cursor-not-allowed disabled:opacity-50"
             >
               {submitting ? 'Encrypting & Enrolling...' : 'Save profile'}

@@ -372,7 +372,10 @@ def test_rate_limit_startup_reconcile_shutdown_and_multiworker_warning(tmp_path:
     SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
 
     with SessionLocal() as db:
+        from tests.conftest import clear_test_must_change_password
+
         seed_initial_data(db, settings)
+        clear_test_must_change_password(db)
 
     # First boot: create mobile camera & assign operator
     app1 = create_app(custom_settings=settings)

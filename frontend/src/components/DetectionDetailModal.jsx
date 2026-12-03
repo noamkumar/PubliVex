@@ -1,15 +1,36 @@
+import { useContext } from 'react'
 import { CheckCircle2, GitCompare, ShieldAlert, X, XCircle } from 'lucide-react'
+import { AuthContext } from '../context/authContextObject'
 import { useAuthedEvidenceImage, useAuthedImage } from '../hooks/useAuthedImage'
 import { formatDateTime, formatEventTimestampDisplay } from '../utils/formatters'
 import { LoadingSpinner } from './LoadingSpinner'
 import { StatusBadge } from './StatusBadge'
 
+function useCanPermission(permission) {
+  const auth = useContext(AuthContext)
+  if (!auth) return true
+  if (typeof auth.hasPermission === 'function') return auth.hasPermission(permission)
+  return true
+}
+
 export function EvidenceThumbnail({ row, sizeClass = 'h-14 w-14' }) {
+  const canViewBiometric = useCanPermission('biometric_view')
   const { src, loading } = useAuthedEvidenceImage(
     row?.id,
     row?.sighting_count ?? 1,
-    Boolean(row?.has_evidence),
+    Boolean(row?.has_evidence && canViewBiometric),
   )
+
+  if (!canViewBiometric && row?.has_evidence && row?.evidence_state === 'active') {
+    return (
+      <div
+        data-testid="biometric-view-restricted"
+        className="min-h-[3rem] min-w-[7rem] max-w-[11rem] rounded border border-slate-300 bg-slate-100 px-2 py-1 flex items-center justify-center text-center text-[10px] font-medium leading-tight text-slate-600"
+      >
+        Restricted (no biometric_view permission)
+      </div>
+    )
+  }
 
   if (row?.evidence_state === 'purged') {
     return (
@@ -62,11 +83,23 @@ export function EvidenceThumbnail({ row, sizeClass = 'h-14 w-14' }) {
 }
 
 export function ReferenceComparisonPhoto({ personId, hasReferenceImage, caseRef }) {
+  const canViewBiometric = useCanPermission('biometric_view')
   const { src, loading } = useAuthedImage(
     personId,
     'reference',
-    Boolean(personId && hasReferenceImage),
+    Boolean(personId && hasReferenceImage && canViewBiometric),
   )
+
+  if (!canViewBiometric && hasReferenceImage) {
+    return (
+      <div
+        data-testid="biometric-ref-restricted"
+        className="mx-auto h-36 w-36 rounded-lg border border-slate-300 bg-slate-100 flex items-center justify-center text-xs text-slate-600 px-3 text-center"
+      >
+        Biometric viewing not permitted
+      </div>
+    )
+  }
 
   if (!hasReferenceImage || !personId) {
     return (
@@ -105,6 +138,7 @@ export function DetectionDetailModal({
   onReview,
   onClose,
 }) {
+  const canReview = useCanPermission('review')
   if (!detail && !detailLoading) return null
 
   return (
@@ -391,10 +425,25 @@ export function DetectionDetailModal({
               )}
             </div>
 
+            <div
+              role="note"
+              data-testid="human-verification-policy-notice"
+              className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-950 font-medium"
+            >
+              A candidate is not an identity decision and does not trigger police or security action. Follow your
+              organisation&apos;s verification procedure.
+            </div>
+
+            {!canReview && (
+              <p className="text-xs font-medium text-amber-800">
+                Missing <code className="font-mono">review</code> permission: verification actions are disabled.
+              </p>
+            )}
+
             <div className="flex flex-wrap justify-end gap-2 border-t border-slate-100 pt-3">
               <button
                 type="button"
-                disabled={reviewing}
+                disabled={reviewing || !canReview}
                 onClick={() => onReview('rejected')}
                 className="inline-flex items-center gap-1.5 rounded-lg border border-red-300 bg-red-50 px-4 py-2 text-sm font-semibold text-red-700 hover:bg-red-100 disabled:opacity-50"
               >
@@ -403,7 +452,7 @@ export function DetectionDetailModal({
               </button>
               <button
                 type="button"
-                disabled={reviewing}
+                disabled={reviewing || !canReview}
                 onClick={() => onReview('verified')}
                 className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
               >

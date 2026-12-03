@@ -276,46 +276,22 @@ export function validateLocalVideoFile(file) {
   return ''
 }
 
-export function validateSettingsForm(form) {
-  const errors = {}
-  const threshold = Number(form.detection_threshold)
-  const retention = Number(form.data_retention_days)
-
-  if (Number.isNaN(threshold) || threshold < 0.5 || threshold > 0.99) {
-    errors.detection_threshold = 'Threshold must be between 0.50 and 0.99.'
+export function validateFloorPlanFile(file, maxMb = 10) {
+  if (!file) return 'Choose a floor-plan PNG or JPEG image.'
+  const lower = (file.name || '').toLowerCase()
+  if (lower.endsWith('.svg') || file.type === 'image/svg+xml') {
+    return 'SVG files are rejected for security. Upload PNG or JPEG only.'
   }
-  if (!Number.isInteger(retention) || retention < 1 || retention > 3650) {
-    errors.data_retention_days = 'Retention days must be a whole number between 1 and 3650.'
+  const validMime = ALLOWED_IMAGE_TYPES.includes(file.type)
+  const validExt = lower.endsWith('.png') || lower.endsWith('.jpg') || lower.endsWith('.jpeg')
+  if (!validMime && !validExt) {
+    return 'Unsupported file type. Upload a PNG or JPEG floor-plan image only.'
   }
-  return errors
-}
-
-export function validateDemoUserForm(form, existingUsers = [], editingUserId = null) {
-  const errors = {}
-  const username = (form.username || '').trim()
-  const displayName = (form.displayName || '').trim()
-
-  if (!username) {
-    errors.username = 'Username is required.'
-  } else if (!/^[a-zA-Z0-9_.-]{3,32}$/.test(username)) {
-    errors.username = 'Username must be 3-32 characters (letters, numbers, _, ., -).'
-  } else if (
-    existingUsers.some((u) => u.username.toLowerCase() === username.toLowerCase() && u.id !== editingUserId)
-  ) {
-    errors.username = `Username "${username}" already exists.`
+  if (file.size === 0) {
+    return 'Selected file is empty.'
   }
-
-  if (!displayName) {
-    errors.displayName = 'Display name is required.'
+  if (file.size > maxMb * 1024 * 1024) {
+    return `Floor-plan image exceeds ${maxMb} MB maximum limit.`
   }
-  if (!['admin', 'operator'].includes(form.role)) {
-    errors.role = 'Role must be admin or operator.'
-  }
-  if (!editingUserId && (!form.password || form.password.length < 6)) {
-    errors.password = 'Initial demo password must be at least 6 characters.'
-  } else if (editingUserId && form.password && form.password.length < 6) {
-    errors.password = 'New demo password must be at least 6 characters.'
-  }
-
-  return errors
+  return ''
 }

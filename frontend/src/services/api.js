@@ -1,34 +1,27 @@
-import { DEMO_CAMERAS } from '../data/demo/cameras'
-import { DEMO_PERSONS } from '../data/demo/persons'
-import { createInitialDemoDetections } from '../data/demo/detections'
-import { createInitialDemoAlerts } from '../data/demo/alerts'
-import { DEMO_FLOOR_PLANS } from '../data/demo/floorPlans'
-import { DEMO_AUDIT_LOGS, DEMO_SETTINGS, DEMO_USERS } from '../data/demo/users'
-import { MAX_MONITORED_CAMERAS } from '../utils/validators'
-import { buildChronologicalTimeline } from '../utils/timeline'
-
 const API_BASE = (import.meta.env?.VITE_API_BASE_URL || '').replace(/\/+$/, '')
 const TOKEN_STORAGE_KEY = 'publivex_access_token'
 const USER_STORAGE_KEY = 'publivex_user'
 
 let unauthorizedHandler = null
-let simulateError = false
-let simulatedDelayMs = typeof import.meta !== 'undefined' && import.meta.env?.MODE === 'test' ? 10 : 60
-
-let state = createFreshState()
+let activityHandler = null
 
 export class ApiError extends Error {
-  constructor(status, code, message, fields = {}) {
+  constructor(status, code, message, fields = {}, retryAfter = null) {
     super(message)
     this.name = 'ApiError'
     this.status = status
     this.code = code
     this.fields = fields || {}
+    this.retryAfter = retryAfter
   }
 }
 
 export function setUnauthorizedHandler(fn) {
   unauthorizedHandler = fn
+}
+
+export function setActivityHandler(fn) {
+  activityHandler = fn
 }
 
 export function getStoredToken() {
@@ -60,10 +53,6 @@ function storeAuth(token, user) {
 }
 
 async function apiRequest(path, options = {}) {
-  if (simulateError) {
-    throw new ApiError(500, 'SIMULATED_ERROR', 'Simulated error toggle is active. Turn off Error Sim to retry.')
-  }
-
   const token = getStoredToken()
   const headers = new Headers(options.headers || {})
   if (!headers.has('Accept')) {
@@ -103,14 +92,27 @@ async function apiRequest(path, options = {}) {
       }
     }
     const errPayload = data?.error
+    const rawRetry = response.headers?.get?.('Retry-After')
+    const parsedRetry =
+      rawRetry && !Number.isNaN(Number(rawRetry))
+        ? Number(rawRetry)
+        : (errPayload?.fields?.retry_after_seconds ?? null)
     throw new ApiError(
       response.status,
       errPayload?.code || `HTTP_${response.status}`,
       errPayload?.message || response.statusText || 'Request failed.',
       errPayload?.fields || {},
+      parsedRetry,
     )
   }
 
+  if (activityHandler && !options.skipActivity) {
+    try {
+      activityHandler()
+    } catch {
+      // Ignore activity hook errors
+    }
+  }
   return data
 }
 
@@ -129,7 +131,35 @@ export async function login(username, password) {
 }
 
 export async function logout() {
+  const token = getStoredToken()
   clearStoredAuth()
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('publivex:logout'))
+  }
+  if (token) {
+    try {
+      await apiRequest('/api/auth/logout', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+        skipAuthRedirect: true,
+        skipActivity: true,
+      })
+    } catch {
+      // Local auth already cleared; ignore network errors during best-effort revoke
+    }
+  }
+}
+
+export async function changePassword(currentPassword, newPassword) {
+  const data = await apiRequest('/api/auth/change-password', {
+    method: 'POST',
+    body: JSON.stringify({ current_password: currentPassword, new_password: newPassword }),
+    skipAuthRedirect: true,
+  })
+  if (data?.access_token && data?.user) {
+    storeAuth(data.access_token, data.user)
+  }
+  return data
 }
 
 export async function getMe() {
@@ -215,10 +245,6 @@ export async function testCamera(cameraId) {
 }
 
 export async function uploadCameraSource(cameraId, file, onProgress = null) {
-  if (simulateError) {
-    throw new ApiError(500, 'SIMULATED_ERROR', 'Simulated error toggle is active. Turn off Error Sim to retry.')
-  }
-
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest()
     xhr.open('POST', `${API_BASE}/api/cameras/${cameraId}/source-upload`)
@@ -274,487 +300,94 @@ export async function uploadCameraSource(cameraId, file, onProgress = null) {
 }
 
 // ============================================================
-// Phase 1 Demo Store (Detections, Faces, Alerts, Tracking, Reports, Settings)
-// ============================================================
-
-function createFreshState() {
-  const detections = createInitialDemoDetections()
-  const alerts = createInitialDemoAlerts(detections)
-  return {
-    demoCameras: DEMO_CAMERAS.map((c) => ({ ...c })),
-    persons: DEMO_PERSONS.map((p) => ({ ...p })),
-    detections: detections.map((d) => ({ ...d })),
-    alerts: alerts.map((a) => ({ ...a })),
-    floorPlans: DEMO_FLOOR_PLANS.map((fp) => ({ ...fp, zones: fp.zones.map((z) => ({ ...z })) })),
-    users: DEMO_USERS.map((u) => ({ ...u })),
-    settings: { ...DEMO_SETTINGS },
-    auditLogs: DEMO_AUDIT_LOGS.map((l) => ({ ...l })),
-  }
-}
-
-export function resetDemoData() {
-  simulateError = false
-  state = createFreshState()
-}
-
-export function getSimulateError() {
-  return simulateError
-}
-
-export function setSimulateError(enabled) {
-  simulateError = Boolean(enabled)
-}
-
-export function setSimulatedDelay(ms) {
-  simulatedDelayMs = Math.max(0, Number(ms) || 0)
-}
-
-async function runMockRequest(fn) {
-  if (simulatedDelayMs > 0) {
-    await new Promise((resolve) => setTimeout(resolve, simulatedDelayMs))
-  }
-  if (simulateError) {
-    throw new Error('Simulated demo service error is active (dev toggle). Disable error simulation to continue.')
-  }
-  return fn()
-}
-
-function appendAuditLog(actor, action, target, details) {
-  const entry = {
-    id: `AUD-${9000 + state.auditLogs.length + 1}`,
-    timestamp: new Date().toISOString(),
-    actor: actor || 'system',
-    action,
-    target,
-    details,
-  }
-  state.auditLogs = [entry, ...state.auditLogs]
-  return entry
-}
-
-function sanitizeUser(user) {
-  return {
-    id: user.id,
-    username: user.username,
-    displayName: user.displayName,
-    role: user.role,
-    active: user.active,
-    created_at: user.created_at,
-  }
-}
-
-export async function getDemoCameras() {
-  return runMockRequest(() => state.demoCameras.map((c) => ({ ...c })))
-}
-
-export async function getDashboardSummary() {
-  return runMockRequest(() => {
-    const now = Date.now()
-    const fifteenMinAgo = now - 15 * 60 * 1000
-
-    const activePersons = state.persons.filter((p) => p.active).length
-    const detectionsLast15Min = state.detections.filter(
-      (d) => new Date(d.detected_at).getTime() >= fifteenMinAgo,
-    ).length
-    const totalDetections = state.detections.length
-    const pendingReviews = state.detections.filter((d) => d.review_status === 'pending').length
-
-    const detectionsPerCamera = state.demoCameras.map((cam) => ({
-      camera_id: cam.camera_id,
-      camera_name: cam.camera_name,
-      detections: state.detections.filter((d) => d.camera_id === cam.camera_id).length,
-    }))
-
-    const bucketHours = [12, 8, 5, 3, 1, 0]
-    const detectionsOverTime = bucketHours.map((hrsAgo, idx) => {
-      const upper = now - hrsAgo * 3600 * 1000
-      const lower = idx === 0 ? 0 : now - bucketHours[idx - 1] * 3600 * 1000
-      const label = hrsAgo === 0 ? 'Now (15m-1h)' : `-${hrsAgo}h`
-      const count = state.detections.filter((d) => {
-        const ts = new Date(d.detected_at).getTime()
-        return idx === 0 ? ts <= upper : ts > lower && ts <= upper
-      }).length
-      return { time: label, detections: count }
-    })
-
-    const latestActivity = [...state.detections]
-      .sort((a, b) => new Date(b.detected_at) - new Date(a.detected_at))
-      .slice(0, 6)
-
-    const recentAlerts = [...state.alerts]
-      .sort((a, b) => new Date(b.created_at) - new Date(a.created_at))
-      .slice(0, 5)
-
-    return {
-      cards: {
-        registeredFaces: activePersons,
-        totalPersons: state.persons.length,
-        detectionsLast15Min,
-        totalDetections,
-        pendingReviews,
-        maxCameras: MAX_MONITORED_CAMERAS,
-      },
-      detectionsPerCamera,
-      detectionsOverTime,
-      latestActivity,
-      recentAlerts,
-    }
-  })
-}
-
-export async function getDemoPersons(filters = {}) {
-  return runMockRequest(() => {
-    const search = String(filters.search || '').trim().toLowerCase()
-    const status = filters.status || 'all'
-    const caseType = filters.caseType || 'all'
-
-    return state.persons
-      .filter((person) => {
-        if (status === 'active' && !person.active) return false
-        if (status === 'inactive' && person.active) return false
-        if (caseType !== 'all' && person.case_type !== caseType) return false
-        if (search) {
-          const matchesName = person.name.toLowerCase().includes(search)
-          const matchesRef = person.reference_id.toLowerCase().includes(search)
-          if (!matchesName && !matchesRef) return false
-        }
-        return true
-      })
-      .map((p) => ({ ...p }))
-  })
-}
-
-function applyDetectionFilters(detections, filters = {}) {
-  const { personId = 'all', cameraId = 'all', dateFrom = '', dateTo = '', minScore = '', maxScore = '', reviewStatus = 'all' } = filters
-  const minVal = minScore === '' || minScore === null || minScore === undefined ? null : Number(minScore)
-  const maxVal = maxScore === '' || maxScore === null || maxScore === undefined ? null : Number(maxScore)
-  const fromMs = dateFrom ? new Date(`${dateFrom}T00:00:00`).getTime() : null
-  const toMs = dateTo ? new Date(`${dateTo}T23:59:59.999`).getTime() : null
-
-  return detections.filter((det) => {
-    if (personId && personId !== 'all' && det.person_id !== personId && det.person_reference_id !== personId) return false
-    if (cameraId && cameraId !== 'all' && det.camera_id !== cameraId) return false
-    if (reviewStatus && reviewStatus !== 'all' && det.review_status !== reviewStatus) return false
-    if (minVal !== null && !Number.isNaN(minVal) && det.demo_score < minVal) return false
-    if (maxVal !== null && !Number.isNaN(maxVal) && det.demo_score > maxVal) return false
-    const detMs = new Date(det.detected_at).getTime()
-    if (fromMs !== null && !Number.isNaN(fromMs) && detMs < fromMs) return false
-    if (toMs !== null && !Number.isNaN(toMs) && detMs > toMs) return false
-    return true
-  })
-}
-
-export async function getDetections(filters = {}) {
-  return runMockRequest(() => {
-    const filtered = applyDetectionFilters(state.detections, filters).sort(
-      (a, b) => new Date(b.detected_at) - new Date(a.detected_at),
-    )
-
-    const byPerson = new Map()
-    for (const det of filtered) {
-      const existing = byPerson.get(det.person_id)
-      const ts = new Date(det.detected_at).getTime()
-      if (!existing) {
-        byPerson.set(det.person_id, {
-          person_id: det.person_id,
-          person_reference_id: det.person_reference_id,
-          person_name: det.person_name,
-          firstDetection: det,
-          latestDetection: det,
-          totalCount: 1,
-        })
-      } else {
-        existing.totalCount += 1
-        if (ts < new Date(existing.firstDetection.detected_at).getTime()) {
-          existing.firstDetection = det
-        }
-        if (ts > new Date(existing.latestDetection.detected_at).getTime()) {
-          existing.latestDetection = det
-        }
-      }
-    }
-
-    return {
-      detections: filtered.map((d) => ({ ...d })),
-      personBounds: Array.from(byPerson.values()),
-    }
-  })
-}
-
-export async function reviewDetection(detectionId, decision, reason = '', actor = 'operator') {
-  return runMockRequest(() => {
-    const idx = state.detections.findIndex((d) => d.id === detectionId)
-    if (idx === -1) {
-      throw new Error('Detection record not found.')
-    }
-    const updated = {
-      ...state.detections[idx],
-      review_status: decision,
-      review_reason: String(reason || '').trim(),
-      reviewed_by: actor,
-      reviewed_at: new Date().toISOString(),
-    }
-    state.detections[idx] = updated
-
-    state.alerts = state.alerts.map((a) =>
-      a.detection_id === detectionId
-        ? {
-            ...a,
-            acknowledged: true,
-            acknowledged_by: a.acknowledged_by || actor,
-            verification_status: decision,
-            verification_reason: updated.review_reason,
-          }
-        : a,
-    )
-
-    appendAuditLog(
-      actor,
-      `DETECTION_${decision.toUpperCase()}`,
-      detectionId,
-      `Marked detection for ${updated.person_reference_id} at ${updated.camera_id} as ${decision}.`,
-    )
-    return { ...updated }
-  })
-}
-
-export async function getTimeline(personId) {
-  return runMockRequest(() => {
-    const targetPerson = state.persons.find((p) => p.id === personId || p.reference_id === personId) || state.persons[0]
-    const personEvents = targetPerson ? state.detections.filter((d) => d.person_id === targetPerson.id) : []
-
-    const timeline = buildChronologicalTimeline(personEvents)
-    return {
-      person: targetPerson ? { ...targetPerson } : null,
-      events: personEvents.map((e) => ({ ...e })),
-      timeline,
-      floorPlans: state.floorPlans.map((fp) => ({ ...fp, zones: fp.zones.map((z) => ({ ...z })) })),
-      cameras: state.demoCameras.map((c) => ({ ...c })),
-    }
-  })
-}
-
-export async function getFloorPlans() {
-  return runMockRequest(() => state.floorPlans.map((fp) => ({ ...fp, zones: fp.zones.map((z) => ({ ...z })) })))
-}
-
-export async function getAlerts(tab = 'all') {
-  return runMockRequest(() => {
-    const sorted = [...state.alerts].sort((a, b) => new Date(b.created_at) - new Date(a.created_at))
-    if (tab === 'potential_match' || tab === 'camera_disconnected') {
-      return sorted.filter((a) => a.type === tab).map((a) => ({ ...a }))
-    }
-    return sorted.map((a) => ({ ...a }))
-  })
-}
-
-export async function acknowledgeAlert(alertId, actor = 'operator') {
-  return runMockRequest(() => {
-    const idx = state.alerts.findIndex((a) => a.id === alertId)
-    if (idx === -1) {
-      throw new Error('Alert not found.')
-    }
-    const updated = {
-      ...state.alerts[idx],
-      acknowledged: true,
-      acknowledged_by: actor,
-    }
-    state.alerts[idx] = updated
-    appendAuditLog(actor, 'ALERT_ACKNOWLEDGED', alertId, `Acknowledged alert "${updated.title}".`)
-    return { ...updated }
-  })
-}
-
-export async function reviewAlert(alertId, decision, reason = '', actor = 'operator') {
-  return runMockRequest(() => {
-    const idx = state.alerts.findIndex((a) => a.id === alertId)
-    if (idx === -1) {
-      throw new Error('Alert not found.')
-    }
-    if (decision === 'rejected' && !String(reason || '').trim()) {
-      throw new Error('A reason is required when rejecting a potential match.')
-    }
-
-    const updated = {
-      ...state.alerts[idx],
-      acknowledged: true,
-      acknowledged_by: state.alerts[idx].acknowledged_by || actor,
-      verification_status: decision,
-      verification_reason: String(reason || '').trim(),
-    }
-    state.alerts[idx] = updated
-
-    if (updated.detection_id) {
-      state.detections = state.detections.map((d) =>
-        d.id === updated.detection_id
-          ? {
-              ...d,
-              review_status: decision,
-              review_reason: updated.verification_reason,
-              reviewed_by: actor,
-              reviewed_at: new Date().toISOString(),
-            }
-          : d,
-      )
-    }
-
-    appendAuditLog(
-      actor,
-      `ALERT_${decision.toUpperCase()}`,
-      alertId,
-      `Marked alert "${updated.title}" as ${decision}${updated.verification_reason ? ` (${updated.verification_reason})` : ''}.`,
-    )
-    return { ...updated }
-  })
-}
-
-export async function getReportData(filters = {}) {
-  return runMockRequest(() => {
-    const filtered = applyDetectionFilters(state.detections, filters)
-    const grouped = new Map()
-
-    for (const det of filtered) {
-      const entry = grouped.get(det.person_id) || {
-        person_id: det.person_id,
-        reference_id: det.person_reference_id,
-        person_name: det.person_name,
-        case_type: det.case_type,
-        total_detections: 0,
-        first_detection_at: det.detected_at,
-        first_camera_id: det.camera_id,
-        latest_detection_at: det.detected_at,
-        latest_camera_id: det.camera_id,
-        verified_count: 0,
-        pending_count: 0,
-        rejected_count: 0,
-      }
-
-      entry.total_detections += 1
-      if (new Date(det.detected_at) < new Date(entry.first_detection_at)) {
-        entry.first_detection_at = det.detected_at
-        entry.first_camera_id = det.camera_id
-      }
-      if (new Date(det.detected_at) > new Date(entry.latest_detection_at)) {
-        entry.latest_detection_at = det.detected_at
-        entry.latest_camera_id = det.camera_id
-      }
-
-      if (det.review_status === 'verified') entry.verified_count += 1
-      else if (det.review_status === 'rejected') entry.rejected_count += 1
-      else entry.pending_count += 1
-
-      grouped.set(det.person_id, entry)
-    }
-
-    const rows = Array.from(grouped.values()).sort((a, b) => a.reference_id.localeCompare(b.reference_id))
-    const uniqueCameras = new Set(filtered.map((d) => d.camera_id))
-
-    return {
-      summary: {
-        totalEvents: filtered.length,
-        uniquePersons: rows.length,
-        verifiedMatches: filtered.filter((d) => d.review_status === 'verified').length,
-        pendingReviews: filtered.filter((d) => d.review_status === 'pending').length,
-        rejectedMatches: filtered.filter((d) => d.review_status === 'rejected').length,
-        camerasInvolved: uniqueCameras.size,
-      },
-      rows,
-    }
-  })
-}
-
-export async function getSettings() {
-  return runMockRequest(() => ({
-    settings: { ...state.settings },
-    users: state.users.map(sanitizeUser),
-  }))
-}
-
-export async function saveSettings(payload, actor = 'admin') {
-  return runMockRequest(() => {
-    const next = {
-      ...state.settings,
-      detection_threshold: Number(payload.detection_threshold),
-      data_retention_days: Number(payload.data_retention_days),
-      updated_at: new Date().toISOString(),
-      updated_by: actor,
-    }
-    state.settings = next
-    appendAuditLog(
-      actor,
-      'SETTINGS_UPDATED',
-      'System Policy',
-      `Updated demo threshold to ${next.detection_threshold.toFixed(2)} and retention to ${next.data_retention_days} days.`,
-    )
-    return { ...next }
-  })
-}
-
-export async function saveUser(payload, editingUserId = null, actor = 'admin') {
-  return runMockRequest(() => {
-    const username = String(payload.username || '').trim()
-    if (editingUserId) {
-      const idx = state.users.findIndex((u) => u.id === editingUserId)
-      if (idx === -1) throw new Error('User not found.')
-      const updated = {
-        ...state.users[idx],
-        username,
-        displayName: String(payload.displayName || '').trim(),
-        role: payload.role,
-        password: payload.password ? payload.password : state.users[idx].password,
-      }
-      state.users[idx] = updated
-      appendAuditLog(actor, 'USER_UPDATED', updated.username, `Updated demo user (${updated.role}).`)
-      return sanitizeUser(updated)
-    }
-
-    if (state.users.some((u) => u.username.toLowerCase() === username.toLowerCase())) {
-      throw new Error(`Username "${username}" already exists.`)
-    }
-    const created = {
-      id: `user-${state.users.length + 1}`,
-      username,
-      password: payload.password,
-      displayName: String(payload.displayName || '').trim(),
-      role: payload.role,
-      active: true,
-      created_at: new Date().toISOString(),
-    }
-    state.users = [...state.users, created]
-    appendAuditLog(actor, 'USER_CREATED', created.username, `Created demo user with role "${created.role}".`)
-    return sanitizeUser(created)
-  })
-}
-
-export async function setUserActive(userId, active, actor = 'admin') {
-  return runMockRequest(() => {
-    const idx = state.users.findIndex((u) => u.id === userId)
-    if (idx === -1) throw new Error('User not found.')
-    const updated = {
-      ...state.users[idx],
-      active: Boolean(active),
-    }
-    state.users[idx] = updated
-    appendAuditLog(
-      actor,
-      active ? 'USER_REACTIVATED' : 'USER_DEACTIVATED',
-      updated.username,
-      `${active ? 'Reactivated' : 'Deactivated'} demo user "${updated.username}".`,
-    )
-    return sanitizeUser(updated)
-  })
-}
-
-export async function getAuditLogs() {
-  return runMockRequest(() => state.auditLogs.map((l) => ({ ...l })))
-}
-
-// ============================================================
-// Phase 3 Real Backend Endpoints (Mobile WebRTC, Assignments, WS Tickets)
+// Real Backend Endpoints (Mobile WebRTC, Assignments, WS Tickets)
 // ============================================================
 
 export async function getUsers() {
   return apiRequest('/api/users')
+}
+
+export async function createUser(payload) {
+  return apiRequest('/api/users', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function updateUser(userId, payload) {
+  return apiRequest(`/api/users/${userId}`, {
+    method: 'PATCH',
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function resetUserPassword(userId) {
+  return apiRequest(`/api/users/${userId}/reset-password`, {
+    method: 'POST',
+  })
+}
+
+export async function revokeUserSessions(userId) {
+  return apiRequest(`/api/admin/users/${userId}/revoke-sessions`, {
+    method: 'POST',
+  })
+}
+
+export async function unlockUser(userId) {
+  return apiRequest(`/api/admin/users/${userId}/unlock`, {
+    method: 'POST',
+  })
+}
+
+export async function getAdminSessions() {
+  return apiRequest('/api/admin/sessions')
+}
+
+export async function getAuthorizationRecords({ facility_id = '', status = '' } = {}) {
+  const sp = new URLSearchParams()
+  if (facility_id) sp.set('facility_id', String(facility_id))
+  if (status && status !== 'all') sp.set('status', String(status))
+  const qs = sp.toString()
+  return apiRequest(`/api/authorization-records${qs ? `?${qs}` : ''}`)
+}
+
+export async function createAuthorizationRecord(payload) {
+  return apiRequest('/api/authorization-records', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function revokeAuthorizationRecord(recordId, note = null) {
+  return apiRequest(`/api/authorization-records/${recordId}/revoke`, {
+    method: 'POST',
+    body: JSON.stringify({ note }),
+  })
+}
+
+export async function getAdminAuditLogs(filters = {}) {
+  const sp = new URLSearchParams()
+  if (filters.user_id) sp.set('user_id', String(filters.user_id))
+  if (filters.action && filters.action !== 'all') sp.set('action', String(filters.action))
+  if (filters.entity_type && filters.entity_type !== 'all') sp.set('entity_type', String(filters.entity_type))
+  if (filters.date_from) sp.set('date_from', String(filters.date_from))
+  if (filters.date_to) sp.set('date_to', String(filters.date_to))
+  if (filters.q) sp.set('q', String(filters.q))
+  if (filters.tz) sp.set('tz', String(filters.tz))
+  if (filters.page) sp.set('page', String(filters.page))
+  if (filters.page_size) sp.set('page_size', String(filters.page_size))
+  const qs = sp.toString()
+  return apiRequest(`/api/admin/audit${qs ? `?${qs}` : ''}`)
+}
+
+export async function getSecurityCheck() {
+  return apiRequest('/api/admin/security-check')
+}
+
+export async function runSecurityCheck() {
+  return apiRequest('/api/admin/security-check', {
+    method: 'POST',
+  })
 }
 
 export async function getCameraOperators(cameraId) {
@@ -922,9 +555,6 @@ export async function setPersonActive(personId, active, reason = '') {
 }
 
 export async function fetchPersonImageBlob(personId, variant = 'thumbnail') {
-  if (simulateError) {
-    throw new ApiError(500, 'SIMULATED_ERROR', 'Simulated error toggle is active.')
-  }
   const path = variant === 'reference' ? `/api/persons/${personId}/reference-image` : `/api/persons/${personId}/thumbnail`
   const token = getStoredToken()
   const headers = new Headers()
@@ -1031,9 +661,6 @@ export async function getDetectionDetail(detectionId) {
 }
 
 export async function fetchDetectionEvidenceBlob(detectionId) {
-  if (simulateError) {
-    throw new ApiError(500, 'SIMULATED_ERROR', 'Simulated error toggle is active.')
-  }
   const token = getStoredToken()
   const headers = new Headers()
   if (token) {
@@ -1173,4 +800,222 @@ export async function erasePersonData(personId, payload) {
     method: 'POST',
     body: JSON.stringify(payload),
   })
+}
+
+// ============================================================
+// Phase 9 Real Backend Endpoints (Dashboard, Alerts, Floor Plans, Reports)
+// ============================================================
+
+export async function getDashboardSummary(tz = '') {
+  const qs = tz ? `?tz=${encodeURIComponent(tz)}` : ''
+  return apiRequest(`/api/dashboard/summary${qs}`)
+}
+
+export async function getDashboardSeries(params = {}) {
+  const sp = new URLSearchParams()
+  if (params.bucket) sp.set('bucket', params.bucket)
+  if (params.from) sp.set('from', params.from)
+  if (params.to) sp.set('to', params.to)
+  if (params.tz) sp.set('tz', params.tz)
+  if (params.group) sp.set('group', params.group)
+  const qs = sp.toString()
+  return apiRequest(`/api/dashboard/series${qs ? `?${qs}` : ''}`)
+}
+
+export async function getAlertsSummary() {
+  return apiRequest('/api/alerts/summary')
+}
+
+export async function getAlerts(filters = {}) {
+  const sp = new URLSearchParams()
+  if (filters.alert_type && filters.alert_type !== 'all') sp.set('alert_type', filters.alert_type)
+  if (filters.status && filters.status !== 'all') sp.set('status', filters.status)
+  if (filters.priority && filters.priority !== 'all') sp.set('priority', filters.priority)
+  if (filters.camera_id && filters.camera_id !== 'all') sp.set('camera_id', String(filters.camera_id))
+  if (filters.from_ts) sp.set('from_ts', filters.from_ts)
+  if (filters.to_ts) sp.set('to_ts', filters.to_ts)
+  if (filters.tz) sp.set('tz', filters.tz)
+  if (filters.page) sp.set('page', String(filters.page))
+  if (filters.page_size) sp.set('page_size', String(filters.page_size))
+  const qs = sp.toString()
+  return apiRequest(`/api/alerts${qs ? `?${qs}` : ''}`)
+}
+
+export async function getAlertDetail(alertId, tz = '') {
+  const qs = tz ? `?tz=${encodeURIComponent(tz)}` : ''
+  return apiRequest(`/api/alerts/${alertId}${qs}`)
+}
+
+export async function acknowledgeAlert(alertId, note = null, tz = '') {
+  const qs = tz ? `?tz=${encodeURIComponent(tz)}` : ''
+  return apiRequest(`/api/alerts/${alertId}/acknowledge${qs}`, {
+    method: 'POST',
+    body: JSON.stringify({ note: note || null }),
+  })
+}
+
+export async function resolveOfflineAlert(alertId, note, tz = '') {
+  const qs = tz ? `?tz=${encodeURIComponent(tz)}` : ''
+  return apiRequest(`/api/alerts/${alertId}/resolve${qs}`, {
+    method: 'POST',
+    body: JSON.stringify({ note }),
+  })
+}
+
+export async function getFloorPlans({ facility_id = null, include_inactive = true } = {}) {
+  const sp = new URLSearchParams()
+  if (facility_id !== null && facility_id !== undefined && facility_id !== 'all') {
+    sp.set('facility_id', String(facility_id))
+  }
+  sp.set('include_inactive', include_inactive ? 'true' : 'false')
+  return apiRequest(`/api/floor-plans?${sp.toString()}`)
+}
+
+export async function uploadFloorPlan({ facility_id, location_id, name, sort_order = 0, replace_active = false, file }) {
+  const formData = new FormData()
+  formData.append('facility_id', String(facility_id))
+  formData.append('location_id', String(location_id))
+  formData.append('name', name)
+  formData.append('sort_order', String(sort_order))
+  formData.append('replace_active', replace_active ? 'true' : 'false')
+  formData.append('file', file)
+  return apiRequest('/api/floor-plans', {
+    method: 'POST',
+    body: formData,
+  })
+}
+
+export async function replaceFloorPlanImage(planId, file) {
+  const formData = new FormData()
+  formData.append('file', file)
+  return apiRequest(`/api/floor-plans/${planId}/image`, {
+    method: 'PUT',
+    body: formData,
+  })
+}
+
+export async function updateFloorPlan(planId, payload) {
+  return apiRequest(`/api/floor-plans/${planId}`, {
+    method: 'PATCH',
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function fetchFloorPlanImageBlob(planId) {
+  const token = getStoredToken()
+  const headers = new Headers()
+  if (token) {
+    headers.set('Authorization', `Bearer ${token}`)
+  }
+  const response = await fetch(`${API_BASE}/api/floor-plans/${planId}/image`, { headers })
+  if (!response.ok) {
+    if (response.status === 401) {
+      clearStoredAuth()
+      if (unauthorizedHandler) unauthorizedHandler()
+    }
+    throw new ApiError(response.status, `HTTP_${response.status}`, 'Unable to load floor plan image.')
+  }
+  return response.blob()
+}
+
+export async function saveCameraPlacement(cameraId, payload) {
+  return apiRequest(`/api/cameras/${cameraId}/placement`, {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function removeCameraPlacement(cameraId) {
+  return apiRequest(`/api/cameras/${cameraId}/placement`, {
+    method: 'DELETE',
+  })
+}
+
+export async function getPersonTimelineMap(personId, filters = {}) {
+  const sp = new URLSearchParams()
+  if (filters.status_filter) sp.set('status_filter', String(filters.status_filter))
+  if (filters.from_ts) sp.set('from_ts', String(filters.from_ts))
+  if (filters.to_ts) sp.set('to_ts', String(filters.to_ts))
+  if (filters.camera_id && filters.camera_id !== 'all') sp.set('camera_id', String(filters.camera_id))
+  if (filters.tz) sp.set('tz', String(filters.tz))
+  const qs = sp.toString()
+  return apiRequest(`/api/persons/${personId}/timeline/map${qs ? `?${qs}` : ''}`)
+}
+
+function buildReportQuery(filters = {}) {
+  const sp = new URLSearchParams()
+  if (filters.person_id) sp.set('person_id', String(filters.person_id))
+  if (Array.isArray(filters.camera_ids)) {
+    for (const cid of filters.camera_ids) {
+      if (cid) sp.append('camera_id', String(cid))
+    }
+  } else if (filters.camera_id && filters.camera_id !== 'all') {
+    sp.append('camera_id', String(filters.camera_id))
+  }
+  if (filters.from) sp.set('from', String(filters.from))
+  if (filters.to) sp.set('to', String(filters.to))
+  if (filters.policy) sp.set('policy', String(filters.policy))
+  if (filters.tz) sp.set('tz', String(filters.tz))
+  if (filters.include_names) sp.set('include_names', 'true')
+  const qs = sp.toString()
+  return qs ? `?${qs}` : ''
+}
+
+export async function getPersonReport(filters = {}) {
+  return apiRequest(`/api/reports/person${buildReportQuery(filters)}`)
+}
+
+export async function getCameraReport(filters = {}) {
+  return apiRequest(`/api/reports/camera${buildReportQuery(filters)}`)
+}
+
+export async function getDateReport(filters = {}) {
+  return apiRequest(`/api/reports/date${buildReportQuery(filters)}`)
+}
+
+export async function getFirstLastReport(filters = {}) {
+  return apiRequest(`/api/reports/first-last${buildReportQuery(filters)}`)
+}
+
+export async function exportReport(payload) {
+  const token = getStoredToken()
+  const headers = new Headers({
+    'Content-Type': 'application/json',
+  })
+  if (token) {
+    headers.set('Authorization', `Bearer ${token}`)
+  }
+  const response = await fetch(`${API_BASE}/api/reports/export`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(payload),
+  })
+  if (!response.ok) {
+    let errData = null
+    try {
+      errData = await response.json()
+    } catch {
+      errData = null
+    }
+    if (response.status === 401) {
+      clearStoredAuth()
+      if (unauthorizedHandler) unauthorizedHandler()
+    }
+    const errPayload = errData?.error
+    throw new ApiError(
+      response.status,
+      errPayload?.code || `HTTP_${response.status}`,
+      errPayload?.message || response.statusText || 'Report export failed.',
+      errPayload?.fields || {},
+    )
+  }
+  const cd = response.headers.get('content-disposition') || ''
+  const fnMatch = /filename="?([^"]+)"?/i.exec(cd)
+  const filename = fnMatch ? fnMatch[1] : `publivex_${payload.report_type}_report.${payload.format}`
+  const blob = await response.blob()
+  return { blob, filename }
+}
+
+export async function getReportExports({ limit = 50, offset = 0 } = {}) {
+  return apiRequest(`/api/reports/exports?limit=${limit}&offset=${offset}`)
 }

@@ -4,6 +4,7 @@ from fastapi import APIRouter, Depends, Query
 from sqlalchemy import select
 from sqlalchemy.orm import Session, joinedload
 
+from app.auth.access import CameraScope, get_camera_scope
 from app.auth.security import get_current_user
 from app.database.session import get_db
 from app.errors import AppError
@@ -28,10 +29,11 @@ router = APIRouter(tags=["mobile-streaming"])
 @router.get("/api/mobile/cameras", response_model=list[CameraOut])
 def list_my_mobile_cameras(
     current_user: User = Depends(get_current_user),
+    scope: CameraScope = Depends(get_camera_scope),
     db: Session = Depends(get_db),
     runtime: MobileRuntime = Depends(get_mobile_runtime),
 ) -> list[CameraOut]:
-    stmt = (
+    stmt = scope.filter(
         select(Camera)
         .join(CameraAssignment, CameraAssignment.camera_id == Camera.id)
         .options(
@@ -44,7 +46,8 @@ def list_my_mobile_cameras(
             Camera.source_mode == "LIVE",
             Camera.is_enabled.is_(True),
         )
-        .order_by(Camera.id.asc())
+        .order_by(Camera.id.asc()),
+        Camera.id,
     )
     cameras = list(db.scalars(stmt).unique().all())
     return [
@@ -64,9 +67,11 @@ async def publisher_webrtc_offer(
     camera_id: int,
     payload: MobileOfferRequest,
     current_user: User = Depends(get_current_user),
+    scope: CameraScope = Depends(get_camera_scope),
     db: Session = Depends(get_db),
     runtime: MobileRuntime = Depends(get_mobile_runtime),
 ) -> MobileOfferResponse:
+    scope.require_camera(camera_id)
     if not runtime.rate_limiter.allow(current_user.id, "publisher"):
         mobile_service.record_signaling_rejection(
             db,
@@ -138,9 +143,11 @@ async def publisher_webrtc_stop(
     camera_id: int,
     payload: MobileStopRequest | None = None,
     current_user: User = Depends(get_current_user),
+    scope: CameraScope = Depends(get_camera_scope),
     db: Session = Depends(get_db),
     runtime: MobileRuntime = Depends(get_mobile_runtime),
 ) -> MobileStopResponse:
+    scope.require_camera(camera_id)
     cam = mobile_service.get_camera_or_404(db, camera_id)
     current_user_id = current_user.id
     if db.in_transaction():
@@ -169,7 +176,8 @@ async def publisher_webrtc_stop(
 def get_camera_sessions(
     camera_id: int,
     limit: int = Query(default=20, ge=1, le=100),
-    _user: User = Depends(get_current_user),
+    scope: CameraScope = Depends(get_camera_scope),
     db: Session = Depends(get_db),
 ) -> list[StreamSessionOut]:
+    scope.require_camera(camera_id)
     return mobile_service.list_camera_sessions(db, camera_id=camera_id, limit=limit)

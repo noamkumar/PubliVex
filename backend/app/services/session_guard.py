@@ -136,14 +136,52 @@ class SessionGuard:
                 if owner is not None:
                     proc_active.append((cam_id, owner[0], owner[1]))
             if proc_active:
+                from app.config import get_settings
+
+                proc_cfg = getattr(self, "_settings", None) or get_settings()
                 proc_revocations = await asyncio.to_thread(
                     processing_service.find_processing_revocations_sync,
                     self._session_factory,
                     proc_active,
+                    settings=proc_cfg,
                 )
                 for camera_id, _session_id, reason in proc_revocations:
                     stopped = await sm.stop_session(camera_id, reason=reason)
                     if stopped is not None:
                         ended_count += 1
 
+        sh = getattr(self, "_status_hub", None)
+        fh = getattr(self, "_frame_hub", None)
+        if sh is not None or fh is not None:
+            from app.auth.security import is_session_active_sync
+            from app.config import get_settings
+
+            cfg = getattr(self, "_settings", None) or get_settings()
+            ws_pairs: set[tuple[int, str]] = set()
+            if sh is not None and hasattr(sh, "active_subscriber_sessions"):
+                ws_pairs.update(sh.active_subscriber_sessions())
+            if fh is not None and hasattr(fh, "active_subscriber_sessions"):
+                ws_pairs.update(fh.active_subscriber_sessions())
+            if ws_pairs:
+                def _find_dead_ws_sessions() -> list[str]:
+                    dead: list[str] = []
+                    for uid, jti in ws_pairs:
+                        if not is_session_active_sync(
+                            self._session_factory, session_jti=jti, user_id=uid, settings=cfg
+                        ):
+                            dead.append(jti)
+                    return dead
+
+                dead_jtis = await asyncio.to_thread(_find_dead_ws_sessions)
+                if dead_jtis:
+                    if sh is not None and hasattr(sh, "revoke_session_jtis"):
+                        ended_count += await sh.revoke_session_jtis(dead_jtis)
+                    if fh is not None and hasattr(fh, "revoke_session_jtis"):
+                        ended_count += await fh.revoke_session_jtis(dead_jtis)
+
         return ended_count
+
+    def attach_ws_hubs(self, *, status_hub: Any, frame_hub: Any, settings: Any = None) -> None:
+        self._status_hub = status_hub
+        self._frame_hub = frame_hub
+        self._settings = settings

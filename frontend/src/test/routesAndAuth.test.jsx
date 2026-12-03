@@ -14,18 +14,21 @@ vi.mock('../services/api', async (importOriginal) => {
     getSystemHealth: vi.fn(),
     warmupEngine: vi.fn(),
     getPersons: vi.fn(),
+    getUsers: vi.fn(),
     getMatchingSettings: vi.fn(),
     getDetectionReviewStats: vi.fn(),
+    getDashboardSummary: vi.fn(),
   }
 })
 
 describe('Authentication, Login Validation, and Role Route Access (Phase 4)', () => {
   beforeEach(() => {
-    api.resetDemoData()
     window.sessionStorage.clear()
     vi.clearAllMocks()
     api.getCameras.mockResolvedValue([])
     api.getFacilities.mockResolvedValue([])
+    api.getUsers.mockResolvedValue([])
+    api.getDashboardSummary.mockResolvedValue({ calibration: { calibrated: false } })
     api.getPersons.mockResolvedValue({ items: [], total: 0, page: 1, page_size: 1 })
     api.getMatchingSettings.mockResolvedValue({
       settings: {
@@ -93,7 +96,7 @@ describe('Authentication, Login Validation, and Role Route Access (Phase 4)', ()
     api.warmupEngine.mockResolvedValue(readyEngine)
   })
 
-  it('shows Phase 4 DemoBanner on login without demo credentials hint and authenticates via API', async () => {
+  it('shows Phase 4 PrototypeNotice on login without demo credentials hint and authenticates via API', async () => {
     api.login.mockRejectedValueOnce(new api.ApiError(401, 'INVALID_CREDENTIALS', 'Invalid username or password.'))
     api.login.mockResolvedValueOnce({ username: 'admin', role: 'admin' })
 
@@ -101,7 +104,7 @@ describe('Authentication, Login Validation, and Role Route Access (Phase 4)', ()
 
     expect(
       screen.getByText(
-        'Camera registry, mobile streaming, face enrollment, video ingestion, face matching, within-camera tracking, sighting timeline and SQLite/storage retention & erasure are real (Phases 2-8). Alerts and reports are still DEMO data. Matches are candidates that need human review.',
+        'Prototype - matching has not been validated on a real evaluation set. Every candidate needs human review.',
       ),
     ).toBeInTheDocument()
     expect(screen.queryByText(/DEMO Credentials/i)).not.toBeInTheDocument()

@@ -7,9 +7,9 @@ vi.mock('../services/api', async (importOriginal) => {
   const actual = await importOriginal()
   return {
     ...actual,
-    getSettings: vi.fn(),
-    getAuditLogs: vi.fn(),
+    getUsers: vi.fn(),
     getSystemHealth: vi.fn(),
+    getDashboardSummary: vi.fn(),
     getMatchingSettings: vi.fn(),
     getDetectionReviewStats: vi.fn(),
     getRetentionOverview: vi.fn(),
@@ -36,11 +36,10 @@ vi.mock('../services/api', async (importOriginal) => {
 })
 
 function setupCommonMocks() {
-  api.getSettings.mockResolvedValue({
-    settings: {},
-    users: [{ id: 1, username: 'admin', displayName: 'Administrator', role: 'admin', active: true }],
-  })
-  api.getAuditLogs.mockResolvedValue([])
+  api.getUsers.mockResolvedValue([
+    { id: 1, username: 'admin', role: 'admin', is_active: true, created_at: '2026-12-01T00:00:00Z' },
+  ])
+  api.getDashboardSummary.mockResolvedValue({ calibration: { calibrated: false } })
   api.getSystemHealth.mockResolvedValue({
     status: 'ok',
     phase: '8',

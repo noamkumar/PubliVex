@@ -1,11 +1,9 @@
 import { useCallback, useMemo, useState } from 'react'
 import { CheckCircle2, AlertCircle, Info, X } from 'lucide-react'
 import { ToastContext } from './toastContextObject'
-import { getSimulateError, setSimulateError } from '../services/api'
 
 export function ToastProvider({ children }) {
   const [toasts, setToasts] = useState([])
-  const [errorSimEnabled, setErrorSimEnabled] = useState(() => getSimulateError())
 
   const dismissToast = useCallback((id) => {
     setToasts((prev) => prev.filter((t) => t.id !== id))
@@ -25,23 +23,12 @@ export function ToastProvider({ children }) {
     [dismissToast],
   )
 
-  const toggleSimulateError = useCallback(
-    (nextValue) => {
-      const resolved = typeof nextValue === 'boolean' ? nextValue : !errorSimEnabled
-      setSimulateError(resolved)
-      setErrorSimEnabled(resolved)
-    },
-    [errorSimEnabled],
-  )
-
   const value = useMemo(
     () => ({
       addToast,
       dismissToast,
-      errorSimEnabled,
-      toggleSimulateError,
     }),
-    [addToast, dismissToast, errorSimEnabled, toggleSimulateError],
+    [addToast, dismissToast],
   )
 
   return (

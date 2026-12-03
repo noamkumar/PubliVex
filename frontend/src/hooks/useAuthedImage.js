@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { fetchDetectionEvidenceBlob, fetchPersonImageBlob } from '../services/api'
+import { fetchDetectionEvidenceBlob, fetchFloorPlanImageBlob, fetchPersonImageBlob } from '../services/api'
 
 function useBlobLoader(requestKey, loaderFn, defaultError) {
   const [state, setState] = useState({ key: null, src: '', error: '' })
@@ -118,6 +118,43 @@ export function useAuthedEvidenceImage(detectionId, versionKey = '', enabled = t
       if (activeObjectUrl) URL.revokeObjectURL(activeObjectUrl)
     }
   }, [detectionId, requestKey])
+
+  if (!requestKey) return { src: '', loading: false, error: '' }
+  if (state.key !== requestKey) return { src: '', loading: true, error: '' }
+  return { src: state.src, loading: false, error: state.error }
+}
+
+/**
+ * Fetches an authenticated floor-plan image (/api/floor-plans/{id}/image)
+ * via Bearer token (Cache-Control: no-store) and revokes its ObjectURL on unmount.
+ */
+export function useAuthedFloorPlanImage(planId, versionKey = '', enabled = true) {
+  const requestKey = enabled && planId ? `fp:${planId}:${versionKey}` : null
+  const [state, setState] = useState({ key: null, src: '', error: '' })
+
+  useEffect(() => {
+    if (!requestKey) return undefined
+    let cancelled = false
+    let activeObjectUrl = ''
+    fetchFloorPlanImageBlob(planId)
+      .then((blob) => {
+        const nextUrl = URL.createObjectURL(blob)
+        if (cancelled) {
+          URL.revokeObjectURL(nextUrl)
+          return
+        }
+        activeObjectUrl = nextUrl
+        setState({ key: requestKey, src: nextUrl, error: '' })
+      })
+      .catch((err) => {
+        if (cancelled) return
+        setState({ key: requestKey, src: '', error: err?.message || 'Unable to load floor plan image.' })
+      })
+    return () => {
+      cancelled = true
+      if (activeObjectUrl) URL.revokeObjectURL(activeObjectUrl)
+    }
+  }, [planId, requestKey])
 
   if (!requestKey) return { src: '', loading: false, error: '' }
   if (state.key !== requestKey) return { src: '', loading: true, error: '' }

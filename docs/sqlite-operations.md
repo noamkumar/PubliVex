@@ -13,8 +13,8 @@ Every SQLite connection applies the following PRAGMAs on connect:
 | `isolation_level` | `None` (driver-managed) | Enables deterministic SQLAlchemy `"begin"` hook control (`BEGIN DEFERRED` vs `BEGIN IMMEDIATE`) |
 | `PRAGMA foreign_keys` | `ON` | Enforces all cascade, restrict, and set-null referential integrity rules |
 | `PRAGMA journal_mode` | `WAL` | Allows concurrent reads during writes without reader/writer blocking |
-| `PRAGMA synchronous` | `NORMAL` (configurable `SQLITE_SYNCHRONOUS`) | Recommended WAL setting balancing durability and commit speed |
-| `PRAGMA busy_timeout` | `5000` ms (configurable `SQLITE_BUSY_TIMEOUT_MS`) | Internal wait before surfacing `SQLITE_BUSY` |
+| `PRAGMA synchronous` | `FULL` (`2`, configurable `SQLITE_SYNCHRONOUS`) | Enforces fsync on WAL checkpoints & commits for single-machine power-loss durability of evidence, erasure & export records |
+| `PRAGMA busy_timeout` | `10000` ms (configurable `SQLITE_BUSY_TIMEOUT_MS`) | Internal SQLite wait before retry backoff (`SQLITE_WRITE_RETRIES=5`) & surfacing `503 DB_BUSY` |
 | `PRAGMA wal_autocheckpoint` | `1000` pages (`SQLITE_WAL_AUTOCHECKPOINT`) | Keeps WAL growth bounded under write load |
 | `PRAGMA temp_store` | `MEMORY` | Keeps sort/temp B-Trees in RAM |
 | `PRAGMA secure_delete` | `ON` | Overwrites freed database page space with zeros on delete/erasure |
@@ -43,27 +43,27 @@ Run inside `PubliVex\backend`:
 
 ## 3. Observed Performance & Multi-Writer Contention Benchmarks (`tools/phase8_benchmarks.py`)
 
-Measured on Windows Python 3.11.9 against **100,000 synthetic `detections` rows** (`db_size_mb = 86.91` MB post-indexing; `ANALYZE` executed; temporary SQLite WAL database under `$env:TEMP`):
+Measured on Windows Python 3.11.9 against **100,000 synthetic `detections` rows** (`db_size_mb = 86.96` MB post-indexing; `ANALYZE` executed; temporary SQLite WAL database under `$env:TEMP`):
 
 ### Query Latencies (25 warm iterations; 12 iterations for full-table stats/retention scans)
 
 Adding composite/expression indexes `ix_detections_sort_time_id` (`coalesce(event_time, ingested_at), id`), `ix_detections_cam_status_score` (`camera_id, review_status, similarity_score`), and `ix_detections_score_status` (`similarity_score, review_status`) eliminated a full-table scan + temporary B-Tree sort on paginated Detection History loads:
 
-| Benchmark Query | Before New Indexes (`p50` / `p95` ms) | After New Indexes (`p50` / `p95` ms) | Observed `EXPLAIN QUERY PLAN` (After) |
+| Benchmark Query | Before New Indexes (`p50` / `p95` ms) | After New Indexes (`p50` / `p95` ms, `FULL`) | Observed `EXPLAIN QUERY PLAN` (After) |
 | --- | --- | --- | --- |
-| `paginated_newest_page_1` (`page_size=20`) | `198.666` / `205.620` | **`9.873` / `11.782`** (~20.1x faster) | `SCAN detections USING INDEX ix_detections_sort_time_id` |
-| `paginated_newest_page_50` (`page_size=20`) | `288.300` / `312.836` | **`10.574` / `11.471`** (~27.3x faster) | `SCAN detections USING INDEX ix_detections_sort_time_id` |
-| `filtered_cam_status_min_score` | `67.332` / `73.265` | **`16.818` / `23.717`** (~4.0x faster) | `ix_detections_cam_status_score` (`test_phase8_benchmarks.py`) |
-| `lookup_det_ref_exact` (`DET-050000`) | `1.662` / `2.217` | **`1.846` / `2.202`** | `SEARCH detections USING INTEGER PRIMARY KEY (rowid=?)` |
-| `retention_candidate_scan` (100k rows) | `38.554` / `40.248` | **`39.792` / `42.186`** | `SEARCH detections USING COVERING INDEX ix_detections_review_created (review_status=? AND created_at<?)` |
-| `review_stats_100k_sync` (100k score bands) | `250.631` / `260.570` | **`214.085` / `220.575`** | Full score-band aggregation over 100k rows |
-| `person_timeline_sync` (`TIMELINE_MAX_EVENTS=1000` across 10 cameras) | `314.713` / `355.387` | **`321.199` / `368.487`** | `SEARCH detections USING COVERING INDEX ix_detections_person_event_time (person_id=?)` |
+| `paginated_newest_page_1` (`page_size=20`) | `198.666` / `205.620` | **`7.514` / `9.586`** | `SCAN detections USING INDEX ix_detections_sort_time_id` |
+| `paginated_newest_page_50` (`page_size=20`) | `288.300` / `312.836` | **`7.976` / `11.386`** | `SCAN detections USING INDEX ix_detections_sort_time_id` |
+| `filtered_cam_status_min_score` | `67.332` / `73.265` | **`23.375` / `27.633`** | `ix_detections_cam_status_score` |
+| `lookup_det_ref_exact` (`DET-050000`) | `1.662` / `2.217` | **`2.417` / `3.152`** | `SEARCH detections USING INTEGER PRIMARY KEY (rowid=?)` |
+| `retention_candidate_scan` (100k rows) | `38.554` / `40.248` | **`55.217` / `58.434`** | `SEARCH detections USING COVERING INDEX ix_detections_review_created (review_status=? AND created_at<?)` |
+| `review_stats_100k_sync` (100k score bands) | `250.631` / `260.570` | **`275.120` / `286.284`** | Full score-band aggregation over 100k rows |
+| `person_timeline_sync` (`TIMELINE_MAX_EVENTS=1000` across 10 cameras) | `314.713` / `355.387` | **`517.968` / `566.555`** | `SEARCH detections USING COVERING INDEX ix_detections_person_event_time (person_id=?)` |
 
 ### 30-Second 4-Writer + 1-Reader WAL Contention Run
 
-- **Duration**: `30.056 s` (on the 100,000-row WAL DB with `SQLITE_BUSY_TIMEOUT_MS=5000`)
-- **Writers**: 4 concurrent writer threads inserting `Detection` rows via `run_with_sqlite_retry(..., immediate=True)` -> **`20,305` total writes** (`675.57 writes/s`; worker `p50` = `0.989–1.021 ms`, `p95` = `8.067–13.351 ms`, `max` = `2860.191 ms`)
-- **Reader**: 1 concurrent reader running `list_detections_sync(page=1, page_size=20)` -> **`2,682` reads** (`89.23 reads/s` vs `4.57 reads/s` before index, `reader_p50` = **`11.031 ms`**, `reader_p95` = **`12.463 ms`**)
+- **Duration**: `30.093 s` (on the `86.96 MB` 100,000-row WAL DB with `SQLITE_BUSY_TIMEOUT_MS=10000` and `SQLITE_SYNCHRONOUS="FULL"`)
+- **Writers**: 4 concurrent writer threads inserting `Detection` rows via `run_with_sqlite_retry(..., immediate=True)` -> **`10,263` total writes** (`341.04 writes/s`; worker `p50` = `2.647–2.720 ms`, `p95` = `6.793–15.726 ms`, **`max_write_stall_ms = 2405.283 ms`**)
+- **Reader**: 1 concurrent reader running `list_detections_sync(page=1, page_size=20)` -> **`2,132` reads** (`70.85 reads/s` vs `4.57 reads/s` before index, `reader_p50` = **`13.747 ms`**, `reader_p95` = **`17.793 ms`**)
 - **Reliability**: `busy_errors_total = 0` (handled cleanly inside SQLite `busy_timeout`), `write_retries_total = 0`, **`uncaught_errors = 0`**, post-run **`PRAGMA integrity_check = "ok"`**.
 
 ---

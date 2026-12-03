@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { MonitorPlay, Wifi, WifiOff } from 'lucide-react'
 import { CameraPlayer } from '../components/CameraPlayer'
-import { DemoBadge } from '../components/DemoBadge'
 import { EmptyState } from '../components/EmptyState'
 import { ErrorState } from '../components/ErrorState'
 import { LoadingSpinner } from '../components/LoadingSpinner'
@@ -104,7 +103,6 @@ export function MonitoringPage() {
           <div className="flex flex-wrap items-center gap-2">
             <MonitorPlay className="h-5 w-5 text-sky-600" />
             <h2 className="text-base font-semibold text-slate-900">Four-Panel Monitoring Grid</h2>
-            <DemoBadge label="LOCAL SAMPLES SUPPORTED FOR IDLE SLOTS" />
           </div>
           <p className="mt-0.5 text-xs text-slate-500">
             Mobile LIVE streams use WebRTC; active CCTV and Recorded cameras stream normalized frames and face-analysis

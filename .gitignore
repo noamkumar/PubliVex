@@ -29,6 +29,19 @@ backups/
 /backups/
 /backend/backups/
 /backend/models/
+/backend/demo_media/
+demo_media/
+/backend/assets/sample_floorplans/
+# Generated PDFs & temporary exports (allow documentation PDFs under docs/)
+*.pdf
+!docs/*.pdf
+!docs/**/*.pdf
+backend/pdf_font_test.pdf
+
+# Runtime log files
+logs/
+backend/logs/
+*.log
 /backend/tests/fixtures/faces/*
 !/backend/tests/fixtures/faces/README.md
 /backend/tests/fixtures/video/*

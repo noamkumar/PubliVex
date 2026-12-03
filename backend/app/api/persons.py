@@ -6,7 +6,9 @@ from fastapi import APIRouter, Depends, File, Form, Query, Response, UploadFile,
 from pydantic import ValidationError
 
 from ai_engine.worker import FaceEngineError
+from app.auth.access import require_permission
 from app.auth.security import get_current_user, require_admin
+from app.database.backend import write_with_retry
 from app.database.session import get_db
 from app.errors import AppError
 from app.models.user import User
@@ -64,7 +66,7 @@ def _validate_person_create_form(
 @router.post("/api/face-analysis", response_model=FaceAnalysisResponse)
 async def analyze_face_photo(
     photo: UploadFile = File(...),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_permission("enroll")),
     runtime: MobileRuntime = Depends(get_mobile_runtime),
 ) -> FaceAnalysisResponse:
     processed = await intake_uploaded_face_image(photo, runtime.settings)
@@ -87,7 +89,7 @@ async def analyze_face_photo(
 @router.post("/api/persons", response_model=PersonDetailOut, status_code=status.HTTP_201_CREATED)
 async def create_person_profile(
     payload: PersonCreateRequest,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_permission("enroll")),
     runtime: MobileRuntime = Depends(get_mobile_runtime),
 ) -> PersonDetailOut:
     def _run() -> PersonDetailOut:
@@ -112,7 +114,7 @@ async def register_person_with_photo(
     notes: str | None = Form(default=None),
     authorization_confirmed: bool = Form(default=False),
     acknowledge_warnings: bool = Form(default=False),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_permission("enroll")),
     runtime: MobileRuntime = Depends(get_mobile_runtime),
 ) -> PersonRegisterResponse:
     person_payload = _validate_person_create_form(
@@ -151,7 +153,7 @@ async def enroll_existing_person(
     acknowledge_warnings: bool = Form(default=False),
     replace: bool = Form(default=False),
     replace_reason: str | None = Form(default=None),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_permission("enroll")),
     runtime: MobileRuntime = Depends(get_mobile_runtime),
 ) -> PersonRegisterResponse:
     processed = await intake_uploaded_face_image(photo, runtime.settings)
@@ -229,7 +231,7 @@ async def get_person(
 async def update_person(
     person_id: int,
     payload: PersonUpdateRequest,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_permission("enroll")),
     runtime: MobileRuntime = Depends(get_mobile_runtime),
 ) -> PersonDetailOut:
     def _run() -> PersonDetailOut:
@@ -250,7 +252,7 @@ async def update_person(
 async def deactivate_person(
     person_id: int,
     payload: PersonDeactivateRequest,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_permission("enroll")),
     runtime: MobileRuntime = Depends(get_mobile_runtime),
 ) -> PersonDetailOut:
     def _run() -> PersonDetailOut:
@@ -274,7 +276,7 @@ async def deactivate_person(
 @router.post("/api/persons/{person_id}/reactivate", response_model=PersonDetailOut)
 async def reactivate_person(
     person_id: int,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_permission("enroll")),
     runtime: MobileRuntime = Depends(get_mobile_runtime),
 ) -> PersonDetailOut:
     def _run() -> PersonDetailOut:
@@ -298,7 +300,7 @@ async def reactivate_person(
 @router.get("/api/persons/{person_id}/reference-image")
 async def get_person_reference_image(
     person_id: int,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_permission("biometric_view")),
     runtime: MobileRuntime = Depends(get_mobile_runtime),
 ) -> Response:
     def _run() -> bytes:
@@ -325,7 +327,7 @@ async def get_person_reference_image(
 @router.get("/api/persons/{person_id}/thumbnail")
 async def get_person_thumbnail(
     person_id: int,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_permission("biometric_view")),
     runtime: MobileRuntime = Depends(get_mobile_runtime),
 ) -> Response:
     def _run() -> bytes:
@@ -355,40 +357,47 @@ async def warmup_face_engine(
     admin: User = Depends(require_admin),
     runtime: MobileRuntime = Depends(get_mobile_runtime),
 ) -> EngineHealthOut:
+    actor_id = int(admin.id)
     try:
         status_dict = await asyncio.to_thread(runtime.face_engine.warmup)
     except FaceEngineError as exc:
         def _audit_fail() -> None:
             with runtime.session_factory() as db:
-                record_audit_log(
+                write_with_retry(
                     db,
-                    user_id=admin.id,
-                    action="engine_warmup",
-                    entity_type="face_engine",
-                    entity_id=None,
-                    details={"state": "error", "code": exc.code},
+                    lambda s: record_audit_log(
+                        s,
+                        user_id=actor_id,
+                        action="engine_warmup",
+                        entity_type="face_engine",
+                        entity_id=None,
+                        details={"state": "error", "code": exc.code},
+                    ),
+                    immediate=True,
                 )
-                db.commit()
 
         await asyncio.to_thread(_audit_fail)
         raise AppError(exc.http_status, exc.code, exc.message) from exc
 
     def _audit_ok() -> None:
         with runtime.session_factory() as db:
-            record_audit_log(
+            write_with_retry(
                 db,
-                user_id=admin.id,
-                action="engine_warmup",
-                entity_type="face_engine",
-                entity_id=status_dict.get("model_version"),
-                details={
-                    "state": status_dict.get("state"),
-                    "model_name": status_dict.get("model_name"),
-                    "dimension": status_dict.get("dimension"),
-                    "device": status_dict.get("device"),
-                },
+                lambda s: record_audit_log(
+                    s,
+                    user_id=actor_id,
+                    action="engine_warmup",
+                    entity_type="face_engine",
+                    entity_id=status_dict.get("model_version"),
+                    details={
+                        "state": status_dict.get("state"),
+                        "model_name": status_dict.get("model_name"),
+                        "dimension": status_dict.get("dimension"),
+                        "device": status_dict.get("device"),
+                    },
+                ),
+                immediate=True,
             )
-            db.commit()
 
     await asyncio.to_thread(_audit_ok)
     return EngineHealthOut(**status_dict, license_note_url="/docs/face-model-license.md")

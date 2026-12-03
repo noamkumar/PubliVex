@@ -238,7 +238,7 @@ def test_start_503_unavailable_mid_session_error_keeps_ingestion_alive_and_ws_an
 
     # Health reports current phase + analysis metadata
     h = client.get("/api/system/health").json()
-    assert h["phase"] == "8"
+    assert h["phase"] == "10A"
     assert "engine_state" in h["analysis"]
     assert "gallery_size" in h["analysis"]
     assert "scheduler_queue_depths" in h["analysis"]

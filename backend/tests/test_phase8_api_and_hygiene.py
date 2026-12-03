@@ -109,6 +109,24 @@ def test_phase8_admin_apis_rbac_stored_record_and_health(app_ctx, tmp_path: Path
             updated_at=old_t,
         )
         db.add(det)
+        db.flush()
+        from app.models.retention import Alert
+
+        db.add(
+            Alert(
+                detection_id=det.id,
+                camera_id=cam["id"],
+                person_id=p.id,
+                alert_type="potential_match",
+                priority="normal",
+                severity="medium",
+                status="open",
+                occurrence_count=1,
+                payload_json={"detection_id": det.id},
+                created_at=old_t,
+                updated_at=old_t,
+            )
+        )
         db.commit()
         p_id = p.id
         det_id = det.id
@@ -198,6 +216,13 @@ def test_phase8_admin_apis_rbac_stored_record_and_health(app_ctx, tmp_path: Path
     assert r_maint_blk.status_code == 409
     assert r_maint_blk.json()["error"]["code"] == "MAINTENANCE_BLOCKED"
 
+    with SessionLocal() as db:
+        sess_row = db.get(ProcessingSession, "s-api8-active")
+        assert sess_row is not None
+        sess_row.status = "completed"
+        sess_row.ended_at = utc_now()
+        db.commit()
+
     # Backup inventory + health check telemetry
     bak_dir = tmp_path / "bak_api_dir"
     settings_bak = settings.model_copy(update={"BACKUP_DIR": str(bak_dir)})
@@ -206,7 +231,7 @@ def test_phase8_admin_apis_rbac_stored_record_and_health(app_ctx, tmp_path: Path
     r_health = client.get("/api/system/health")
     assert r_health.status_code == 200
     h = r_health.json()
-    assert h["phase"] == "8"
+    assert h["phase"] == "10A"
     assert h["database"]["status"] == "ok"
     assert h["database"]["journal_mode"] == "wal"
     assert h["storage"]["backend"] == "local"
@@ -275,3 +300,153 @@ def test_repo_gitignore_and_tracked_secret_hygiene() -> None:
         assert not (lower.endswith(".env") and not lower.endswith(".env.example")), f"Tracked .env: {path_str}"
         assert not lower.endswith((".db", ".db-wal", ".db-shm", ".sqlite", ".bak", ".pem", ".key")), f"Tracked secret/DB: {path_str}"
         assert not lower.startswith(("storage/", "backend/storage/", "backups/", "backend/backups/")), f"Tracked runtime dir: {path_str}"
+
+
+def test_phase8_stored_record_all_10_and_restart_persistence(app_ctx) -> None:
+    """Create full dataset, dispose engine, start brand new app instance & verify all 10 Stored Record items."""
+    import io
+    from PIL import Image
+    from app.models.detection import DetectionReview, Track, TrackEvent
+    from tests.conftest import make_client_for_settings
+
+    client1: TestClient = app_ctx["client"]
+    SessionLocal1 = app_ctx["SessionLocal"]
+    settings = app_ctx["settings"]
+    admin_hdr = auth_header(client1, "admin", "admin123")
+    op_hdr = auth_header(client1, "operator", "operator123")
+    _, _, cam = _setup_site_and_camera(client1, admin_hdr, code="CAM-PERSIST")
+
+    buf = io.BytesIO()
+    Image.new("RGB", (64, 64), (50, 90, 140)).save(buf, format="JPEG", quality=85)
+    jpg_bytes = buf.getvalue()
+    store = build_media_store(settings)
+    store.ensure_dirs()
+
+    with SessionLocal1() as db:
+        admin_user = db.scalar(select(User).where(User.username == "admin"))
+        p = _seed_person_with_embedding(db, settings, case_ref="CASE-PERSIST-1", display_name="Persist User")
+        emb = db.scalar(select(FaceEmbedding).where(FaceEmbedding.person_id == p.id))
+        old_ref_mo = db.get(MediaObject, emb.source_media_id)
+
+        ref_obj = store.put_bytes("reference_face", encrypt_biometric_bytes(jpg_bytes, settings), ext="bin")
+        ref_mo = MediaObject(
+            storage_key=ref_obj.storage_key,
+            media_type="reference_face",
+            mime_type="application/octet-stream",
+            size_bytes=ref_obj.size_bytes,
+            checksum=hashlib.sha256(jpg_bytes).hexdigest(),
+            is_encrypted=True,
+            is_active=True,
+        )
+        db.add(ref_mo)
+        db.flush()
+        emb.source_media_id = ref_mo.id
+        db.flush()
+        if old_ref_mo is not None:
+            db.delete(old_ref_mo)
+
+        ev_obj = store.put_bytes("detection_evidence", encrypt_biometric_bytes(jpg_bytes, settings), ext="bin")
+        ev_mo = MediaObject(
+            storage_key=ev_obj.storage_key,
+            media_type="detection_evidence",
+            mime_type="image/jpeg",
+            size_bytes=ev_obj.size_bytes,
+            checksum=ev_obj.checksum,
+            is_encrypted=True,
+            is_active=True,
+        )
+        db.add(ev_mo)
+        db.add(
+            ProcessingSession(
+                id="s-persist-1",
+                camera_id=cam["id"],
+                source_type="CCTV",
+                source_mode="LIVE",
+                status="completed",
+                sample_fps=2.0,
+                max_frame_side=960,
+                started_by=admin_user.id,
+            )
+        )
+        db.flush()
+        t_ev = utc_now()
+        det = Detection(
+            person_id=p.id,
+            case_ref_snapshot=p.case_ref,
+            camera_id=cam["id"],
+            location_id=cam["location"]["id"],
+            camera_code_snapshot=cam["camera_id"],
+            camera_name_snapshot=cam["name"],
+            facility_snapshot=cam["facility"]["name"],
+            location_path_snapshot=cam["location"]["path"],
+            processing_session_id="s-persist-1",
+            media_id=ev_mo.id,
+            event_time=t_ev,
+            first_seen_at=t_ev,
+            last_seen_at=t_ev,
+            timestamp_source="server_receive",
+            ingested_at=t_ev,
+            similarity_score=0.91,
+            threshold_used=0.55,
+            model_name="buffalo_l/w600k_r50",
+            model_version="v1",
+            detector_version="det",
+            alignment_spec="arcface",
+            face_px=112.0,
+            det_score=0.93,
+            bbox_json={"x1": 0.1, "y1": 0.1, "x2": 0.3, "y2": 0.4},
+            review_status="verified",
+            reviewed_by=admin_user.id,
+            reviewed_at=t_ev,
+            review_reason="Confirmed baseline review",
+        )
+        db.add(det)
+        db.flush()
+        trk = Track(processing_session_id="s-persist-1", camera_id=cam["id"], local_track_id=1)
+        db.add(trk)
+        db.flush()
+        db.add(TrackEvent(track_id=trk.id, detection_id=det.id))
+        db.add(
+            DetectionReview(
+                detection_id=det.id,
+                reviewer_id=admin_user.id,
+                decision="verified",
+                reason="Confirmed baseline review",
+                previous_status="pending",
+            )
+        )
+        db.commit()
+        p_id = p.id
+        det_id = det.id
+
+    # Create a brand new FastAPI app + SQLite engine simulating process restart
+    new_app, new_engine, _ = make_client_for_settings(settings)
+    try:
+        with TestClient(new_app) as client2:
+            op2 = auth_header(client2, "operator", "operator123")
+            # 1) Reference photograph + person profile
+            assert client2.get(f"/api/persons/{p_id}", headers=op2).json()["case_ref"] == "CASE-PERSIST-1"
+            ref_img = client2.get(f"/api/persons/{p_id}/reference-image", headers=op2)
+            assert ref_img.status_code == 200 and ref_img.content.startswith(b"\xff\xd8")
+            # 2-10) Camera, facility, location, evidence crop, score/threshold, review history, track & timeline
+            cams_r = client2.get("/api/cameras", headers=op2)
+            assert any(c["camera_id"] == "CAM-PERSIST" for c in cams_r.json())
+
+            ev_img = client2.get(f"/api/detections/{det_id}/evidence", headers=op2)
+            assert ev_img.status_code == 200 and ev_img.content.startswith(b"\xff\xd8")
+
+            det_r = client2.get(f"/api/detections/{det_id}", headers=op2).json()
+            assert det_r["camera_code_snapshot"] == "CAM-PERSIST"
+            assert det_r["facility_snapshot"]
+            assert det_r["location_path_snapshot"]
+            assert det_r["review_status"] == "verified"
+            assert len(det_r["reviews"]) == 1
+            assert det_r["stored_record"]["detection_ref"] == f"DET-{det_id:06d}"
+            assert det_r["stored_record"]["person_ref"] == "CASE-PERSIST-1"
+            assert det_r["stored_record"]["review_history_count"] == 1
+            assert det_r["track_summary"]["local_track_id"] == 1
+
+            tl_r = client2.get(f"/api/persons/{p_id}/timeline", headers=op2).json()
+            assert tl_r["last_confirmed_sighting"]["id"] == det_id
+    finally:
+        new_engine.dispose()

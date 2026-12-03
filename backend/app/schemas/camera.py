@@ -132,6 +132,16 @@ class SourceOut(BaseModel):
     max_frame_side: int | None = None
 
 
+class PlacementRef(BaseModel):
+    status: str = "unplaced"
+    floor_plan_id: int | None = None
+    floor_plan_name: str | None = None
+    x_norm: float | None = None
+    y_norm: float | None = None
+    note: str | None = None
+    reason: str | None = None
+
+
 class CameraOut(BaseModel):
     id: int
     camera_id: str
@@ -153,6 +163,7 @@ class CameraOut(BaseModel):
     processing: ProcessingSummaryOut | None = None
     assigned_operators: list[AssignedOperatorOut] | None = None
     is_assigned_to_me: bool = False
+    placement: PlacementRef | None = None
 
 
 class ProbeDetails(BaseModel):

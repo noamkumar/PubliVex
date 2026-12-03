@@ -290,7 +290,7 @@ async def run_analysis_scenario(
     base_cfg = get_settings()
     settings = Settings(
         DATABASE_URL=f"sqlite:///{db_file.as_posix()}",
-        JWT_SECRET="bench-jwt-secret-key-at-least-32-chars",
+        JWT_SECRET=os.urandom(32).hex(),
         SECRETS_ENCRYPTION_KEY=Fernet.generate_key().decode(),
         BIOMETRIC_ENCRYPTION_KEY=Fernet.generate_key().decode(),
         STORAGE_DIR=str(st_dir),

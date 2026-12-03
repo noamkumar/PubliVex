@@ -40,7 +40,8 @@ const PLAYBACK_SPEED_OPTIONS = [
 ]
 
 export function ProcessingPage() {
-  const { user, role } = useAuth()
+  const { user, role, hasPermission } = useAuth()
+  const canControlProcessing = typeof hasPermission === 'function' ? hasPermission('processing_control') : true
   const { addToast } = useToast()
   const { streamStates, wsConnected } = useStreamStatus(true)
 
@@ -373,6 +374,7 @@ export function ProcessingPage() {
               isRecorded && !opts.recording_time_unknown && !opts.recording_started_at
             const limitBlocked = !isActive && activeCount >= MAX_MONITORED_CAMERAS
             const startDisabled =
+              !canControlProcessing ||
               isActive ||
               busyCameraId === cam.id ||
               limitBlocked ||
@@ -730,7 +732,7 @@ export function ProcessingPage() {
                   {isActive ? (
                     <button
                       type="button"
-                      disabled={busyCameraId === cam.id}
+                      disabled={busyCameraId === cam.id || !canControlProcessing}
                       onClick={() => setConfirmStopCam(cam)}
                       aria-label={`Stop processing ${cam.camera_id}`}
                       className="inline-flex items-center gap-1.5 rounded-lg bg-red-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-red-700 disabled:opacity-50"

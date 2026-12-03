@@ -17,7 +17,8 @@ from app.errors import AppError
 from app.models.biometric import FaceEmbedding, Person
 from app.models.camera import MediaObject
 from app.models.detection import Detection, DetectionReview, SystemSetting
-from app.models.retention import ErasureRecord, RetentionRun
+from app.models.floor_plan import CameraPlacement, FloorPlan, ReportExport
+from app.models.retention import Alert, ErasureRecord, RetentionRun
 from app.models.user import User
 from app.ops.backup import key_fingerprint, list_backups
 from app.services.audit_service import record_audit_log
@@ -42,6 +43,8 @@ class RetentionPolicyPatchRequest(BaseModel):
     evidence_rejected_days: int | None = Field(default=None, ge=1, le=3650)
     uploaded_video_days: int | None = Field(default=None, ge=1, le=3650)
     audit_log_days: int | None = Field(default=None, ge=30, le=3650)
+    alerts_days: int | None = Field(default=None, ge=0, le=3650)
+    report_exports_days: int | None = Field(default=None, ge=0, le=3650)
     autorun: bool | None = None
     interval_hours: int | None = Field(default=None, ge=1, le=720)
 
@@ -220,6 +223,10 @@ def get_storage_summary(
         "detections": int(db.scalar(select(func.count(Detection.id))) or 0),
         "reviews": int(db.scalar(select(func.count(DetectionReview.id))) or 0),
         "media_objects": int(db.scalar(select(func.count(MediaObject.id))) or 0),
+        "alerts": int(db.scalar(select(func.count(Alert.id))) or 0),
+        "floor_plans": int(db.scalar(select(func.count(FloorPlan.id))) or 0),
+        "camera_placements": int(db.scalar(select(func.count(CameraPlacement.id))) or 0),
+        "report_exports": int(db.scalar(select(func.count(ReportExport.id))) or 0),
         "erasure_records": int(db.scalar(select(func.count(ErasureRecord.id))) or 0),
     }
     erasures = list(db.scalars(select(ErasureRecord).order_by(ErasureRecord.id.desc()).limit(10)).all())
@@ -237,6 +244,7 @@ def get_storage_summary(
                 "embeddings_deleted": e.embeddings_deleted,
                 "media_marked": e.media_marked,
                 "detections_deleted": e.detections_deleted,
+                "alerts_deleted": e.alerts_deleted,
                 "db_verified_clean": bool(e.db_verified_clean),
                 "raw_bytes_verified_clean": bool(e.raw_bytes_verified_clean),
                 "created_at": to_utc_iso(e.created_at),

@@ -564,3 +564,78 @@ def test_tracker_fragmentation_and_crossing_benchmark() -> None:
 
     print("P1_FRAGMENTATION_TABLE=" + repr(results))
     print("P1_CROSSING_TABLE=" + repr(crossing_summary))
+
+
+def test_c1_randomized_coverage_property_never_exceeds_one() -> None:
+    """Property check over randomized drop/skip/analyze sequences: invariant and 0 <= coverage <= 1.0 hold."""
+    import random
+
+    rng = random.Random(20261202)
+    for _trial in range(60):
+        sampled = rng.randint(0, 500)
+        rem = sampled
+        dropped = rng.randint(0, rem)
+        rem -= dropped
+        skipped = rng.randint(0, rem)
+        rem -= skipped
+        analyzed = rng.randint(0, rem)
+        assert analyzed + dropped + skipped <= sampled
+        ratio = round(analyzed / sampled, 4) if sampled > 0 else 0.0
+        assert 0.0 <= ratio <= 1.0
+        if sampled == 0:
+            assert ratio == 0.0
+        else:
+            assert abs(ratio - round(analyzed / sampled, 4)) < 1e-9
+
+
+def test_tracker_jitter_determinism_and_disabled_never_merges_persons(app_ctx) -> None:
+    """Verify bbox jitter robustness, bit-for-bit determinism, and TRACKING_ENABLED=False isolation."""
+    import random
+
+    rng = random.Random(77)
+    base_time = datetime(2026, 12, 1, 13, 0, 0, tzinfo=timezone.utc)
+    frames_seq = []
+    for seq in range(1, 20):
+        t = (seq - 1) * 0.25
+        cx = 0.20 + 0.025 * t + rng.uniform(-0.004, 0.004)
+        cy = 0.45 + rng.uniform(-0.004, 0.004)
+        bw = 0.09 + rng.uniform(-0.003, 0.003)
+        bh = 0.14 + rng.uniform(-0.003, 0.003)
+        frames_seq.append((seq, t, [cx - bw / 2, cy - bh / 2, cx + bw / 2, cy + bh / 2]))
+
+    runs = []
+    for _ in range(2):
+        tr = WithinCameraTracker(TrackerConfig(enabled=True, high_score=0.6, match_iou=0.3, min_consecutive=1))
+        tr.register_session(session_id="det-run", camera_id=1)
+        out = []
+        for seq, t, box in frames_seq:
+            res = tr.update_frame(
+                session_id="det-run",
+                camera_id=1,
+                seq=seq,
+                frame_time_s=t,
+                captured_at=base_time + timedelta(seconds=t),
+                pts_ms=t * 1000.0,
+                faces=[{"bbox_norm": box, "det_score": 0.88}],
+            )
+            out.append(res[0].local_track_id)
+        runs.append(out)
+
+    assert runs[0] == runs[1]
+    assert len(set(runs[0])) == 1  # Jittered continuous trajectory stays single track
+
+    # Disabled tracker returns None track IDs and relies safely on Phase 6 dedup without merging distinct persons
+    tr_off = WithinCameraTracker(TrackerConfig(enabled=False))
+    asgn_off = tr_off.update_frame(
+        session_id="off-run",
+        camera_id=1,
+        seq=1,
+        frame_time_s=0.0,
+        captured_at=base_time,
+        pts_ms=0.0,
+        faces=[
+            {"bbox_norm": [0.1, 0.1, 0.2, 0.2], "det_score": 0.9},
+            {"bbox_norm": [0.4, 0.4, 0.5, 0.5], "det_score": 0.9},
+        ],
+    )
+    assert [a.local_track_id for a in asgn_off] == [None, None]

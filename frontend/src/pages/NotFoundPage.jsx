@@ -1,6 +1,6 @@
 import { Link } from 'react-router-dom'
 import { FileQuestion } from 'lucide-react'
-import { DemoBanner } from '../components/DemoBanner'
+import { PrototypeNotice } from '../components/PrototypeNotice'
 import { useAuth } from '../hooks/useAuth'
 
 export function NotFoundPage() {
@@ -8,7 +8,7 @@ export function NotFoundPage() {
 
   return (
     <div className="min-h-screen flex flex-col bg-slate-50">
-      <DemoBanner />
+      <PrototypeNotice />
       <div className="flex flex-1 items-center justify-center p-4">
         <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-8 text-center shadow-sm">
           <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-full bg-slate-100 text-slate-600">

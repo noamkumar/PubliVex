@@ -169,7 +169,10 @@ def test_real_rtsp_mediamtx_end_to_end_slow_consumer_reconnect_unreachable_and_c
     Base.metadata.create_all(bind=engine)
     SL = sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
     with SL() as sdb:
+        from tests.conftest import clear_test_must_change_password
+
         seed_initial_data(sdb, cfg)
+        clear_test_must_change_password(sdb)
     app = create_app(custom_settings=cfg)
 
     def _override():

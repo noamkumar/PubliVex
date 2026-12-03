@@ -103,9 +103,9 @@ def sqlite_connect_args(settings: Settings) -> dict[str, Any]:
 
 def register_sqlite_listeners(engine: Engine, settings: Settings) -> None:
     """Attach SQLite PRAGMA initialization, casefold UDF, and transaction begin hooks."""
-    sync_mode = (settings.SQLITE_SYNCHRONOUS or "NORMAL").strip().upper()
+    sync_mode = (settings.SQLITE_SYNCHRONOUS or "FULL").strip().upper()
     if sync_mode not in {"NORMAL", "FULL", "EXTRA", "OFF"}:
-        sync_mode = "NORMAL"
+        sync_mode = "FULL"
     busy_ms = max(500, int(settings.SQLITE_BUSY_TIMEOUT_MS))
     wal_ckpt = max(100, int(settings.SQLITE_WAL_AUTOCHECKPOINT))
 
@@ -350,19 +350,37 @@ def sqlite_integrity_checks(db_path: Path) -> dict[str, Any]:
         conn.close()
 
 
+_SYNC_CODE_TO_NAME = {0: "OFF", 1: "NORMAL", 2: "FULL", 3: "EXTRA"}
+
+
 def sqlite_runtime_metrics(db: Session, *, url_str: str, settings: Settings) -> dict[str, Any]:
     db_size_bytes = 0
     wal_size_bytes = 0
     journal_mode = "memory"
     busy_timeout_ms = int(settings.SQLITE_BUSY_TIMEOUT_MS)
     synchronous_mode = str(settings.SQLITE_SYNCHRONOUS).upper()
+    synchronous_raw: int | None = None
+    secure_delete_raw: int | None = None
+    foreign_keys_raw: int | None = None
     page_count = 0
     freelist_count = 0
 
     try:
         if is_sqlite_session(db):
             journal_mode = str(db.execute(text("PRAGMA journal_mode")).scalar() or "").lower()
-            busy_timeout_ms = int(db.execute(text("PRAGMA busy_timeout")).scalar() or busy_timeout_ms)
+            sync_scalar = db.execute(text("PRAGMA synchronous")).scalar()
+            if sync_scalar is not None:
+                synchronous_raw = int(sync_scalar)
+                synchronous_mode = _SYNC_CODE_TO_NAME.get(synchronous_raw, str(synchronous_raw))
+            busy_scalar = db.execute(text("PRAGMA busy_timeout")).scalar()
+            if busy_scalar is not None:
+                busy_timeout_ms = int(busy_scalar)
+            sec_scalar = db.execute(text("PRAGMA secure_delete")).scalar()
+            if sec_scalar is not None:
+                secure_delete_raw = int(sec_scalar)
+            fk_scalar = db.execute(text("PRAGMA foreign_keys")).scalar()
+            if fk_scalar is not None:
+                foreign_keys_raw = int(fk_scalar)
             page_count = int(db.execute(text("PRAGMA page_count")).scalar() or 0)
             freelist_count = int(db.execute(text("PRAGMA freelist_count")).scalar() or 0)
         if not is_sqlite_memory_url(url_str) and is_sqlite_url(url_str):
@@ -379,7 +397,18 @@ def sqlite_runtime_metrics(db: Session, *, url_str: str, settings: Settings) -> 
     return {
         "journal_mode": journal_mode,
         "synchronous": synchronous_mode,
+        "synchronous_raw": synchronous_raw,
         "busy_timeout_ms": busy_timeout_ms,
+        "secure_delete": bool(secure_delete_raw) if secure_delete_raw is not None else None,
+        "foreign_keys": bool(foreign_keys_raw) if foreign_keys_raw is not None else None,
+        "pragmas": {
+            "synchronous": synchronous_raw,
+            "synchronous_name": synchronous_mode,
+            "busy_timeout": busy_timeout_ms,
+            "journal_mode": journal_mode,
+            "secure_delete": secure_delete_raw,
+            "foreign_keys": foreign_keys_raw,
+        },
         "size_bytes": db_size_bytes,
         "wal_bytes": wal_size_bytes,
         "page_count": page_count,
@@ -392,7 +421,7 @@ def sqlite_runtime_metrics(db: Session, *, url_str: str, settings: Settings) -> 
 def sqlite_maintenance(
     db_path: Path,
     *,
-    busy_timeout_ms: int = 5000,
+    busy_timeout_ms: int = 10000,
     do_vacuum: bool = True,
     analyze: bool = True,
 ) -> dict[str, Any]:
@@ -492,3 +521,70 @@ def sqlite_erasure_checkpoint_and_verify(
             return False
 
     return True
+
+
+def sqlite_inspect_schema_indexes(db: Session) -> dict[str, dict[str, Any]]:
+    """Inspect all SQLite indexes and unique constraints per table from PRAGMA/sqlite_master."""
+    conn = db.connection()
+    rows = conn.execute(
+        text("SELECT name, tbl_name, sql FROM sqlite_master WHERE type='index' ORDER BY tbl_name, name")
+    ).fetchall()
+    table_names = sorted(
+        r[0]
+        for r in conn.execute(
+            text("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")
+        ).fetchall()
+    )
+    out: dict[str, dict[str, Any]] = {
+        tbl: {"named_indexes": {}, "unique_signatures": set(), "all_indexes": []}
+        for tbl in table_names
+    }
+    sql_by_idx = {(str(r[1]), str(r[0])): r[2] for r in rows}
+
+    for tbl in table_names:
+        idx_list = conn.execute(text(f'PRAGMA index_list("{tbl}")')).fetchall()
+        for seq_no, idx_name, is_unique, origin, is_partial in idx_list:
+            idx_name_s = str(idx_name)
+            cols_info = conn.execute(text(f'PRAGMA index_info("{idx_name_s}")')).fetchall()
+            col_names = [str(c[2]) if c[2] is not None else "<expr>" for c in sorted(cols_info, key=lambda x: int(x[0]))]
+            sql_def = sql_by_idx.get((tbl, idx_name_s))
+            entry = {
+                "name": idx_name_s,
+                "unique": bool(is_unique),
+                "origin": str(origin),
+                "partial": bool(is_partial),
+                "columns": col_names,
+                "sql": sql_def,
+            }
+            out[tbl]["all_indexes"].append(entry)
+            if not idx_name_s.startswith("sqlite_autoindex_"):
+                out[tbl]["named_indexes"][idx_name_s] = entry
+            if bool(is_unique):
+                if "<expr>" in col_names or bool(is_partial):
+                    out[tbl]["unique_signatures"].add(f"idx:{idx_name_s}")
+                else:
+                    out[tbl]["unique_signatures"].add(f"cols:{','.join(col_names)}")
+    return out
+
+
+def sqlite_check_required_indexes(
+    db: Session,
+    expected_indexes_by_table: dict[str, set[str]],
+    expected_uniques_by_table: dict[str, set[str]],
+) -> list[str]:
+    """Return missing required indexes or unique constraints across existing schema tables."""
+    schema_info = sqlite_inspect_schema_indexes(db)
+    missing: list[str] = []
+    for tbl, req_indexes in sorted(expected_indexes_by_table.items()):
+        if tbl not in schema_info:
+            continue
+        present = set(schema_info[tbl]["named_indexes"].keys())
+        for idx_name in sorted(req_indexes - present):
+            missing.append(f"{tbl}.{idx_name}")
+    for tbl, req_uniques in sorted(expected_uniques_by_table.items()):
+        if tbl not in schema_info:
+            continue
+        present_u = set(schema_info[tbl]["unique_signatures"])
+        for sig in sorted(req_uniques - present_u):
+            missing.append(f"{tbl}.{sig}")
+    return missing

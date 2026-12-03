@@ -3,6 +3,7 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
 
+from app.auth.access import CameraScope, get_camera_scope
 from app.auth.security import get_current_user
 from app.database.session import get_db
 from app.errors import AppError
@@ -25,9 +26,11 @@ async def viewer_webrtc_offer(
     camera_id: int,
     payload: ViewerOfferRequest,
     current_user: User = Depends(get_current_user),
+    scope: CameraScope = Depends(get_camera_scope),
     db: Session = Depends(get_db),
     runtime: MobileRuntime = Depends(get_mobile_runtime),
 ) -> ViewerOfferResponse:
+    scope.require_camera(camera_id)
     if not runtime.rate_limiter.allow(current_user.id, "viewer"):
         mobile_service.record_signaling_rejection(
             db,
@@ -92,10 +95,11 @@ async def viewer_webrtc_offer(
 async def viewer_webrtc_stop(
     camera_id: int,
     payload: ViewerStopRequest,
-    _current_user: User = Depends(get_current_user),
+    scope: CameraScope = Depends(get_camera_scope),
     db: Session = Depends(get_db),
     runtime: MobileRuntime = Depends(get_mobile_runtime),
 ) -> ViewerStopResponse:
+    scope.require_camera(camera_id)
     mobile_service.get_camera_or_404(db, camera_id)
     stopped = await runtime.gateway.stop_viewer(camera_id, payload.viewer_id)
     return ViewerStopResponse(

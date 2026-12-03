@@ -25,6 +25,9 @@ vi.mock('../services/api', async (importOriginal) => {
     getDetectionReviewStats: vi.fn(),
     getMyMobileCameras: vi.fn(),
     getSystemHealth: vi.fn(),
+    getDashboardSummary: vi.fn(),
+    getDashboardSeries: vi.fn(),
+    getUsers: vi.fn(),
   }
 })
 
@@ -170,7 +173,6 @@ describe('Phase 6 UI: Analysis Processing, Synced Overlays, Real History/Review,
 
   beforeEach(() => {
     vi.clearAllMocks()
-    api.resetDemoData()
     FakeAnalysisFrameWs.instances = []
     origWs = window.WebSocket
     origCreateUrl = URL.createObjectURL
@@ -198,6 +200,42 @@ describe('Phase 6 UI: Analysis Processing, Synced Overlays, Real History/Review,
       score_context: { calibrated: false, note: 'not calibrated' },
     })
     api.getDetectionsSummary.mockResolvedValue({ total_detections: 9, pending_reviews: 4, detections_last_15m: 3 })
+    api.getUsers.mockResolvedValue([])
+    api.getDashboardSummary.mockResolvedValue({
+      timezone: 'UTC',
+      generated_at_local: '2026-11-30 10:00:00 UTC',
+      calibration: { calibrated: true, label: 'Calibrated on 12 genuine / 60 impostor comparisons on 2026-11-30 - provisional' },
+      kpis: {
+        registered_faces: 1,
+        total_active_persons: 1,
+        cameras_online: 0,
+        cameras_enabled: 0,
+        cameras_total: 0,
+        max_active_sources: 4,
+        active_processing_sources: 0,
+        max_concurrent_processing: 4,
+        candidate_events_today: 3,
+        verified_today: 2,
+        pending_today: 1,
+        rejected_today: 0,
+        reviewed_today: 2,
+        pending_reviews: 4,
+        total_detections: 9,
+        open_alerts: 0,
+        elevated_open_alerts: 0,
+      },
+      live_candidate_feed: [],
+      recent_alerts: [],
+      camera_strip: [],
+      processing_rows: [],
+      compact_floor_plans: [],
+    })
+    api.getDashboardSeries.mockResolvedValue({
+      timezone: 'UTC',
+      buckets: [],
+      by_camera: [],
+      totals: { placed_total: 0, time_unknown_count: 0 },
+    })
     api.getMatchingSettings.mockResolvedValue({
       settings: {
         match_threshold: 0.55,
@@ -522,16 +560,17 @@ describe('Phase 6 UI: Analysis Processing, Synced Overlays, Real History/Review,
       )
     })
 
-    // Dashboard real detection KPI cards vs DEMO charts
+    // Dashboard real detection KPI cards (Phase 9 summary & series)
     cleanup()
     api.getCameras.mockResolvedValue([])
     renderWithApp('/', OPERATOR_USER)
     await waitFor(() => {
-      expect(screen.getByText('Candidate events (last 15 min)')).toBeInTheDocument()
+      expect(screen.getByText('Candidate Events Today')).toBeInTheDocument()
+      expect(screen.getByText('Pending Reviews')).toBeInTheDocument()
     })
     const cardsSection = screen.getByLabelText('Dashboard summary cards')
     expect(within(cardsSection).queryByText('DEMO DATA')).not.toBeInTheDocument()
-    expect(cardsSection).toHaveTextContent('9')
+    expect(cardsSection).toHaveTextContent('9 total')
     expect(cardsSection).toHaveTextContent('4')
     expect(cardsSection).toHaveTextContent('3')
   })

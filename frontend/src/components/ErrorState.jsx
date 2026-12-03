@@ -1,7 +1,7 @@
 import { AlertOctagon, RefreshCw } from 'lucide-react'
 
 export function ErrorState({
-  title = 'Unable to load demo data',
+  title = 'Unable to load data',
   message = 'An unexpected error occurred.',
   onRetry = null,
 }) {

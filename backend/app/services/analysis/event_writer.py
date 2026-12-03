@@ -91,6 +91,7 @@ class EventWriter:
         session_factory: sessionmaker[Session],
         clock: Callable[[], float] = time.monotonic,
         before_commit_hook: Callable[[Session, Detection, Path], None] | None = None,
+        before_alert_hook: Callable[[Session, Detection], None] | None = None,
         on_candidate_persisted: Callable[[dict[str, Any]], Any] | None = None,
         media_store: MediaStore | None = None,
     ) -> None:
@@ -98,6 +99,7 @@ class EventWriter:
         self._session_factory = session_factory
         self._clock = clock
         self._before_commit_hook = before_commit_hook
+        self._before_alert_hook = before_alert_hook
         self._on_candidate_persisted = on_candidate_persisted
         self._store: MediaStore = media_store or build_media_store(settings)
 
@@ -629,10 +631,16 @@ class EventWriter:
             if self._before_commit_hook is not None:
                 self._before_commit_hook(db, det, file_path)
             db.flush()
-            return {
+            result = {
                 "detection_id": det.id,
                 "media_id": media.id,
                 "camera_id": det.camera_id,
+                "camera_code_snapshot": det.camera_code_snapshot,
+                "camera_name_snapshot": det.camera_name_snapshot,
+                "location_path_snapshot": det.location_path_snapshot,
+                "event_time": det.event_time,
+                "uncertain": bool(det.uncertain),
+                "ambiguous": bool(det.ambiguous),
                 "person_id": det.person_id,
                 "case_ref_snapshot": det.case_ref_snapshot,
                 "similarity_score": det.similarity_score,
@@ -641,6 +649,36 @@ class EventWriter:
                 "track_conflict": bool(det.track_conflict),
                 "dedup_updated": False,
             }
+
+            # Same transaction via SQLite SAVEPOINT: alert insert failure rolls back ONLY the savepoint
+            try:
+                from app.services import alert_service
+
+                with db.begin_nested():
+                    if self._before_alert_hook is not None:
+                        self._before_alert_hook(db, det)
+                    al_action, al_obj = alert_service._upsert_potential_match_alert_in_session(  # noqa: SLF001
+                        db,
+                        det=det,
+                        settings=self._settings,
+                    )
+                cams, facs, locs = alert_service._build_camera_meta_maps(db)  # noqa: SLF001
+                al_ctx = alert_service._camera_context(det.camera_id, cams, facs, locs, det)  # noqa: SLF001
+                result["alert_action"] = al_action
+                result["alert_id"] = al_obj.id
+                if al_action in {"created", "updated"}:
+                    result["alert_ws_payload"] = {
+                        "type": "alert_created" if al_action == "created" else "alert_updated",
+                        "alert": alert_service.build_ws_notification_alert_payload(
+                            al_obj, camera_ctx=al_ctx
+                        ),
+                    }
+            except Exception:
+                logger.exception(
+                    "potential_match alert SAVEPOINT failed for detection_id=%s; committing detection without alert",
+                    det.id,
+                )
+            return result
 
         try:
             with self._session_factory() as db:
@@ -663,6 +701,25 @@ class EventWriter:
                 best_score=float(result["similarity_score"]),
                 evidence_replacements=0,
             )
+
+            cam_code = str(result.pop("camera_code_snapshot", ""))
+            cam_name = str(result.pop("camera_name_snapshot", ""))
+            loc_path = str(result.pop("location_path_snapshot", ""))
+            ev_dt = result.pop("event_time", None)
+            is_elev = bool(
+                result.pop("uncertain", False) or result.pop("ambiguous", False) or result["track_conflict"]
+            )
+            result["detection_ws_payload"] = {
+                "type": "detection_created",
+                "detection_id": int(result["detection_id"]),
+                "detection_ref": f"DET-{int(result['detection_id']):06d}",
+                "camera_id": int(result["camera_id"]),
+                "camera_code": cam_code,
+                "camera_name": cam_name,
+                "location_path": loc_path,
+                "event_time": ev_dt.isoformat().replace("+00:00", "Z") if ev_dt is not None else None,
+                "priority": "elevated" if is_elev else "normal",
+            }
             return result
         except Exception:
             try:

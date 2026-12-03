@@ -46,7 +46,20 @@ function formatCaseTypeStatus(caseType) {
 }
 
 function AuthedPersonImage({ personId, variant = 'thumbnail', hasImage, alt, className = '' }) {
-  const { src, loading, error } = useAuthedImage(personId, variant, Boolean(hasImage))
+  const { hasPermission } = useAuth()
+  const canViewBiometric = typeof hasPermission === 'function' ? hasPermission('biometric_view') : true
+  const { src, loading, error } = useAuthedImage(personId, variant, Boolean(hasImage && canViewBiometric))
+
+  if (!canViewBiometric && hasImage) {
+    return (
+      <div
+        data-testid="person-biometric-restricted"
+        className={`flex items-center justify-center rounded-lg border border-slate-300 bg-slate-100 px-1 text-center text-[10px] font-medium text-slate-600 ${className}`}
+      >
+        Restricted
+      </div>
+    )
+  }
 
   if (!hasImage) {
     return (
