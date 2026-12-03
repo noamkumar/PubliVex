@@ -56,6 +56,7 @@ Generated directly from `AUDIT_ACTION_CATALOG` in `backend/app/services/audit_se
 | `alert_reopened` | Alerts & Notifications | Alert reopened upon review overturn. |
 | `alert_resolved` | Alerts & Notifications | Alert resolved manually or via human detection review. |
 | `alert_review_overturned` | Alerts & Notifications | Previously verified detection overturned inside alert linkage. |
+| `alerts_acknowledged_all` | Alerts & Notifications | Bulk alert acknowledgement recorded (count and filter type only). |
 | `analysis_started` | Face Analysis | Live/recorded analysis scheduler session attached. |
 | `analysis_stopped` | Face Analysis | Analysis scheduler session detached. |
 | `backup_created` | Backup & Integrity | Encrypted offline backup bundle created. |
@@ -64,6 +65,9 @@ Generated directly from `AUDIT_ACTION_CATALOG` in `backend/app/services/audit_se
 | `camera_placed` | Floor Plans | Admin placed/moved camera coordinates on floor plan. |
 | `camera_placement_removed` | Floor Plans | Admin removed camera placement from floor plan. |
 | `db_maintenance_executed` | Backup & Integrity | SQLite WAL checkpoint/VACUUM/ANALYZE maintenance executed. |
+| `demo_quick_phone_started` | Demo Experience | Staff prepared DEMO-PHONE stream in waiting_for_source state. |
+| `demo_quick_video_cleared` | Demo Experience | Staff stopped and cleared Quick Start demo video media. |
+| `demo_quick_video_started` | Demo Experience | Staff uploaded and started Quick Start local video demo (IDs/sizes only). |
 | `detection_evidence_viewed` | Biometrics | Authorized user viewed detection evidence crop. |
 | `detection_review` | Human Review | Authorized user verified/rejected candidate detection or overturned prior decision. |
 | `engine_warmup` | Face Analysis | InsightFace ONNX engine warmed up and calibrated metadata loaded. |
@@ -74,6 +78,7 @@ Generated directly from `AUDIT_ACTION_CATALOG` in `backend/app/services/audit_se
 | `floor_plan_updated` | Floor Plans | Admin updated floor plan metadata/activation. |
 | `integrity_checked` | Backup & Integrity | SQLite + MediaStore integrity check completed. |
 | `integrity_mark_missing` | Backup & Integrity | Detections with missing media files flagged as evidence_state='missing'. |
+| `live_overlay_settings_changed` | Administration | Admin updated live video overlay display settings. |
 | `matching_settings_changed` | Administration | Admin updated provisional matching/calibration settings. |
 | `person_created` | Biometrics | Person profile created and initial face embedding enrolled (vectors never logged). |
 | `person_deactivated` | Biometrics | Person profile deactivated (preserved for read-only audit/history). |
@@ -89,4 +94,5 @@ Generated directly from `AUDIT_ACTION_CATALOG` in `backend/app/services/audit_se
 | `retention_dry_run` | Storage & Retention | Admin executed retention dry-run scan. |
 | `retention_executed` | Storage & Retention | Admin executed retention purge removing expired rows/files. |
 | `retention_policy_updated` | Storage & Retention | Admin updated retention window configuration. |
+| `review_policy_changed` | Administration | Admin switched demo review policy between optional and required. |
 | `sample_locations_created` | Floor Plans | CLI helper seeded sample demo facilities and locations. |

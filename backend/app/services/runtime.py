@@ -131,6 +131,7 @@ class AppRuntime(MobileRuntime):
         face_match_consumer: Any = None,
         retention_worker: Any = None,
         health_monitor: Any = None,
+        overlay_settings_manager: Any = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
@@ -141,6 +142,7 @@ class AppRuntime(MobileRuntime):
         self.stream_manager = stream_manager
         self.media_store = media_store
         self.settings_manager = settings_manager
+        self.overlay_settings_manager = overlay_settings_manager
         self.gallery_cache = gallery_cache
         self.event_writer = event_writer
         self.analysis_scheduler = analysis_scheduler
@@ -256,7 +258,7 @@ def build_mobile_runtime(
     from app.services.analysis.event_writer import EventWriter
     from app.services.analysis.gallery_cache import GalleryCache
     from app.services.analysis.scheduler import AnalysisScheduler, FaceMatchConsumer
-    from app.services.analysis.settings_store import MatchingSettingsManager
+    from app.services.analysis.settings_store import LiveOverlaySettingsManager, MatchingSettingsManager
     from app.services.frame_hub import FramePreviewHub
     from app.services.retention_service import RetentionWorker
     from camera_engine.consumers import PreviewConsumer, StatsConsumer
@@ -294,6 +296,8 @@ def build_mobile_runtime(
     media_store = build_media_store(settings)
     media_store.ensure_dirs()
     settings_manager = MatchingSettingsManager(settings)
+    overlay_settings_manager = LiveOverlaySettingsManager(settings)
+    frame_hub.attach_overlay_config_getter(lambda: overlay_settings_manager.ensure_loaded(session_factory).as_dict())
     gallery_cache = GalleryCache(settings)
     event_writer = EventWriter(
         settings=settings,
@@ -416,6 +420,7 @@ def build_mobile_runtime(
         face_match_consumer=face_match_consumer,
         retention_worker=retention_worker,
         health_monitor=health_monitor,
+        overlay_settings_manager=overlay_settings_manager,
     )
     health_monitor.attach_runtime(runtime)
     return runtime

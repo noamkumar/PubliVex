@@ -102,6 +102,46 @@ ROUTE_POLICIES: dict[tuple[str, str], RouteAuthPolicy] = {
     # System Settings & Calibration
     ("GET", "/api/settings/matching"): RouteAuthPolicy("admin_only", note="View matching calibration thresholds"),
     ("PATCH", "/api/settings/matching"): RouteAuthPolicy("admin_only", note="Update matching calibration thresholds"),
+    ("GET", "/api/settings/review-policy"): RouteAuthPolicy(
+        "admin_only",
+        note="View effective review policy ('required' or 'optional')",
+    ),
+    ("PATCH", "/api/settings/review-policy"): RouteAuthPolicy(
+        "admin_only",
+        note="Switch review policy in demo mode (locked to 'required' in operational mode)",
+    ),
+    ("GET", "/api/settings/live-overlay"): RouteAuthPolicy(
+        "admin_only",
+        note="View live frame overlay display settings (names/score/no_match/landmarks)",
+    ),
+    ("PATCH", "/api/settings/live-overlay"): RouteAuthPolicy(
+        "admin_only",
+        note="Update live frame overlay display settings",
+    ),
+    # Demo Quick Start (demo mode only; 403 DEMO_ONLY in operational mode)
+    ("GET", "/api/demo/status"): RouteAuthPolicy(
+        "any_auth",
+        camera_scoped="yes",
+        note="Demo Quick Start status, enrolled counts, and LAN phone URLs (403 DEMO_ONLY in operational)",
+    ),
+    ("POST", "/api/demo/quick-video"): RouteAuthPolicy(
+        "any_auth",
+        permission="processing_control",
+        camera_scoped="yes",
+        note="Upload demo video and launch DEMO-VIDEO analysis in one step (requires scope=all; demo only)",
+    ),
+    ("DELETE", "/api/demo/quick-video"): RouteAuthPolicy(
+        "any_auth",
+        permission="processing_control",
+        camera_scoped="yes",
+        note="Stop DEMO-VIDEO processing and delete demo video media (requires scope=all; demo only)",
+    ),
+    ("POST", "/api/demo/quick-phone"): RouteAuthPolicy(
+        "any_auth",
+        permission="processing_control",
+        camera_scoped="yes",
+        note="Prepare DEMO-PHONE in waiting_for_source with LAN URLs (requires scope=all; demo only)",
+    ),
     # Facilities & Locations
     ("GET", "/api/facilities"): RouteAuthPolicy(
         "any_auth",
@@ -133,6 +173,16 @@ ROUTE_POLICIES: dict[tuple[str, str], RouteAuthPolicy] = {
     ("PUT", "/api/cameras/{camera_id}/placement"): RouteAuthPolicy("admin_only"),
     ("DELETE", "/api/cameras/{camera_id}/placement"): RouteAuthPolicy("admin_only"),
     ("POST", "/api/cameras/{camera_id}/release-stream"): RouteAuthPolicy("admin_only"),
+    ("GET", "/api/cameras/{camera_id}/video"): RouteAuthPolicy(
+        "any_auth",
+        camera_scoped="yes",
+        note="Stream uploaded recorded video with HTTP Range support",
+    ),
+    ("GET", "/api/cameras/{camera_id}/recorded-overlays"): RouteAuthPolicy(
+        "any_auth",
+        camera_scoped="yes",
+        note="Cached session overlays for recorded replay (biometric-filtered per user)",
+    ),
     # Monitor & Stream Controls
     ("POST", "/api/cameras/{camera_id}/viewer/offer"): RouteAuthPolicy("any_auth", camera_scoped="yes"),
     ("POST", "/api/cameras/{camera_id}/viewer/stop"): RouteAuthPolicy("any_auth", camera_scoped="yes"),
@@ -213,6 +263,11 @@ ROUTE_POLICIES: dict[tuple[str, str], RouteAuthPolicy] = {
     ("GET", "/api/alerts"): RouteAuthPolicy("any_auth", camera_scoped="yes"),
     ("GET", "/api/alerts/{alert_id}"): RouteAuthPolicy("any_auth", camera_scoped="yes"),
     ("POST", "/api/alerts/{alert_id}/acknowledge"): RouteAuthPolicy("any_auth", camera_scoped="yes"),
+    ("POST", "/api/alerts/acknowledge-all"): RouteAuthPolicy(
+        "any_auth",
+        camera_scoped="yes",
+        note="Bulk acknowledge open alerts within caller camera scope (admin/operator)",
+    ),
     ("POST", "/api/alerts/{alert_id}/resolve"): RouteAuthPolicy("any_auth", camera_scoped="yes"),
     # Dashboard & Reports
     ("GET", "/api/dashboard/summary"): RouteAuthPolicy("any_auth", camera_scoped="yes"),

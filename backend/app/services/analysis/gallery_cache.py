@@ -33,6 +33,8 @@ class GallerySnapshot:
     excluded_incompatible: int
     excluded_inactive: int
     fingerprint: tuple[tuple[int, str, str, int, str, str], ...]
+    display_names: tuple[str, ...] = ()
+    names_digest: str = ""
 
 
 class GalleryCache:
@@ -164,6 +166,8 @@ class GalleryCache:
         vecs: list[np.ndarray] = []
         person_ids: list[int] = []
         case_refs: list[str] = []
+        display_names: list[str] = []
+        name_hash_pairs: list[tuple[int, str]] = []
         included_persons: set[int] = set()
         excluded_incompatible = 0
         excluded_inactive = 0
@@ -206,14 +210,27 @@ class GalleryCache:
             vecs.append(clean_vec.astype(np.float32, copy=False))
             person_ids.append(person.id)
             case_refs.append(person.case_ref)
+            d_name = str(person.display_name or person.case_ref)
+            display_names.append(d_name)
+            name_hash_pairs.append((person.id, d_name))
             included_persons.add(person.id)
             fingerprint_items.append(
                 (person.id, person.status, person.case_ref, emb.id, emb.model_version, "active")
             )
 
+        import hashlib
+
+        digest_h = hashlib.sha256()
+        for pid_n, nm in name_hash_pairs:
+            digest_h.update(f"{pid_n}:{nm}|".encode("utf-8"))
+        names_digest = digest_h.hexdigest()
+
         fp = tuple(fingerprint_items)
-        if current_snap is not None and current_snap.fingerprint == fp and self._meta_matches_engine(
-            current_snap.model_meta, target_meta
+        if (
+            current_snap is not None
+            and current_snap.fingerprint == fp
+            and current_snap.names_digest == names_digest
+            and self._meta_matches_engine(current_snap.model_meta, target_meta)
         ):
             # Also reflect manual invalidation version bump if requested, or preserve version cleanly
             if self._loaded_invalidation != self._invalidation_seq:
@@ -239,4 +256,6 @@ class GalleryCache:
             excluded_incompatible=excluded_incompatible,
             excluded_inactive=excluded_inactive,
             fingerprint=fp,
+            display_names=tuple(display_names),
+            names_digest=names_digest,
         )

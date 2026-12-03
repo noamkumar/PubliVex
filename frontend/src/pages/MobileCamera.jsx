@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { useLocation } from 'react-router-dom'
 import {
   AlertTriangle,
   Camera,
@@ -44,13 +45,20 @@ export function MobileCameraPage() {
     Boolean(navigator.mediaDevices) &&
     typeof navigator.mediaDevices.getUserMedia === 'function'
 
+  const location = useLocation()
   const assignedCameras = cameras || []
+  const preselectCode = new URLSearchParams(location.search || '').get('camera') || ''
+  const matchedPreselect = preselectCode
+    ? assignedCameras.find((c) => c.camera_id?.toUpperCase() === preselectCode.toUpperCase())
+    : null
   const effectiveCameraId =
     selectedCameraId && assignedCameras.some((c) => String(c.id) === String(selectedCameraId))
       ? String(selectedCameraId)
-      : assignedCameras[0]
-        ? String(assignedCameras[0].id)
-        : ''
+      : matchedPreselect
+        ? String(matchedPreselect.id)
+        : assignedCameras[0]
+          ? String(assignedCameras[0].id)
+          : ''
   const selectedCamera = assignedCameras.find((c) => String(c.id) === effectiveCameraId) || null
 
   const clearPreview = useCallback(() => {

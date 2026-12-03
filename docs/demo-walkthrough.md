@@ -1,63 +1,73 @@
-# PubliVex Phase 9 — End-to-End Operational & Demo Walkthrough
+# PubliVex Demonstration Walkthrough (Phase 10B Quick Start)
 
-This walkthrough uses the CLI tools and real database/storage pipeline cleanly without separate "demo mode" branches or hardcoded credentials.
-
----
-
-## 1. Prerequisites & Account Setup (`PubliVex/backend`)
-
-1. Ensure `.env` has valid unique `JWT_SECRET`, `SECRETS_ENCRYPTION_KEY`, and `BIOMETRIC_ENCRYPTION_KEY`, and verify offline model + storage health:
-   ```powershell
-   .\.venv\Scripts\python.exe -m app.cli db-upgrade
-   .\.venv\Scripts\python.exe -m app.cli face-engine-check
-   .\.venv\Scripts\python.exe -m app.cli check-biometric-storage
-   ```
-2. Create or verify staff accounts cleanly via CLI (never expose passwords in frontend docs):
-   ```powershell
-   .\.venv\Scripts\python.exe -m app.cli list-users
-   .\.venv\Scripts\python.exe -m app.cli create-user --username lead_admin --role admin
-   .\.venv\Scripts\python.exe -m app.cli create-user --username shift_op --role operator
-   ```
+Follow these steps to launch PubliVex locally with one command and see live face bounding boxes and machine-matched names in minutes.
 
 ---
 
-## 2. Prepare Sample Floor Plans & Synthetic Multi-Camera Clips
+## 1. Launch with One Command (`Windows PowerShell`)
 
-1. **Generate standalone floor-plan schematic PNGs**:
-   ```powershell
-   .\.venv\Scripts\python.exe -m app.cli sample-floorplans create --out .\assets\sample_floorplans --create-locations
-   ```
-   Generates crisp labelled PNG schematics (`station_entrance.png`, `station_ticket_counter.png`, `station_waiting_hall.png`, `station_platform_1.png`, and/or mall variants) and registers matching facility/location records when `--create-locations` is supplied.
-2. **Idempotently stage a complete 4-camera walkthrough environment (`demo-prepare`)**:
-   ```powershell
-   .\.venv\Scripts\python.exe -m app.cli demo-prepare --facility station --clips-from tests\fixtures\faces\person_a_front.jpg
-   ```
-   Supported `--facility` presets: `station` or `mall`. This idempotently ensures:
-   - Facility & floor/zone locations exist,
-   - Active `FloorPlan` records and images are registered,
-   - 4 sample `UPLOAD` cameras (`DEMO-CAM-1..4`) are registered (within `MAX_ENABLED_CAMERAS=4` if clean DB) and placed on the floor plans,
-   - Optional deterministic 4-camera MP4 clips (generated via `tools/make_synthetic_multicam.py`) are uploaded and linked when `--clips-from` is provided.
-   *(Sample outputs live in gitignored directories `backend/assets/sample_floorplans/` and `backend/demo_media/`.)*
-3. **Verify PDF Noto font rendering locally**:
-   ```powershell
-   .\.venv\Scripts\python.exe -m app.cli pdf-font-test --out .\pdf_font_test.pdf
-   ```
-   Produces a single-page watermarked PDF exercising ASCII, Hindi (Devanagari), Telugu, and `?` fallback counter.
+From the repository root:
+
+```powershell
+.\deploy\demo.ps1
+```
+
+*(For mobile phone camera streaming over Wi-Fi/LAN, pass `-Https` so mobile browsers allow camera access: `.\deploy\demo.ps1 -Https`.)*
+
+What `deploy/demo.ps1` does automatically:
+1. Checks Python (`3.11+`), creates `backend/.venv` and installs `requirements.txt` if needed.
+2. Creates `backend/.env` from `.env.example` with fresh secrets and `DEPLOYMENT_MODE=demo` (refusing to run if `.env` is already set to `DEPLOYMENT_MODE=operational`).
+3. Sets `FACE_ORT_INTRA_OP_THREADS=4` and `FACE_ORT_INTER_OP_THREADS=1` if unset.
+4. Runs `python -m app.cli db-upgrade` and builds `frontend/dist` if missing.
+5. Prompts to create an admin user interactively if the database has `0` users, prints local + LAN URLs, opens the browser, and starts the single-worker server.
 
 ---
 
-## 3. UI Verification Flow
+## 2. Register Participating Faces
 
-1. Start backend (`uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 1`) and frontend (`npm run dev`).
-2. **Sign in as `admin`**:
-   - **Face Registration** (`/register`): Enroll a volunteer/fixture profile with authorization checked.
-   - **Floor Plans** (`/floor-plans`): Review placed cameras on the station/mall plans, drag/keyboard-nudge a marker (`Shift + Arrow`), and save.
-   - **Video Processing** (`/processing`): Set known staggered `recording_started_at` values on each uploaded camera and start analysis sessions.
-3. **Inspect Live Alerts, Timeline Sighting Map & Dashboard**:
-   - **Navbar Bell**: Observe real-time WebSocket `alert_created` count update without PII; toggle sound/desktop alerts (default OFF).
-   - **Alerts** (`/alerts`): Acknowledge alerts, inspect a `potential_match` candidate crop side-by-side against reference image, verify or reject with a reason `>= 3` chars, and test manual resolution with note on an offline camera alert.
-   - **Dashboard** (`/`): Inspect real KPIs, switch local timezone, switch `24h / 7d / 30d` series & camera groupings, verify coverage ratios and compact status map.
-   - **Tracking** (`/tracking`): Switch to the **Sighting Map** tab, inspect numbered order pins and the `"Numbers show the order of sightings, not a route. Gaps are unknown."` legend, click pins to inspect thumbnails.
-4. **Controlled Report Export (Admin vs Operator)**:
-   - Sign in as `operator`: confirm **Person-wise**, **Camera-wise**, **Date-wise** (`time unknown` row visible), and **First & Last Detection** render while **Export Report** is disabled (`Export requires an administrator`).
-   - Sign in as `admin`: export filtered CSV and confidential PDF (including `reason_category`), and confirm audit row appears in **Export Audit History**.
+1. Sign in at `http://localhost:8000` (or `https://localhost:8000` with `-Https`).
+2. Complete any initial forced password update if prompted.
+3. On the **Dashboard**, notice the **Getting started** prompt when `0` faces are registered. Click **Register First Face** (`/register`).
+4. Enter a participant name, unique case reference, check consenting participant confirmation, upload a clear portrait photo, and submit.
+
+---
+
+## 3. Option A — Drop a Local Video Clip (`DEMO-VIDEO`)
+
+1. Return to the **Dashboard** (`/`) and select **Local Video** inside the **Quick Start Demo** card.
+2. Drag and drop an `.mp4`, `.mov`, `.avi`, or `.mkv` video clip (or click **Choose video file**).
+3. PubliVex automatically creates/reuses `DEMO-VIDEO` under facility `Demo` / `Demo Room`, uploads the file, starts face analysis, and opens Panel 1:
+   - **Matched face:** green box labelled `<Name> — machine match - sim 0.XX (not a probability)` plus an **"In view now"** chip and bottom panel notice:
+     `Names are machine matches from enrolled faces, not human-verified. Matching has not been validated (demo).`
+   - **Unmatched face:** grey box labelled `No match`.
+   - **Blurry/tiny/angled face:** dashed grey box labelled `low quality`.
+4. Use **Pause / Play / Replay** or seek on the video timeline; boxes track the video timestamp (`HOLD_SECONDS=1.2s`).
+5. Click **Delete demo video** when finished to stop ingestion and remove the uploaded video from storage.
+
+---
+
+## 4. Option B — Connect a Phone Camera (`DEMO-PHONE`)
+
+1. Inside **Quick Start Demo**, switch to **Connect Phone** and click **Prepare Phone Camera**.
+2. `DEMO-PHONE` enters `waiting_for_source` and displays a scannable QR code plus clickable LAN URLs (`/mobile-camera?camera=DEMO-PHONE`).
+3. Scan the QR code on a phone connected to the same Wi-Fi network, sign in with a staff account, confirm `DEMO-PHONE` is selected, and tap **Start Streaming**.
+4. Within seconds, live WebRTC video appears on the Dashboard wall with real-time face overlays and a live `Lag: X ms` readout.
+
+---
+
+## 5. Review Policy Toggle (`Optional` vs `Required`)
+
+- In `demo` mode, review defaults to **`optional`** so live names show immediately on boxes and unverified detections are clearly labeled **Machine match** / **Optional review** in Detection History, Alerts (**Mark all as seen**), Tracking, and Reports (**No human-verified sighting (review is optional in demo mode)**).
+- You can toggle **Review Policy** (`optional` vs `required`) and **Live Video Face Overlay Settings** at **Settings → Matching, Engine & Storage**.
+- Switching to `DEPLOYMENT_MODE=operational` automatically locks **Review Policy** to `required` and defaults live box names **off**.
+
+---
+
+## 6. CLI Multi-Camera Sample Walkthrough (Phase 9 Helper)
+
+For headless 4-camera floor-plan staging, the CLI walkthrough tools remain available in demo mode:
+
+```powershell
+cd backend
+.\.venv\Scripts\python.exe -m app.cli demo-prepare --facility station --clips-from tests\fixtures\faces\person_a_front.jpg
+```

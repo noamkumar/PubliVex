@@ -73,7 +73,7 @@ export function MainLayout({ titleOverride = '' }) {
               data-testid="demo-mode-banner"
               className="border-b border-amber-300 bg-amber-100 px-4 py-1.5 text-center text-xs font-semibold text-amber-950"
             >
-              DEMONSTRATION MODE - use only with consenting participants.
+              DEMONSTRATION MODE - use only with consenting participants. Review is optional here; names shown are machine matches.
             </div>
           )}
           <PrototypeNotice calibration={calibration} />

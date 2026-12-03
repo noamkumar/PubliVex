@@ -173,6 +173,28 @@ export function AuthProvider({
     [user],
   )
 
+  const reviewPolicy = user?.review_policy || (user?.deployment_mode === 'operational' ? 'required' : 'optional')
+  const liveOverlay = useMemo(
+    () =>
+      user?.live_overlay || {
+        show_names: user?.deployment_mode !== 'operational',
+        show_score: true,
+        show_no_match_label: user?.deployment_mode !== 'operational',
+        show_landmarks: false,
+      },
+    [user?.live_overlay, user?.deployment_mode],
+  )
+
+  useEffect(() => {
+    const onSettingsUpdate = () => {
+      if (getStoredToken()) {
+        refreshUser().catch(() => {})
+      }
+    }
+    window.addEventListener('publivex:settings-updated', onSettingsUpdate)
+    return () => window.removeEventListener('publivex:settings-updated', onSettingsUpdate)
+  }, [refreshUser])
+
   const value = useMemo(
     () => ({
       user,
@@ -180,6 +202,8 @@ export function AuthProvider({
       isAuthenticated: Boolean(user),
       mustChangePassword: Boolean(user?.must_change_password),
       deploymentMode: user?.deployment_mode || user?.authorization?.deployment_mode || 'demo',
+      reviewPolicy,
+      liveOverlay,
       authorizationSummary: user?.authorization || null,
       idleWarningSeconds,
       skipReturnRedirect,
@@ -193,6 +217,8 @@ export function AuthProvider({
     }),
     [
       user,
+      reviewPolicy,
+      liveOverlay,
       idleWarningSeconds,
       skipReturnRedirect,
       login,

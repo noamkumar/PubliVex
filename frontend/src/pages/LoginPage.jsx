@@ -8,7 +8,8 @@ import { useToast } from '../hooks/useToast'
 import { getSystemHealth } from '../services/api'
 import { validateLoginForm } from '../utils/validators'
 
-const DEMO_BANNER_TEXT = 'DEMONSTRATION MODE - use only with consenting participants.'
+const DEMO_BANNER_TEXT =
+  'DEMONSTRATION MODE - use only with consenting participants. Review is optional here; names shown are machine matches.'
 
 export function LoginPage() {
   const { isAuthenticated, mustChangePassword, login } = useAuth()
@@ -23,6 +24,7 @@ export function LoginPage() {
   const [lockoutSeconds, setLockoutSeconds] = useState(0)
   const [submitting, setSubmitting] = useState(false)
   const [deploymentMode, setDeploymentMode] = useState('demo')
+  const [demoBannerText, setDemoBannerText] = useState(DEMO_BANNER_TEXT)
 
   useEffect(() => {
     let active = true
@@ -31,6 +33,9 @@ export function LoginPage() {
         .then((res) => {
           if (active && res?.deployment_mode) {
             setDeploymentMode(res.deployment_mode)
+          }
+          if (active && res?.demo_banner_text) {
+            setDemoBannerText(res.demo_banner_text)
           }
         })
         .catch(() => {})
@@ -95,7 +100,7 @@ export function LoginPage() {
           data-testid="demo-mode-banner"
           className="border-b border-amber-300 bg-amber-100 px-4 py-2 text-center text-xs sm:text-sm font-semibold text-amber-950"
         >
-          {DEMO_BANNER_TEXT}
+          {demoBannerText}
         </div>
       ) : (
         <div

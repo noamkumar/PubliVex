@@ -682,6 +682,7 @@ def test_table_driven_sensitive_actions_audit_and_log_hygiene(tmp_path: Path, mo
         SEED_EXAMPLE_FACILITIES=False,
         LOGIN_MAX_FAILURES=5,
         LOGIN_MAX_FAILURES_PER_IP=25,
+        OFFLINE_ALERT_GRACE_SECONDS=600.0,
     )
     engine = build_engine(settings.DATABASE_URL, settings=settings)
     Base.metadata.create_all(bind=engine)
@@ -799,6 +800,20 @@ def test_table_driven_sensitive_actions_audit_and_log_hygiene(tmp_path: Path, mo
                     db.add(ps)
                     db.flush()
                     now_dt = utc_now()
+                    ps_offline = ProcessingSession(
+                        id="sess_aud_offline",
+                        camera_id=cam_id_val,
+                        source_type="CCTV",
+                        source_mode="LIVE",
+                        status="failed",
+                        end_reason="connection_lost",
+                        started_at=now_dt + timedelta(seconds=1),
+                        sample_fps=1.0,
+                        max_frame_side=960,
+                        started_by=admin_id,
+                    )
+                    db.add(ps_offline)
+                    db.flush()
                     det = Detection(
                         person_id=int(state["person_id"]),
                         case_ref_snapshot="CASE-AUD-01",

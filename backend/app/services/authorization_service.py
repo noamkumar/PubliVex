@@ -415,4 +415,11 @@ def validate_operational_startup_gates(db: Session, settings: Settings) -> list[
             "Matching calibration benchmark is missing; run face-eval --record-calibration before operational startup."
         )
 
+    from app.services.analysis.settings_store import get_raw_stored_review_policy  # noqa: PLC0415
+
+    if get_raw_stored_review_policy(db) == "optional":
+        errors.append(
+            "DEPLOYMENT_MODE=operational refuses startup while stored system_settings 'review_policy' is 'optional'; change review_policy to 'required'."
+        )
+
     return errors

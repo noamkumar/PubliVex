@@ -151,3 +151,27 @@ async def resolve_offline_alert(
     if getattr(runtime, "status_hub", None) is not None:
         await runtime.status_hub.broadcast_notification(ws_msg)
     return detail
+
+
+@router.post("/api/alerts/acknowledge-all")
+async def acknowledge_all_alerts(
+    alert_type: Literal["potential_match", "camera_offline", "all"] = Query(default="all"),
+    payload: AlertAcknowledgeRequest | None = None,
+    current_user: User = Depends(get_current_user),
+    scope: CameraScope = Depends(get_camera_scope),
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+    runtime: MobileRuntime = Depends(get_mobile_runtime),
+) -> dict[str, Any]:
+    result, ws_msg = await asyncio.to_thread(
+        alert_service.acknowledge_all_alerts_sync,
+        db,
+        actor=current_user,
+        alert_type=alert_type,
+        note=payload.note if payload else None,
+        unacked_warn_seconds=int(settings.ALERT_UNACKED_WARN_SECONDS),
+        scope=scope,
+    )
+    if getattr(runtime, "status_hub", None) is not None and result["acknowledged_count"] > 0:
+        await runtime.status_hub.broadcast_notification(ws_msg)
+    return result

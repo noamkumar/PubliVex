@@ -28,6 +28,8 @@ export function useFramePreview(cameraId, enabled = false, options = {}) {
   const analysisEnabled = Boolean(options?.analysisEnabled)
   const analysisEnabledRef = useRef(analysisEnabled)
   analysisEnabledRef.current = analysisEnabled
+  const onAnalysisRef = useRef(options?.onAnalysisResult)
+  onAnalysisRef.current = options?.onAnalysisResult
 
   const activeUrlRef = useRef(null)
   const pendingMetaRef = useRef(null)
@@ -40,8 +42,10 @@ export function useFramePreview(cameraId, enabled = false, options = {}) {
     latestFrame: null,
     matchedFrame: null,
     latestAnalysis: null,
+    latestAnalysisAtMs: 0,
     recentCandidates: [],
     processing: null,
+    analysis: null,
     error: '',
   })
 
@@ -162,6 +166,8 @@ export function useFramePreview(cameraId, enabled = false, options = {}) {
     const handleAnalysisResult = (msg) => {
       const seq = Number(msg.seq)
       if (!Number.isFinite(seq)) return
+      onAnalysisRef.current?.(msg)
+      const nowMs = Date.now()
       analysisCacheRef.current.set(seq, msg)
       while (analysisCacheRef.current.size > ANALYSIS_MAP_CAP) {
         const oldestKey = analysisCacheRef.current.keys().next().value
@@ -176,9 +182,11 @@ export function useFramePreview(cameraId, enabled = false, options = {}) {
           const stamped = candidateFaces.map((f, idx) => ({
             key: `${msg.session_id || 's'}-${seq}-${idx}`,
             seq,
-            case_ref: f.case_ref || '',
+            case_ref: f.case_ref || f.person_ref || '',
+            label: f.label || null,
             score: f.score ?? null,
             analyzed_at: msg.analyzed_at || null,
+            received_at_ms: nowMs,
           }))
           nextRecent = [...stamped, ...prev.recentCandidates].slice(0, 6)
         }
@@ -186,6 +194,7 @@ export function useFramePreview(cameraId, enabled = false, options = {}) {
           ...prev,
           cameraId,
           latestAnalysis: msg,
+          latestAnalysisAtMs: nowMs,
           matchedFrame: matched || prev.matchedFrame,
           recentCandidates: nextRecent,
         }
@@ -239,6 +248,7 @@ export function useFramePreview(cameraId, enabled = false, options = {}) {
                   ...prev,
                   cameraId,
                   processing: msg.processing || prev.processing,
+                  analysis: msg.analysis || msg.processing?.analysis || prev.analysis,
                   error: msg.error_message || '',
                 }))
               }

@@ -1,6 +1,6 @@
 # Security Scan Results
 
-Generated: `2026-12-03T04:09:05Z` via `python tools/security_scans.py`
+Generated: `2026-12-03T08:44:55Z` via `python tools/security_scans.py`
 
 ## Summary
 
@@ -8,7 +8,7 @@ Generated: `2026-12-03T04:09:05Z` via `python tools/security_scans.py`
 | --- | --- | --- | --- |
 | `pip-audit -r requirements.txt --no-deps --disable-pip` | Production runtime dependencies (72 pinned packages) | **0 vulnerabilities** | Exit code `0` |
 | `pip-audit` | Full local `.venv` runtime + dev tools (105 packages) | **0 vulnerabilities** | Exit code `0` |
-| `bandit -r app` | Backend application code (29402 LOC) | **High=0, Medium=5, Low=55** | See disposition table below |
+| `bandit -r app` | Backend application code (31321 LOC) | **High=0, Medium=5, Low=58** | See disposition table below |
 | `npm audit` | Frontend JS dependencies (`frontend/package-lock.json`) | **Critical=0, High=0, Moderate=0, Low=0 (total=0)** | Exit code `0` |
 
 ## Bandit High & Medium Findings

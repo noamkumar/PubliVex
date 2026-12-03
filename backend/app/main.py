@@ -24,6 +24,7 @@ from app.api import (
     authorization as authorization_api,
     cameras,
     dashboard,
+    demo,
     detections,
     facilities,
     floor_plans,
@@ -312,6 +313,7 @@ def create_app(
     app.include_router(authorization_api.router)
     app.include_router(audit_api.router)
     app.include_router(security_check_api.router)
+    app.include_router(demo.router)
 
     if custom_settings is not None:
         def _override_get_db():
@@ -358,10 +360,21 @@ def create_app(
             analysis_block["active_analysis_sessions"] = rt.analysis_scheduler.active_analysis_session_count()
             analysis_block["scheduler_queue_depths"] = rt.analysis_scheduler.scheduler_queue_depths()
 
+        from app.services.analysis.settings_store import (  # noqa: PLC0415
+            LiveOverlaySettingsManager,
+            get_effective_review_policy,
+        )
+
+        overlay_mgr = getattr(rt, "overlay_settings_manager", None) or LiveOverlaySettingsManager(rt.settings)
+        overlay_cfg = overlay_mgr.load_from_db(db).as_dict()
+        review_policy = get_effective_review_policy(db, rt.settings)
+
         return {
             "status": "ok",
             "deployment_mode": rt.settings.deployment_mode_normalized,
             "demo_banner_text": auth.DEMO_BANNER_TEXT if not rt.settings.is_operational else None,
+            "review_policy": review_policy,
+            "live_overlay": overlay_cfg,
             "database": storage_metrics["database"],
             "storage": storage_metrics["storage"],
             "last_retention_run": storage_metrics["last_retention_run"],
@@ -369,7 +382,7 @@ def create_app(
             "last_backup_at": storage_metrics["last_backup_at"],
             "backup_stale": storage_metrics["backup_stale"],
             "warnings": storage_metrics["warnings"],
-            "phase": "10A",
+            "phase": "10B",
             "workers": 1,
             "mobile_gateway": rt.gateway.health_snapshot(),
             "processing": rt.stream_manager.health_snapshot(),

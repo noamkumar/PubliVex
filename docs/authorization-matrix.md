@@ -24,6 +24,7 @@ Generated automatically by `python -m app.cli authz-matrix --write` from the reg
 | `POST` | `/api/admin/users/{user_id}/revoke-sessions` | `admin_only` | `—` | `no` | Revoke all active DB & WebSocket sessions for user |
 | `POST` | `/api/admin/users/{user_id}/unlock` | `admin_only` | `—` | `no` | Clear auth failure lockout counters for user |
 | `GET` | `/api/alerts` | `any_auth` | `—` | `yes` | — |
+| `POST` | `/api/alerts/acknowledge-all` | `any_auth` | `—` | `yes` | Bulk acknowledge open alerts within caller camera scope (admin/operator) |
 | `GET` | `/api/alerts/summary` | `any_auth` | `—` | `yes` | — |
 | `GET` | `/api/alerts/{alert_id}` | `any_auth` | `—` | `yes` | — |
 | `POST` | `/api/alerts/{alert_id}/acknowledge` | `any_auth` | `—` | `yes` | — |
@@ -53,14 +54,20 @@ Generated automatically by `python -m app.cli authz-matrix --write` from the reg
 | `POST` | `/api/cameras/{camera_id}/processing/start` | `any_auth` | `processing_control` | `yes` | Operational mode also requires active legal authorization_record |
 | `GET` | `/api/cameras/{camera_id}/processing/status` | `any_auth` | `—` | `yes` | — |
 | `POST` | `/api/cameras/{camera_id}/processing/stop` | `any_auth` | `processing_control` | `yes` | — |
+| `GET` | `/api/cameras/{camera_id}/recorded-overlays` | `any_auth` | `—` | `yes` | Cached session overlays for recorded replay (biometric-filtered per user) |
 | `POST` | `/api/cameras/{camera_id}/release-stream` | `admin_only` | `—` | `no` | — |
 | `GET` | `/api/cameras/{camera_id}/sessions` | `any_auth` | `—` | `yes` | — |
 | `POST` | `/api/cameras/{camera_id}/source-upload` | `admin_only` | `—` | `no` | — |
 | `POST` | `/api/cameras/{camera_id}/test` | `admin_only` | `—` | `no` | — |
+| `GET` | `/api/cameras/{camera_id}/video` | `any_auth` | `—` | `yes` | Stream uploaded recorded video with HTTP Range support |
 | `POST` | `/api/cameras/{camera_id}/viewer/offer` | `any_auth` | `—` | `yes` | — |
 | `POST` | `/api/cameras/{camera_id}/viewer/stop` | `any_auth` | `—` | `yes` | — |
 | `GET` | `/api/dashboard/series` | `any_auth` | `—` | `yes` | — |
 | `GET` | `/api/dashboard/summary` | `any_auth` | `—` | `yes` | — |
+| `POST` | `/api/demo/quick-phone` | `any_auth` | `processing_control` | `yes` | Prepare DEMO-PHONE in waiting_for_source with LAN URLs (requires scope=all; demo only) |
+| `DELETE` | `/api/demo/quick-video` | `any_auth` | `processing_control` | `yes` | Stop DEMO-VIDEO processing and delete demo video media (requires scope=all; demo only) |
+| `POST` | `/api/demo/quick-video` | `any_auth` | `processing_control` | `yes` | Upload demo video and launch DEMO-VIDEO analysis in one step (requires scope=all; demo only) |
+| `GET` | `/api/demo/status` | `any_auth` | `—` | `yes` | Demo Quick Start status, enrolled counts, and LAN phone URLs (403 DEMO_ONLY in operational) |
 | `GET` | `/api/detections` | `any_auth` | `—` | `yes` | — |
 | `GET` | `/api/detections/review-stats` | `any_auth` | `—` | `yes` | — |
 | `GET` | `/api/detections/summary` | `any_auth` | `—` | `yes` | — |
@@ -106,8 +113,12 @@ Generated automatically by `python -m app.cli authz-matrix --write` from the reg
 | `GET` | `/api/reports/exports` | `admin_only` | `—` | `no` | — |
 | `GET` | `/api/reports/first-last` | `any_auth` | `—` | `yes` | — |
 | `GET` | `/api/reports/person` | `any_auth` | `—` | `yes` | — |
+| `GET` | `/api/settings/live-overlay` | `admin_only` | `—` | `no` | View live frame overlay display settings (names/score/no_match/landmarks) |
+| `PATCH` | `/api/settings/live-overlay` | `admin_only` | `—` | `no` | Update live frame overlay display settings |
 | `GET` | `/api/settings/matching` | `admin_only` | `—` | `no` | View matching calibration thresholds |
 | `PATCH` | `/api/settings/matching` | `admin_only` | `—` | `no` | Update matching calibration thresholds |
+| `GET` | `/api/settings/review-policy` | `admin_only` | `—` | `no` | View effective review policy ('required' or 'optional') |
+| `PATCH` | `/api/settings/review-policy` | `admin_only` | `—` | `no` | Switch review policy in demo mode (locked to 'required' in operational mode) |
 | `GET` | `/api/system/health` | `public` | `—` | `no` | System health, SQLite runtime PRAGMA/storage metrics, and engine readiness (no secrets or PII) |
 | `GET` | `/api/timeline/cameras` | `any_auth` | `—` | `yes` | — |
 | `GET` | `/api/timeline/persons` | `any_auth` | `—` | `yes` | — |

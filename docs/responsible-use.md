@@ -12,12 +12,14 @@ PubliVex is an investigative aid tool designed to assist authorized staff in rev
 
 ### Demonstration Mode (`DEPLOYMENT_MODE=demo`)
 Intended solely for training, local evaluation, and testing with consenting participants in controlled environments.
-- Displays a persistent UI banner: `DEMONSTRATION MODE - use only with consenting participants.`
-- Allows demo floor-plan/camera preparation helpers (`demo-prepare`, `sample-floorplans --create-locations`).
+- Displays a persistent UI banner: `DEMONSTRATION MODE - use only with consenting participants. Review is optional here; names shown are machine matches.`
+- Defaults `review_policy` to `optional` so authorized viewers (`biometric_view`) can preview live enrolled names in video boxes alongside the panel notice `Names are machine matches from enrolled faces, not human-verified. Matching has not been validated (demo).`
+- Enables **Quick Start Demo** (`DEMO-VIDEO` and `DEMO-PHONE`) and CLI helpers (`demo-prepare`, `sample-floorplans --create-locations`), while `review_status` in SQLite always stays `pending` unless a human explicitly verifies or rejects an event.
 - Must **not** be used on live public footage or real investigative case data without formal operational governance.
 
 ### Operational Mode (`DEPLOYMENT_MODE=operational`)
 Required when deploying PubliVex for authorized institutional operations.
+- **Review Policy & Overlay Defaults Locked:** Operational mode permanently forces `review_policy=required` (startup fails if stored `review_policy='optional'`), refuses all `/api/demo/*` endpoints (`403 DEMO_ONLY`), and defaults `live_overlay.show_names=false` with an explicit PII warning whenever enabled.
 - **Startup preflight gates:** The server refuses to start in `operational` mode if:
   - Non-loopback hosting is configured without TLS (`TLS_CERT_FILE` / `TLS_KEY_FILE`), regardless of `ALLOW_INSECURE_LAN`.
   - Any user account still uses a default/seed password (`SEED_ADMIN_PASSWORD`, `SEED_OPERATOR_PASSWORD`, `admin123`, `operator123`).

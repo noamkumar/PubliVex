@@ -570,8 +570,15 @@ def get_person_timeline_sync(
             last_confirmed_id = it["row"].id
             break
 
+    last_machine_matched_id: int | None = None
+    for it in reversed(placed):
+        if it["row"].review_status != "rejected":
+            last_machine_matched_id = it["row"].id
+            break
+
     first_sighting_out: TimelineDetectionItemOut | None = None
     last_confirmed_out: TimelineDetectionItemOut | None = None
+    last_machine_matched_out: TimelineDetectionItemOut | None = None
 
     # Group consecutive placed sightings on same camera within continuous visit / 300s break
     visit_groups: list[list[dict[str, Any]]] = []
@@ -617,6 +624,8 @@ def get_person_timeline_sync(
                 first_sighting_out = dto
             if is_lc:
                 last_confirmed_out = dto
+            if it["row"].id == last_machine_matched_id:
+                last_machine_matched_out = dto
 
         first_it = grp[0]
         last_it = grp[-1]
@@ -810,6 +819,18 @@ def get_person_timeline_sync(
             clock=clock,
         )
 
+    from app.services.analysis.settings_store import get_effective_review_policy
+
+    eff_review_policy = get_effective_review_policy(db, settings)
+    if last_confirmed_out is None and filtered:
+        last_confirmed_caption = (
+            "No human-verified sighting (review is optional in demo mode)"
+            if eff_review_policy == "optional"
+            else "No human-verified sighting yet."
+        )
+    else:
+        last_confirmed_caption = None
+
     return PersonTimelineResponse(
         person=person_summary,
         disclaimer=TIMELINE_DISCLAIMER,
@@ -829,6 +850,9 @@ def get_person_timeline_sync(
         camera_scope_notice=CAMERA_SCOPE_NOTICE if not scope.is_all else None,
         first_sighting=first_sighting_out,
         last_confirmed_sighting=last_confirmed_out,
+        last_machine_matched_event=last_machine_matched_out,
+        review_policy=eff_review_policy,
+        last_confirmed_caption=last_confirmed_caption,
         visits=visits_out,
         gaps=gaps_out,
         unplaced_events=unplaced_outs,

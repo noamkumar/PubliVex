@@ -633,6 +633,76 @@ def acknowledge_alert_sync(
     return detail, ws_msg
 
 
+def acknowledge_all_alerts_sync(
+    db: Session,
+    *,
+    actor: User,
+    alert_type: str = "all",
+    note: str | None = None,
+    unacked_warn_seconds: int = 300,
+    scope: Any = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    if actor.role not in {"admin", "operator"}:
+        raise AppError(403, "FORBIDDEN", "Administrator or operator privileges are required to acknowledge alerts.")
+    cleaned_note = (note or "").strip() or None
+    if cleaned_note is not None and len(cleaned_note) > 500:
+        raise AppError(422, "VALIDATION_ERROR", "Note must be <= 500 characters.", {"note": "Maximum 500 characters."})
+
+    def _tx(session: Session) -> int:
+        q = select(Alert.id).where(Alert.status == "open")
+        if alert_type != "all":
+            q = q.where(Alert.alert_type == alert_type)
+        if scope is not None:
+            q = scope.filter(q, Alert.camera_id)
+        target_ids = [int(aid) for aid in session.scalars(q).all()]
+        if not target_ids:
+            return 0
+        now = utc_now()
+        vals: dict[str, Any] = {
+            "status": "acknowledged",
+            "acknowledged_by": actor.id,
+            "acknowledged_at": now,
+            "updated_at": now,
+        }
+        if cleaned_note is not None:
+            vals["notes"] = cleaned_note
+        res = session.execute(
+            update(Alert)
+            .where(Alert.id.in_(target_ids), Alert.status == "open")
+            .values(**vals)
+        )
+        acked = int(res.rowcount or 0)
+        if acked > 0:
+            record_audit_log(
+                session,
+                user_id=actor.id,
+                action="alerts_acknowledged_all",
+                entity_type="alert",
+                entity_id=None,
+                details={"acknowledged_count": acked, "alert_type": alert_type},
+            )
+        session.flush()
+        return acked
+
+    acked_count = run_with_sqlite_retry(db, _tx, immediate=True)
+    db.expire_all()
+    from app.services import analytics_service
+
+    allowed_ids = None if (scope is None or scope.is_all) else scope.allowed_camera_ids
+    summary = analytics_service.get_alerts_summary_sync(
+        db,
+        unacked_warn_seconds=unacked_warn_seconds,
+        allowed_camera_ids=allowed_ids,
+    )
+    result = {"acknowledged_count": acked_count, "summary": summary}
+    ws_msg = {
+        "type": "alerts_bulk_acknowledged",
+        "acknowledged_count": acked_count,
+        "summary": summary,
+    }
+    return result, ws_msg
+
+
 def resolve_offline_alert_sync(
     db: Session,
     *,
@@ -716,6 +786,76 @@ def resolve_offline_alert_sync(
         ),
     }
     return detail, ws_msg
+
+
+def acknowledge_all_alerts_sync(
+    db: Session,
+    *,
+    actor: User,
+    alert_type: str = "all",
+    note: str | None = None,
+    unacked_warn_seconds: int = 300,
+    scope: Any = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    if actor.role not in {"admin", "operator"}:
+        raise AppError(403, "FORBIDDEN", "Administrator or operator privileges are required to acknowledge alerts.")
+    cleaned_note = (note or "").strip() or None
+    if cleaned_note is not None and len(cleaned_note) > 500:
+        raise AppError(422, "VALIDATION_ERROR", "Note must be <= 500 characters.", {"note": "Maximum 500 characters."})
+
+    def _tx(session: Session) -> int:
+        q = select(Alert.id).where(Alert.status == "open")
+        if alert_type != "all":
+            q = q.where(Alert.alert_type == alert_type)
+        if scope is not None:
+            q = scope.filter(q, Alert.camera_id)
+        target_ids = [int(aid) for aid in session.scalars(q).all()]
+        if not target_ids:
+            return 0
+        now = utc_now()
+        vals: dict[str, Any] = {
+            "status": "acknowledged",
+            "acknowledged_by": actor.id,
+            "acknowledged_at": now,
+            "updated_at": now,
+        }
+        if cleaned_note is not None:
+            vals["notes"] = cleaned_note
+        res = session.execute(
+            update(Alert)
+            .where(Alert.id.in_(target_ids), Alert.status == "open")
+            .values(**vals)
+        )
+        acked = int(res.rowcount or 0)
+        if acked > 0:
+            record_audit_log(
+                session,
+                user_id=actor.id,
+                action="alerts_acknowledged_all",
+                entity_type="alert",
+                entity_id=None,
+                details={"acknowledged_count": acked, "alert_type": alert_type},
+            )
+        session.flush()
+        return acked
+
+    acked_count = run_with_sqlite_retry(db, _tx, immediate=True)
+    db.expire_all()
+    from app.services import analytics_service
+
+    allowed_ids = None if (scope is None or scope.is_all) else scope.allowed_camera_ids
+    summary = analytics_service.get_alerts_summary_sync(
+        db,
+        unacked_warn_seconds=unacked_warn_seconds,
+        allowed_camera_ids=allowed_ids,
+    )
+    result = {"acknowledged_count": acked_count, "summary": summary}
+    ws_msg = {
+        "type": "alerts_bulk_acknowledged",
+        "acknowledged_count": acked_count,
+        "summary": summary,
+    }
+    return result, ws_msg
 
 
 def reconcile_potential_match_alerts_sync(

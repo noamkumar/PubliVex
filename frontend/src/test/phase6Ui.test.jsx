@@ -401,7 +401,10 @@ describe('Phase 6 UI: Analysis Processing, Synced Overlays, Real History/Review,
     }
     api.getCameras.mockResolvedValue([camWithAnalysis])
 
-    renderWithApp('/monitoring', OPERATOR_USER)
+    renderWithApp('/monitoring', {
+      ...OPERATOR_USER,
+      live_overlay: { show_names: true, show_score: true, show_no_match_label: true, show_landmarks: true },
+    })
     await waitFor(() => {
       expect(screen.getByTestId('face-overlay-svg')).toBeInTheDocument()
     })
@@ -412,7 +415,7 @@ describe('Phase 6 UI: Analysis Processing, Synced Overlays, Real History/Review,
     expect(screen.getByText(/lag 42ms/i)).toBeInTheDocument()
     expect(screen.getByTestId('panel-ingest-badge-1')).toHaveTextContent('LIVE INGEST • FACE ANALYSIS')
     expect(screen.getByTestId('candidate-overlay-label')).toHaveTextContent(
-      'Candidate - needs review • CASE-1 • similarity 0.62',
+      'machine match - sim 0.62 (not a probability)',
     )
 
     // Wait past 25ms when frame seq 10 binary arrives -> still stays seq 9 until analysis_result(10) arrives

@@ -437,6 +437,20 @@ export function ReportsPage() {
                             <p className="text-emerald-900 mt-0.5">
                               {sec.last_confirmed_sighting.camera_code} — {sec.last_confirmed_sighting.event_time_local}
                             </p>
+                          ) : header?.review_policy === 'optional' && sec.counts?.total > 0 ? (
+                            <div className="mt-0.5 space-y-0.5">
+                              <p className="text-slate-700 font-medium">
+                                {sec.last_confirmed_caption ||
+                                  'No human-verified sighting (review is optional in demo mode)'}
+                              </p>
+                              {sec.last_machine_matched_event && (
+                                <p className="text-[11px] text-sky-900">
+                                  Last machine-matched:{' '}
+                                  {sec.last_machine_matched_event.camera_code} —{' '}
+                                  {sec.last_machine_matched_event.event_time_local}
+                                </p>
+                              )}
+                            </div>
                           ) : (
                             <p className="text-slate-500 mt-0.5">None confirmed yet</p>
                           )}
@@ -658,6 +672,22 @@ export function ReportsPage() {
                               <span className="font-mono font-semibold">{row.last_confirmed_sighting.camera_code}</span>{' '}
                               <span>{row.last_confirmed_sighting.event_time_local}</span>
                               <p className="text-[11px] text-slate-500">{row.last_confirmed_sighting.location_path}</p>
+                            </div>
+                          ) : header?.review_policy === 'optional' && row.total > 0 ? (
+                            <div className="space-y-0.5">
+                              <span className="font-medium text-slate-700">
+                                {row.last_confirmed_caption ||
+                                  'No human-verified sighting (review is optional in demo mode)'}
+                              </span>
+                              {row.last_machine_matched_event && (
+                                <p className="text-[11px] text-sky-900">
+                                  Last machine-matched:{' '}
+                                  <span className="font-mono font-semibold">
+                                    {row.last_machine_matched_event.camera_code}
+                                  </span>{' '}
+                                  {row.last_machine_matched_event.event_time_local}
+                                </p>
+                              )}
                             </div>
                           ) : (
                             <span className="font-medium text-amber-800">None confirmed yet</span>

@@ -1019,3 +1019,126 @@ export async function exportReport(payload) {
 export async function getReportExports({ limit = 50, offset = 0 } = {}) {
   return apiRequest(`/api/reports/exports?limit=${limit}&offset=${offset}`)
 }
+
+// Phase 10B: Demo Quick Start, Review Policy, Live Overlay & Recorded Playback
+export async function getDemoStatus() {
+  return apiRequest('/api/demo/status')
+}
+
+export async function startDemoQuickVideo({ file, sampleFps = null, onProgress = null } = {}) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest()
+    xhr.open('POST', `${API_BASE}/api/demo/quick-video`)
+    const token = getStoredToken()
+    if (token) {
+      xhr.setRequestHeader('Authorization', `Bearer ${token}`)
+    }
+    xhr.upload.onprogress = (ev) => {
+      if (onProgress && ev.lengthComputable) {
+        onProgress(Math.round((ev.loaded / ev.total) * 100))
+      }
+    }
+    xhr.onload = () => {
+      let data = null
+      try {
+        data = xhr.responseText ? JSON.parse(xhr.responseText) : null
+      } catch {
+        data = null
+      }
+      if (xhr.status >= 200 && xhr.status < 300) {
+        resolve(data)
+      } else {
+        if (xhr.status === 401 && unauthorizedHandler) {
+          clearStoredAuth()
+          unauthorizedHandler()
+        }
+        const err = new ApiError(
+          xhr.status,
+          data?.code || `HTTP_${xhr.status}`,
+          data?.message || 'Unable to start Quick Start demo video.',
+          data?.fields || null,
+        )
+        reject(err)
+      }
+    }
+    xhr.onerror = () => {
+      reject(new ApiError(0, 'NETWORK_ERROR', 'Network error while uploading demo video.'))
+    }
+    const form = new FormData()
+    form.append('file', file)
+    if (sampleFps !== null && sampleFps !== undefined) {
+      form.append('sample_fps', String(sampleFps))
+    }
+    xhr.send(form)
+  })
+}
+
+export async function clearDemoQuickVideo() {
+  return apiRequest('/api/demo/quick-video', { method: 'DELETE' })
+}
+
+export async function startDemoQuickPhone({ sampleFps = null } = {}) {
+  return apiRequest('/api/demo/quick-phone', {
+    method: 'POST',
+    body: JSON.stringify({ sample_fps: sampleFps }),
+  })
+}
+
+export async function getReviewPolicy() {
+  return apiRequest('/api/settings/review-policy')
+}
+
+export async function updateReviewPolicy(reviewPolicy) {
+  return apiRequest('/api/settings/review-policy', {
+    method: 'PATCH',
+    body: JSON.stringify({ review_policy: reviewPolicy }),
+  })
+}
+
+export async function getLiveOverlaySettings() {
+  return apiRequest('/api/settings/live-overlay')
+}
+
+export async function updateLiveOverlaySettings(payload) {
+  return apiRequest('/api/settings/live-overlay', {
+    method: 'PATCH',
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function acknowledgeAllAlerts({ alertType = 'all', note = null } = {}) {
+  const params = new URLSearchParams()
+  if (alertType && alertType !== 'all') {
+    params.set('alert_type', alertType)
+  }
+  const suffix = params.toString() ? `?${params.toString()}` : ''
+  return apiRequest(`/api/alerts/acknowledge-all${suffix}`, {
+    method: 'POST',
+    body: JSON.stringify(note ? { note } : {}),
+  })
+}
+
+export async function fetchRecordedCameraVideoBlobUrl(cameraId) {
+  const token = getStoredToken()
+  const headers = new Headers()
+  if (token) {
+    headers.set('Authorization', `Bearer ${token}`)
+  }
+  const response = await fetch(`${API_BASE}/api/cameras/${cameraId}/video`, { headers })
+  if (!response.ok) {
+    if (response.status === 401 && unauthorizedHandler) {
+      clearStoredAuth()
+      unauthorizedHandler()
+    }
+    throw new ApiError(response.status, `HTTP_${response.status}`, 'Unable to load recorded demo video.')
+  }
+  const blob = await response.blob()
+  return URL.createObjectURL(blob)
+}
+
+export async function getRecordedCameraOverlays(cameraId, sessionId = null) {
+  const params = new URLSearchParams()
+  if (sessionId) params.set('session_id', sessionId)
+  const suffix = params.toString() ? `?${params.toString()}` : ''
+  return apiRequest(`/api/cameras/${cameraId}/recorded-overlays${suffix}`)
+}

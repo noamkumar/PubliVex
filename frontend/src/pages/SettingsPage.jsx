@@ -1,5 +1,6 @@
-import { useCallback, useState } from 'react'
-import { AlertTriangle, BarChart3, Cpu, Save, Sliders, Users } from 'lucide-react'
+import { useCallback, useContext, useState } from 'react'
+import { AlertTriangle, BarChart3, Cpu, Eye, Save, Sliders, Users } from 'lucide-react'
+import { AuthContext } from '../context/authContextObject'
 import {
   AuditLogViewerPanel,
   AuthorizationRecordsPanel,
@@ -14,6 +15,7 @@ import { LoadingSpinner } from '../components/LoadingSpinner'
 import { StatusBadge } from '../components/StatusBadge'
 import { useAsyncData } from '../hooks/useAsyncData'
 import { useToast } from '../hooks/useToast'
+import * as api from '../services/api'
 import {
   getAdminStorageSummary,
   getBackupInventory,
@@ -65,6 +67,7 @@ export function SettingsPage() {
       users,
       health,
       matchingRes,
+      overlayRes,
       reviewStats,
       retentionOverview,
       storageSummary,
@@ -74,6 +77,15 @@ export function SettingsPage() {
       getUsers().catch(() => []),
       getSystemHealth(),
       getMatchingSettings(),
+      (async () => {
+        try {
+          return typeof api.getLiveOverlaySettings === 'function'
+            ? await api.getLiveOverlaySettings().catch(() => null)
+            : null
+        } catch {
+          return null
+        }
+      })(),
       getDetectionReviewStats().catch(() => null),
       getRetentionOverview().catch(() => null),
       getAdminStorageSummary().catch(() => null),
@@ -84,6 +96,7 @@ export function SettingsPage() {
       users: Array.isArray(users) ? users : [],
       health,
       matchingRes,
+      overlayRes,
       reviewStats,
       retentionOverview,
       storageSummary,
@@ -92,6 +105,7 @@ export function SettingsPage() {
     }
   }, [])
 
+  const authCtx = useContext(AuthContext)
   const { data, loading, error, reload } = useAsyncData(fetcher)
   const [activeTab, setActiveTab] = useState('overview')
   const [warmingEngine, setWarmingEngine] = useState(false)
@@ -101,10 +115,15 @@ export function SettingsPage() {
   const [matchingTouched, setMatchingTouched] = useState({})
   const [savingMatching, setSavingMatching] = useState(false)
   const [matchingSaveError, setMatchingSaveError] = useState('')
+  const [overlayDraft, setOverlayDraft] = useState(null)
+  const [savingOverlay, setSavingOverlay] = useState(false)
 
   if (loading && !data) return <LoadingSpinner label="Loading admin settings and model status..." />
   if (error) return <ErrorState message={error} onRetry={reload} />
 
+  const deploymentMode =
+    data?.health?.deployment_mode || data?.overlayRes?.deployment_mode || authCtx?.deploymentMode || 'demo'
+  const isOperationalMode = deploymentMode === 'operational'
   const liveMatching = data?.matchingRes?.settings || {}
   const calibration = data?.matchingRes?.calibration || {}
   const matchingForm = matchingDraft ?? {
@@ -114,6 +133,15 @@ export function SettingsPage() {
     probe_min_det_score: liveMatching.probe_min_det_score ?? 0.6,
     probe_min_face_px: liveMatching.probe_min_face_px ?? 50,
     dedup_window_seconds: liveMatching.dedup_window_seconds ?? 30,
+    review_policy: liveMatching.review_policy ?? (isOperationalMode ? 'required' : 'optional'),
+  }
+
+  const liveOverlayData = data?.overlayRes || {}
+  const overlayForm = overlayDraft ?? {
+    show_names: liveOverlayData.show_names ?? !isOperationalMode,
+    show_score: liveOverlayData.show_score ?? true,
+    show_no_match_label: liveOverlayData.show_no_match_label ?? !isOperationalMode,
+    show_landmarks: liveOverlayData.show_landmarks ?? false,
   }
 
   const users = data?.users || []
@@ -137,17 +165,22 @@ export function SettingsPage() {
 
     setSavingMatching(true)
     try {
-      await updateMatchingSettings({
+      const payload = {
         match_threshold: Number(matchingForm.match_threshold),
         ambiguity_margin: Number(matchingForm.ambiguity_margin),
         uncertain_margin: Number(matchingForm.uncertain_margin),
         probe_min_det_score: Number(matchingForm.probe_min_det_score),
         probe_min_face_px: Number(matchingForm.probe_min_face_px),
         dedup_window_seconds: Number(matchingForm.dedup_window_seconds),
-      })
+      }
+      if (!isOperationalMode && matchingForm.review_policy) {
+        payload.review_policy = matchingForm.review_policy
+      }
+      await updateMatchingSettings(payload)
       addToast('Saved face matching settings (takes effect for new frames only).', 'success')
       setMatchingDraft(null)
       window.dispatchEvent(new CustomEvent('publivex:calibration-updated'))
+      window.dispatchEvent(new CustomEvent('publivex:settings-updated'))
       await reload()
     } catch (err) {
       const msg = err?.message || 'Failed to save matching settings.'
@@ -155,6 +188,34 @@ export function SettingsPage() {
       addToast(msg, 'error')
     } finally {
       setSavingMatching(false)
+    }
+  }
+
+  const handleSaveOverlay = async (e) => {
+    e.preventDefault()
+    let saveFn = null
+    try {
+      saveFn = typeof api.updateLiveOverlaySettings === 'function' ? api.updateLiveOverlaySettings : null
+    } catch {
+      saveFn = null
+    }
+    if (!saveFn) return
+    setSavingOverlay(true)
+    try {
+      await saveFn({
+        show_names: Boolean(overlayForm.show_names),
+        show_score: Boolean(overlayForm.show_score),
+        show_no_match_label: Boolean(overlayForm.show_no_match_label),
+        show_landmarks: Boolean(overlayForm.show_landmarks),
+      })
+      addToast('Saved live overlay display preferences.', 'success')
+      setOverlayDraft(null)
+      window.dispatchEvent(new CustomEvent('publivex:settings-updated'))
+      await reload()
+    } catch (err) {
+      addToast(err?.message || 'Failed to save live overlay settings.', 'error')
+    } finally {
+      setSavingOverlay(false)
     }
   }
 
@@ -435,6 +496,28 @@ export function SettingsPage() {
                 className="w-full rounded-lg border border-slate-300 px-3 py-1.5 text-sm font-mono focus:border-sky-500 focus:outline-none"
               />
             </FormField>
+
+            <FormField
+              id="settings-review-policy"
+              label="Review Policy"
+              helpText={
+                isOperationalMode
+                  ? 'Locked to required in operational mode.'
+                  : 'Optional in demo mode lets live names appear without waiting for human review.'
+              }
+            >
+              <select
+                id="settings-review-policy"
+                data-testid="settings-review-policy"
+                disabled={isOperationalMode}
+                value={matchingForm.review_policy}
+                onChange={(e) => setMatchingDraft({ ...matchingForm, review_policy: e.target.value })}
+                className="w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm focus:border-sky-500 focus:outline-none disabled:bg-slate-100 disabled:text-slate-500"
+              >
+                <option value="optional">Optional (Demo quick feedback)</option>
+                <option value="required">Required (Human verification mandatory)</option>
+              </select>
+            </FormField>
           </div>
 
           <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100">
@@ -514,6 +597,95 @@ export function SettingsPage() {
           </p>
         </aside>
       </div>
+
+      {/* Live Video Overlay Preferences */}
+      <form
+        onSubmit={handleSaveOverlay}
+        data-testid="live-overlay-settings-form"
+        className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm space-y-4"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
+          <div>
+            <h2 className="text-sm font-semibold text-slate-900 flex items-center gap-2">
+              <Eye className="h-4 w-4 text-sky-600" />
+              Live Video Face Overlay Settings
+            </h2>
+            <p className="text-xs text-slate-500">
+              Controls labels drawn over live video panels. Names are only transmitted to staff with biometric view permission.
+            </p>
+          </div>
+          {liveOverlayData.updated_by && (
+            <span className="text-[11px] text-slate-500">
+              Updated by {liveOverlayData.updated_by}
+              {liveOverlayData.updated_at ? ` (${formatDateTime(liveOverlayData.updated_at)})` : ''}
+            </span>
+          )}
+        </div>
+
+        {isOperationalMode && overlayForm.show_names && (
+          <div
+            role="alert"
+            data-testid="overlay-operational-pii-warning"
+            className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-950 flex items-start gap-2"
+          >
+            <AlertTriangle className="h-4 w-4 text-amber-700 shrink-0 mt-0.5" />
+            <span>
+              <strong>Privacy Notice (Operational Mode):</strong> Showing names on live video displays personal identity
+              matches directly on screen. Ensure only authorized staff can view the monitor.
+            </span>
+          </div>
+        )}
+
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4 text-xs">
+          <label className="flex items-center gap-2 rounded-lg border border-slate-200 px-3 py-2 cursor-pointer hover:bg-slate-50">
+            <input
+              type="checkbox"
+              checked={Boolean(overlayForm.show_names)}
+              onChange={(e) => setOverlayDraft({ ...overlayForm, show_names: e.target.checked })}
+              className="rounded border-slate-300"
+            />
+            <span className="font-medium text-slate-800">Show enrolled names on boxes</span>
+          </label>
+          <label className="flex items-center gap-2 rounded-lg border border-slate-200 px-3 py-2 cursor-pointer hover:bg-slate-50">
+            <input
+              type="checkbox"
+              checked={Boolean(overlayForm.show_score)}
+              onChange={(e) => setOverlayDraft({ ...overlayForm, show_score: e.target.checked })}
+              className="rounded border-slate-300"
+            />
+            <span className="font-medium text-slate-800">Show similarity score</span>
+          </label>
+          <label className="flex items-center gap-2 rounded-lg border border-slate-200 px-3 py-2 cursor-pointer hover:bg-slate-50">
+            <input
+              type="checkbox"
+              checked={Boolean(overlayForm.show_no_match_label)}
+              onChange={(e) => setOverlayDraft({ ...overlayForm, show_no_match_label: e.target.checked })}
+              className="rounded border-slate-300"
+            />
+            <span className="font-medium text-slate-800">Label &ldquo;No match&rdquo; faces</span>
+          </label>
+          <label className="flex items-center gap-2 rounded-lg border border-slate-200 px-3 py-2 cursor-pointer hover:bg-slate-50">
+            <input
+              type="checkbox"
+              checked={Boolean(overlayForm.show_landmarks)}
+              onChange={(e) => setOverlayDraft({ ...overlayForm, show_landmarks: e.target.checked })}
+              className="rounded border-slate-300"
+            />
+            <span className="font-medium text-slate-800">Show facial landmarks</span>
+          </label>
+        </div>
+
+        <div className="pt-2 border-t border-slate-100">
+          <button
+            type="submit"
+            disabled={savingOverlay}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-4 py-2 text-xs font-semibold text-white hover:bg-sky-700 disabled:opacity-50"
+          >
+            <Save className="h-3.5 w-3.5" />
+            {savingOverlay ? 'Saving...' : 'Save Live Overlay Settings'}
+          </button>
+        </div>
+      </form>
 
       {/* Reviewed Outcomes by Score Band */}
       <section

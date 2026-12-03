@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useContext, useEffect, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { ChevronLeft, ChevronRight, Info } from 'lucide-react'
+import { AuthContext } from '../context/authContextObject'
 import { DataTable } from '../components/DataTable'
 import { DetectionDetailModal, EvidenceThumbnail } from '../components/DetectionDetailModal'
 import { ErrorState } from '../components/ErrorState'
@@ -41,6 +42,8 @@ const INITIAL_FILTERS = {
 }
 
 export function DetectionHistoryPage() {
+  const authCtx = useContext(AuthContext)
+  const reviewPolicy = authCtx?.reviewPolicy || 'optional'
   const { addToast } = useToast()
   const [searchParams, setSearchParams] = useSearchParams()
 
@@ -283,12 +286,20 @@ export function DetectionHistoryPage() {
         <div className="space-y-1">
           <StatusBadge status={row.review_status} />
           {row.review_status === 'pending' ? (
-            <p className="text-[10px] font-medium text-amber-800">Candidate - needs review</p>
-          ) : row.reviewed_by_username ? (
-            <p className="text-[10px] text-slate-500">
-              by @{row.reviewed_by_username} • {formatDateTime(row.reviewed_at)}
+            <p className="text-[10px] font-medium text-amber-800">
+              Machine match{reviewPolicy === 'optional' ? ' • Optional review' : ' • Needs review'}
             </p>
-          ) : null}
+          ) : row.review_status === 'verified' ? (
+            <p className="text-[10px] text-emerald-700 font-medium">
+              Human-verified
+              {row.reviewed_by_username ? ` by @${row.reviewed_by_username} • ${formatDateTime(row.reviewed_at)}` : ''}
+            </p>
+          ) : (
+            <p className="text-[10px] text-slate-500">
+              Rejected by reviewer
+              {row.reviewed_by_username ? ` by @${row.reviewed_by_username} • ${formatDateTime(row.reviewed_at)}` : ''}
+            </p>
+          )}
         </div>
       ),
     },

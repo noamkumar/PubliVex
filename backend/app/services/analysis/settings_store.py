@@ -3,19 +3,23 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 import threading
-from typing import Any
+from typing import Any, Literal
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session, joinedload
 
 from app.config import Settings
+from app.database.backend import write_with_retry
 from app.database.base import to_utc_iso, utc_now
+from app.errors import AppError
 from app.models.detection import SystemSetting
 from app.models.user import User
 from app.services.audit_service import record_audit_log
 
 MATCHING_SETTINGS_KEY = "matching"
 MATCHING_CALIBRATION_KEY = "matching_calibration"
+REVIEW_POLICY_KEY = "review_policy"
+LIVE_OVERLAY_KEY = "live_overlay"
 
 
 @dataclass(frozen=True, slots=True)
@@ -197,3 +201,225 @@ class MatchingSettingsManager:
             row.updated_at = now
         db.commit()
         return payload
+
+
+def _extract_review_policy_value(raw: Any) -> Literal["required", "optional"] | None:
+    if isinstance(raw, str):
+        val = raw.strip().lower()
+        if val in {"required", "optional"}:
+            return val  # type: ignore[return-value]
+        return None
+    if isinstance(raw, dict):
+        for k in ("policy", "value", "review_policy"):
+            v = raw.get(k)
+            if isinstance(v, str) and v.strip().lower() in {"required", "optional"}:
+                return v.strip().lower()  # type: ignore[return-value]
+    return None
+
+
+def get_raw_stored_review_policy(db: Session) -> Literal["required", "optional"] | None:
+    row = db.scalar(select(SystemSetting).where(SystemSetting.key == REVIEW_POLICY_KEY))
+    if row is None:
+        return None
+    return _extract_review_policy_value(row.value_json)
+
+
+def get_effective_review_policy(db: Session, settings: Settings) -> Literal["required", "optional"]:
+    """Return 'required' in operational mode; in demo mode return stored value or 'optional'."""
+    if settings.is_operational:
+        return "required"
+    stored = get_raw_stored_review_policy(db)
+    return stored if stored is not None else "optional"
+
+
+def set_review_policy(
+    db: Session,
+    *,
+    policy: Literal["required", "optional"],
+    actor: User,
+    settings: Settings,
+) -> Literal["required", "optional"]:
+    if settings.is_operational:
+        raise AppError(
+            409,
+            "REVIEW_POLICY_LOCKED",
+            "Review policy cannot be changed in operational mode; review is always required.",
+        )
+    if policy not in {"required", "optional"}:
+        raise AppError(422, "VALIDATION_ERROR", "review_policy must be 'required' or 'optional'.")
+
+    actor_id = int(actor.id)
+    now = utc_now()
+
+    def _tx(session: Session) -> str:
+        old_val = get_raw_stored_review_policy(session) or "optional"
+        row = session.scalar(select(SystemSetting).where(SystemSetting.key == REVIEW_POLICY_KEY))
+        payload = {"policy": policy, "value": policy}
+        if row is None:
+            row = SystemSetting(
+                key=REVIEW_POLICY_KEY,
+                value_json=payload,
+                updated_by=actor_id,
+                updated_at=now,
+            )
+            session.add(row)
+        else:
+            row.value_json = payload
+            row.updated_by = actor_id
+            row.updated_at = now
+
+        record_audit_log(
+            session,
+            user_id=actor_id,
+            action="review_policy_changed",
+            entity_type="system_settings",
+            entity_id=REVIEW_POLICY_KEY,
+            details={"old": old_val, "new": policy},
+        )
+        return policy
+
+    write_with_retry(db, _tx, immediate=True)
+    from app.services import analytics_service
+
+    analytics_service.invalidate_dashboard_cache()
+    return policy
+
+
+@dataclass(frozen=True, slots=True)
+class LiveOverlayConfig:
+    show_names: bool
+    show_score: bool
+    show_no_match_label: bool
+    show_landmarks: bool
+    updated_by: str | None = None
+    updated_at: str | None = None
+
+    def as_dict(self) -> dict[str, bool]:
+        return {
+            "show_names": bool(self.show_names),
+            "show_score": bool(self.show_score),
+            "show_no_match_label": bool(self.show_no_match_label),
+            "show_landmarks": bool(self.show_landmarks),
+        }
+
+
+def default_live_overlay_for_settings(settings: Settings) -> LiveOverlayConfig:
+    if settings.is_operational:
+        return LiveOverlayConfig(
+            show_names=False,
+            show_score=True,
+            show_no_match_label=False,
+            show_landmarks=False,
+        )
+    return LiveOverlayConfig(
+        show_names=True,
+        show_score=True,
+        show_no_match_label=True,
+        show_landmarks=False,
+    )
+
+
+class LiveOverlaySettingsManager:
+    """Thread-safe cache and DB persistence for live_overlay settings."""
+
+    def __init__(self, base_settings: Settings) -> None:
+        self._base = base_settings
+        self._lock = threading.Lock()
+        self._config = default_live_overlay_for_settings(base_settings)
+        self._loaded_from_db = False
+
+    def current(self) -> LiveOverlayConfig:
+        with self._lock:
+            return self._config
+
+    def load_from_db(self, db: Session) -> LiveOverlayConfig:
+        row = db.scalar(
+            select(SystemSetting)
+            .options(joinedload(SystemSetting.updater))
+            .where(SystemSetting.key == LIVE_OVERLAY_KEY)
+        )
+        defaults = default_live_overlay_for_settings(self._base)
+        with self._lock:
+            if row is not None and isinstance(row.value_json, dict):
+                val = row.value_json
+                self._config = LiveOverlayConfig(
+                    show_names=bool(val.get("show_names", defaults.show_names)),
+                    show_score=bool(val.get("show_score", defaults.show_score)),
+                    show_no_match_label=bool(val.get("show_no_match_label", defaults.show_no_match_label)),
+                    show_landmarks=bool(val.get("show_landmarks", defaults.show_landmarks)),
+                    updated_by=row.updater.username if row.updater else None,
+                    updated_at=to_utc_iso(row.updated_at),
+                )
+            else:
+                self._config = defaults
+            self._loaded_from_db = True
+            return self._config
+
+    def ensure_loaded(self, session_factory: Any) -> LiveOverlayConfig:
+        with self._lock:
+            if self._loaded_from_db:
+                return self._config
+        with session_factory() as db:
+            return self.load_from_db(db)
+
+    def update_from_db_values(
+        self,
+        db: Session,
+        *,
+        updates: dict[str, Any],
+        actor: User,
+    ) -> LiveOverlayConfig:
+        self.load_from_db(db)
+        old_cfg = self.current()
+        old_dict = old_cfg.as_dict()
+        merged = dict(old_dict)
+        for k in ("show_names", "show_score", "show_no_match_label", "show_landmarks"):
+            if k in updates and updates[k] is not None:
+                merged[k] = bool(updates[k])
+
+        actor_id = int(actor.id)
+        actor_username = actor.username
+        now = utc_now()
+
+        def _tx(session: Session) -> None:
+            row = session.scalar(select(SystemSetting).where(SystemSetting.key == LIVE_OVERLAY_KEY))
+            if row is None:
+                row = SystemSetting(
+                    key=LIVE_OVERLAY_KEY,
+                    value_json=merged,
+                    updated_by=actor_id,
+                    updated_at=now,
+                )
+                session.add(row)
+            else:
+                row.value_json = merged
+                row.updated_by = actor_id
+                row.updated_at = now
+
+            record_audit_log(
+                session,
+                user_id=actor_id,
+                action="live_overlay_settings_changed",
+                entity_type="system_settings",
+                entity_id=LIVE_OVERLAY_KEY,
+                details={
+                    "old": old_dict,
+                    "new": merged,
+                    "deployment_mode": self._base.deployment_mode_normalized,
+                },
+            )
+
+        write_with_retry(db, _tx, immediate=True)
+
+        new_cfg = LiveOverlayConfig(
+            show_names=merged["show_names"],
+            show_score=merged["show_score"],
+            show_no_match_label=merged["show_no_match_label"],
+            show_landmarks=merged["show_landmarks"],
+            updated_by=actor_username,
+            updated_at=to_utc_iso(now),
+        )
+        with self._lock:
+            self._config = new_cfg
+            self._loaded_from_db = True
+        return new_cfg

@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 
-from fastapi import APIRouter, Depends, File, Query, UploadFile, status
+from fastapi import APIRouter, Depends, File, Query, Request, UploadFile, status
+from fastapi.responses import Response, StreamingResponse
 from sqlalchemy.orm import Session
 
+from app.auth.access import CameraScope, get_camera_scope, get_user_permissions
 from app.auth.security import get_current_user, require_admin
 from app.config import Settings, get_settings
 from app.database.backend import write_with_retry as run_with_sqlite_retry
@@ -337,3 +340,112 @@ async def release_camera_stream(
         status=final_status,
         message="Active mobile stream released." if ended_id else "No active mobile stream to release.",
     )
+
+
+def _iter_file_range(path: Path, start: int, length: int, chunk_size: int = 65536):
+    remaining = length
+    with path.open("rb") as fh:
+        fh.seek(start)
+        while remaining > 0:
+            chunk = fh.read(min(chunk_size, remaining))
+            if not chunk:
+                break
+            remaining -= len(chunk)
+            yield chunk
+
+
+@router.get("/{camera_id}/video")
+def stream_recorded_camera_video(
+    camera_id: int,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    scope: CameraScope = Depends(get_camera_scope),
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+    runtime: MobileRuntime = Depends(get_mobile_runtime),
+) -> Response:
+    scope.require_camera(camera_id)
+    file_path, mime_type, total_size = camera_service.resolve_recorded_video_file(
+        db,
+        camera_id=camera_id,
+        settings=settings,
+        store=runtime.media_store,
+    )
+    range_header = (request.headers.get("range") or "").strip()
+    base_headers = {
+        "Accept-Ranges": "bytes",
+        "Cache-Control": "no-store",
+    }
+    if not range_header:
+        return StreamingResponse(
+            _iter_file_range(file_path, 0, total_size),
+            status_code=200,
+            media_type=mime_type,
+            headers={**base_headers, "Content-Length": str(total_size)},
+        )
+
+    if not range_header.lower().startswith("bytes="):
+        return Response(
+            status_code=416,
+            headers={**base_headers, "Content-Range": f"bytes */{total_size}"},
+        )
+    spec = range_header[6:].split(",", 1)[0].strip()
+    if "-" not in spec:
+        return Response(
+            status_code=416,
+            headers={**base_headers, "Content-Range": f"bytes */{total_size}"},
+        )
+    start_s, end_s = spec.split("-", 1)
+    try:
+        if start_s == "":
+            suffix = int(end_s)
+            if suffix <= 0 or total_size == 0:
+                raise ValueError("invalid suffix")
+            start = max(0, total_size - suffix)
+            end = total_size - 1
+        else:
+            start = int(start_s)
+            end = int(end_s) if end_s else (total_size - 1)
+    except ValueError:
+        return Response(
+            status_code=416,
+            headers={**base_headers, "Content-Range": f"bytes */{total_size}"},
+        )
+
+    if total_size == 0 or start < 0 or end < start or start >= total_size:
+        return Response(
+            status_code=416,
+            headers={**base_headers, "Content-Range": f"bytes */{total_size}"},
+        )
+    end = min(end, total_size - 1)
+    content_length = end - start + 1
+    return StreamingResponse(
+        _iter_file_range(file_path, start, content_length),
+        status_code=206,
+        media_type=mime_type,
+        headers={
+            **base_headers,
+            "Content-Range": f"bytes {start}-{end}/{total_size}",
+            "Content-Length": str(content_length),
+        },
+    )
+
+
+@router.get("/{camera_id}/recorded-overlays")
+def get_recorded_camera_overlays(
+    camera_id: int,
+    session_id: str | None = Query(default=None),
+    current_user: User = Depends(get_current_user),
+    scope: CameraScope = Depends(get_camera_scope),
+    db: Session = Depends(get_db),
+    runtime: MobileRuntime = Depends(get_mobile_runtime),
+) -> dict:
+    scope.require_camera(camera_id)
+    perms = get_user_permissions(db, current_user)
+    can_view_biometric = "biometric_view" in perms
+    frames = runtime.frame_hub.get_recorded_overlays(
+        camera_id,
+        can_view_biometric=can_view_biometric,
+        session_id=session_id,
+    )
+    return {"camera_id": camera_id, "frames": frames}

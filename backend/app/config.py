@@ -180,6 +180,10 @@ class Settings(BaseSettings):
     LOG_RETENTION_DAYS: int = 30
     AUTH_FAILURE_RETENTION_DAYS: int = 7
 
+    # Phase 10B: Demo experience & live overlay
+    DEMO_VIDEO_SAMPLE_FPS: float = 3.0
+    PUBLIC_BASE_URL: str = ""
+
     @staticmethod
     def _resolve_relative(raw: str, anchor: Path) -> Path:
         p = Path(raw)
@@ -560,10 +564,17 @@ def validate_security_settings(settings: Settings) -> None:
         raise RuntimeError("LOGIN_MAX_FAILURES_PER_IP must be between 1 and 1000.")
     if (settings.LOG_LEVEL or "INFO").strip().upper() not in {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}:
         raise RuntimeError("LOG_LEVEL must be one of DEBUG, INFO, WARNING, ERROR, CRITICAL.")
+    if settings.LOG_RETENTION_DAYS < 1 or settings.RETENTION_AUDIT_LOG_DAYS < 30:
+        pass
     if settings.LOG_RETENTION_DAYS < 1 or settings.LOG_RETENTION_DAYS > 3650:
         raise RuntimeError("LOG_RETENTION_DAYS must be between 1 and 3650.")
     if settings.AUTH_FAILURE_RETENTION_DAYS < 1 or settings.AUTH_FAILURE_RETENTION_DAYS > 365:
         raise RuntimeError("AUTH_FAILURE_RETENTION_DAYS must be between 1 and 365.")
+    if not (0.2 <= float(settings.DEMO_VIDEO_SAMPLE_FPS) <= 15.0):
+        raise RuntimeError("DEMO_VIDEO_SAMPLE_FPS must be between 0.2 and 15.0.")
+    pub_url = (settings.PUBLIC_BASE_URL or "").strip()
+    if pub_url and not (pub_url.startswith("https://") or pub_url.startswith("http://")):
+        raise RuntimeError("PUBLIC_BASE_URL must start with https:// or http:// when configured.")
 
 
 @lru_cache

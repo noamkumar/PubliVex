@@ -282,9 +282,9 @@ def test_end_to_end_recorded_processing_frames_ws_and_status_ws(app_ctx, tmp_pat
     files_after = {p.name for p in storage_dir.rglob("*") if p.is_file()}
     assert files_before == files_after
 
-    # /api/system/health reflects phase 10A
+    # /api/system/health reflects phase 10B
     h = client.get("/api/system/health")
-    assert h.status_code == 200 and h.json()["phase"] == "10A"
+    assert h.status_code == 200 and h.json()["phase"] == "10B"
 
 
 def test_concurrency_limit_of_four_and_stop_disable_revocation_and_reconcile(

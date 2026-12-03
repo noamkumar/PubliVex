@@ -20,6 +20,7 @@ class MatchOutcome:
     second_best_score: float | None
     ambiguous: bool
     uncertain: bool
+    best_display_name: str | None = None
 
 
 def classify_probe_quality(
@@ -64,20 +65,22 @@ def match_probe_against_gallery(
     raw_scores = gallery.matrix @ probe
     clipped = np.clip(raw_scores, -1.0, 1.0)
 
-    best_per_person: dict[int, tuple[float, str]] = {}
+    best_per_person: dict[int, tuple[float, str, str | None]] = {}
+    has_names = bool(getattr(gallery, "display_names", None)) and len(gallery.display_names) == len(gallery.person_ids)
     for idx, score_val in enumerate(clipped.tolist()):
         pid = gallery.person_ids[idx]
         cref = gallery.case_refs[idx]
+        dname = gallery.display_names[idx] if has_names else None
         prev = best_per_person.get(pid)
         if prev is None or score_val > prev[0]:
-            best_per_person[pid] = (float(score_val), cref)
+            best_per_person[pid] = (float(score_val), cref, dname)
 
     ranked = sorted(
-        ((pid, val[1], val[0]) for pid, val in best_per_person.items()),
+        ((pid, val[1], val[0], val[2]) for pid, val in best_per_person.items()),
         key=lambda item: item[2],
         reverse=True,
     )
-    best_pid, best_cref, best_score = ranked[0]
+    best_pid, best_cref, best_score, best_dname = ranked[0]
     second_best = ranked[1][2] if len(ranked) >= 2 else None
 
     if best_score < float(match_threshold):
@@ -89,6 +92,7 @@ def match_probe_against_gallery(
             second_best_score=round(second_best, 6) if second_best is not None else None,
             ambiguous=False,
             uncertain=False,
+            best_display_name=None,
         )
 
     is_ambiguous = bool(
@@ -105,6 +109,7 @@ def match_probe_against_gallery(
         second_best_score=round(second_best, 6) if second_best is not None else None,
         ambiguous=is_ambiguous,
         uncertain=is_uncertain,
+        best_display_name=best_dname,
     )
 
 

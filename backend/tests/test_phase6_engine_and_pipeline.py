@@ -238,7 +238,7 @@ def test_start_503_unavailable_mid_session_error_keeps_ingestion_alive_and_ws_an
 
     # Health reports current phase + analysis metadata
     h = client.get("/api/system/health").json()
-    assert h["phase"] == "10A"
+    assert h["phase"] == "10B"
     assert "engine_state" in h["analysis"]
     assert "gallery_size" in h["analysis"]
     assert "scheduler_queue_depths" in h["analysis"]
@@ -292,6 +292,16 @@ def test_start_503_unavailable_mid_session_error_keeps_ingestion_alive_and_ws_an
 
     rt.face_engine = FaceEngineClient(FaceEngineConfig(), testing_fake=FakeFaceEngine(handler=_handler))
     rt.analysis_scheduler._face_engine = rt.face_engine  # noqa: SLF001
+
+    # Verify privacy-redacted + landmarks WS mode when show_names=False & show_landmarks=True
+    assert (
+        client.patch(
+            "/api/settings/live-overlay",
+            headers=admin_hdr,
+            json={"show_names": False, "show_landmarks": True},
+        ).status_code
+        == 200
+    )
 
     tk = client.post("/api/auth/ws-ticket", headers=op_hdr, json={"purpose": "frames", "camera_id": cam["id"]}).json()["ticket"]
     frame_seqs: list[int] = []

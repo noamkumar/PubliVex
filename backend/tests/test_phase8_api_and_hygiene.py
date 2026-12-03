@@ -231,7 +231,7 @@ def test_phase8_admin_apis_rbac_stored_record_and_health(app_ctx, tmp_path: Path
     r_health = client.get("/api/system/health")
     assert r_health.status_code == 200
     h = r_health.json()
-    assert h["phase"] == "10A"
+    assert h["phase"] == "10B"
     assert h["database"]["status"] == "ok"
     assert h["database"]["journal_mode"] == "wal"
     assert h["storage"]["backend"] == "local"

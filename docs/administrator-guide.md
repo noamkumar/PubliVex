@@ -20,7 +20,18 @@ In **Settings → Users & Permissions** (admin-only):
   - `enroll` — analyze photos, create/edit enrolled person profiles, re-enroll faces.
   - `review` — confirm or reject candidate detections.
   - `processing_control` — start/stop camera video processing.
-- **Camera Scope:** Assign `all` cameras or restrict an operator to explicit cameras grouped by facility. Restricted operators receive `404` on out-of-scope cameras/detections/alerts/floor plans and see `"Some results may be hidden by your camera access."` on timeline/report views.
+- **Camera Scope:** Assign `all` cameras or restrict an operator to explicit cameras grouped by facility. Restricted operators receive `404` on out-of-scope cameras/detections/alerts/floor plans, cannot access `/api/demo/*` Quick Start controls, and see `"Some results may be hidden by your camera access."` on timeline/report views.
+
+## 2a. Review Policy & Live Video Overlay Controls (Phase 10B)
+
+Under **Settings → Matching, Engine & Storage**:
+- **Review Policy (`required` | `optional`):**
+  - In `demo` mode, defaults to `optional` so authorized viewers see machine-matched names live in video boxes while human review remains optional (`review_status` in SQLite is never auto-verified).
+  - In `operational` mode, **Review Policy** is locked to `required`, and the server refuses to start if database `system_settings['review_policy']` was left set to `optional`.
+- **Live Video Face Overlay Settings (`show_names`, `show_score`, `show_no_match_label`, `show_landmarks`):**
+  - Defaults in `demo`: names ON, scores ON, "No match" labels ON, landmarks OFF.
+  - Defaults in `operational`: names OFF (displaying a privacy/PII warning when enabled by an admin), scores ON, "No match" labels OFF, landmarks OFF.
+  - Names (`label`, `person_ref`) are stripped server-side inside `/ws/frames/{camera_id}` and `/api/cameras/{id}/recorded-overlays` for any session lacking `biometric_view`.
 - **Instant Session Revocation & Lockout Recovery:**
   - Editing role, permissions, camera scope, active state, resetting password, or clicking **Revoke Sessions** immediately invalidates all DB `auth_sessions` rows and closes active WebSockets.
   - Brute-force lockouts (HTTP `429` with `Retry-After`) trigger per-username SHA-256 hash (`LOGIN_MAX_FAILURES`) and per-IP (`LOGIN_MAX_FAILURES_PER_IP`); admins clear lockouts via **Unlock**.

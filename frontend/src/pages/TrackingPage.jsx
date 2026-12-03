@@ -451,8 +451,33 @@ export function TrackingPage() {
                   </div>
                 ) : (
                   <div className="mt-1 text-xs text-slate-500">
-                    <p className="font-medium text-slate-700">None confirmed yet</p>
-                    <p className="text-[11px]">Requires human verification</p>
+                    {(timelineData.review_policy || 'required') === 'optional' &&
+                    timelineData.total_matching_events > 0 ? (
+                      <>
+                        <p className="font-medium text-slate-700">
+                          {timelineData.last_confirmed_caption ||
+                            'No human-verified sighting (review is optional in demo mode)'}
+                        </p>
+                        {timelineData.last_machine_matched_event && (
+                          <p className="mt-1 text-[11px] text-sky-900">
+                            Last machine-matched:{' '}
+                            <span className="font-mono font-semibold">
+                              {timelineData.last_machine_matched_event.camera_code_snapshot}
+                            </span>{' '}
+                            @{' '}
+                            {formatDateTime(
+                              timelineData.last_machine_matched_event.adjusted_event_time ||
+                                timelineData.last_machine_matched_event.event_time,
+                            )}
+                          </p>
+                        )}
+                      </>
+                    ) : (
+                      <>
+                        <p className="font-medium text-slate-700">None confirmed yet</p>
+                        <p className="text-[11px]">Requires human verification</p>
+                      </>
+                    )}
                   </div>
                 )}
               </div>

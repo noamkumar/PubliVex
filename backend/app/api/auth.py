@@ -44,14 +44,20 @@ from app.schemas.auth import (
 from app.services.audit_service import record_audit_log
 from app.services.runtime import MobileRuntime, get_mobile_runtime
 
-DEMO_BANNER_TEXT = "DEMONSTRATION MODE - use only with consenting participants."
+DEMO_BANNER_TEXT = (
+    "DEMONSTRATION MODE - use only with consenting participants. "
+    "Review is optional here; names shown are machine matches."
+)
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 admin_router = APIRouter(prefix="/api/admin", tags=["admin-auth"])
 
 
 def _build_authorization_summary(db: Session, settings: Settings) -> AuthorizationMeSummary:
+    from app.services.analysis.settings_store import get_effective_review_policy  # noqa: PLC0415
+
     mode = "operational" if settings.is_operational else "demo"
+    review_policy = get_effective_review_policy(db, settings)
     now = utc_now()
     active_recs = list(
         db.scalars(
@@ -72,6 +78,7 @@ def _build_authorization_summary(db: Session, settings: Settings) -> Authorizati
     return AuthorizationMeSummary(
         deployment_mode=mode,
         demo_banner_text=DEMO_BANNER_TEXT if mode == "demo" else None,
+        review_policy=review_policy,
         active_facility_count=len(fac_ids),
         active_authorization_ref=first_ref,
         valid_until=earliest_until,
@@ -80,9 +87,12 @@ def _build_authorization_summary(db: Session, settings: Settings) -> Authorizati
 
 
 def _build_user_summary(db: Session, user: User, settings: Settings) -> UserSummary:
+    from app.services.analysis.settings_store import LiveOverlaySettingsManager  # noqa: PLC0415
+
     perms = sorted(get_user_permissions(db, user))
     scope = load_camera_scope(db, user)
     authz = _build_authorization_summary(db, settings)
+    overlay_cfg = LiveOverlaySettingsManager(settings).load_from_db(db).as_dict()
     return UserSummary(
         id=user.id,
         username=user.username,
@@ -92,6 +102,8 @@ def _build_user_summary(db: Session, user: User, settings: Settings) -> UserSumm
         camera_scope=CameraScopeSummary(**scope.as_summary()),
         must_change_password=bool(user.must_change_password),
         deployment_mode=authz.deployment_mode,
+        review_policy=authz.review_policy,
+        live_overlay=overlay_cfg,
         authorization=authz,
     )
 

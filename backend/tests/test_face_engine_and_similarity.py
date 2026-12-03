@@ -6,10 +6,8 @@ from pathlib import Path
 import time
 from typing import Any
 
-from cryptography.fernet import Fernet
 import numpy as np
 import pytest
-from sqlalchemy.orm import sessionmaker
 
 from ai_engine.face_matching.similarity import (
     IncompatibleEmbeddingError,
@@ -20,17 +18,6 @@ from ai_engine.face_matching.similarity import (
 from ai_engine.feature_extraction.color import rgb_to_bgr
 from ai_engine.feature_extraction.pipeline import QualityThresholds
 from ai_engine.worker import FaceEngineClient, FaceEngineConfig, FaceEngineError, FakeFaceEngine, _select_providers
-from app.config import Settings, validate_security_settings
-from app.database.base import Base
-from app.database.session import build_engine
-from app.models.camera import MediaObject
-from app.services.biometric_crypto import (
-    decrypt_biometric_bytes,
-    decrypt_embedding_vector,
-    encrypt_biometric_bytes,
-    encrypt_embedding_vector,
-)
-from app.services.person_service import check_biometric_storage_integrity
 
 
 # Module-level worker targets for Windows multiprocessing("spawn") tests
@@ -79,7 +66,10 @@ def _crash_once_or_always_worker(conn: Any, cfg: dict[str, Any]) -> None:
         pass
 
 
-def _make_base_settings(tmp_path: Path, **overrides: Any) -> Settings:
+def _make_base_settings(tmp_path: Path, **overrides: Any):
+    from cryptography.fernet import Fernet
+    from app.config import Settings
+
     key1 = Fernet.generate_key().decode("utf-8")
     key2 = Fernet.generate_key().decode("utf-8")
     params: dict[str, Any] = {
@@ -164,6 +154,15 @@ def test_cosine_similarity_and_compatibility_guards():
 
 
 def test_biometric_key_validation_and_roundtrip(tmp_path: Path):
+    from cryptography.fernet import Fernet
+    from app.config import validate_security_settings
+    from app.services.biometric_crypto import (
+        decrypt_biometric_bytes,
+        decrypt_embedding_vector,
+        encrypt_biometric_bytes,
+        encrypt_embedding_vector,
+    )
+
     # Missing key
     with pytest.raises(RuntimeError, match="BIOMETRIC_ENCRYPTION_KEY"):
         validate_security_settings(_make_base_settings(tmp_path, BIOMETRIC_ENCRYPTION_KEY=""))
@@ -184,6 +183,12 @@ def test_biometric_key_validation_and_roundtrip(tmp_path: Path):
         )
 
     # Roundtrip with separate keys
+    from sqlalchemy.orm import sessionmaker
+    from app.database.base import Base
+    from app.database.session import build_engine
+    from app.models.camera import MediaObject
+    from app.services.person_service import check_biometric_storage_integrity
+
     settings = _make_base_settings(tmp_path)
     validate_security_settings(settings)
 
@@ -322,6 +327,12 @@ def test_provider_selection_and_biometric_storage_integrity(tmp_path: Path, capl
     with pytest.raises(RuntimeError, match="CUDAExecutionProvider"):
         _select_providers("cuda", ["CPUExecutionProvider"])
 
+    from sqlalchemy.orm import sessionmaker
+    from app.database.base import Base
+    from app.database.session import build_engine
+    from app.models.camera import MediaObject
+    from app.services.person_service import check_biometric_storage_integrity
+
     settings = _make_base_settings(tmp_path)
     engine = build_engine(settings.DATABASE_URL)
     Base.metadata.create_all(bind=engine)
@@ -397,14 +408,17 @@ def test_onnxruntime_unavailable_and_health_when_model_absent(tmp_path: Path):
 
     # FastAPI app starts cleanly with empty model dir (state="not_loaded")
     from fastapi.testclient import TestClient
-    from app.database.session import get_db
+    from sqlalchemy import select
+    from sqlalchemy.orm import sessionmaker
+    from app.database.base import Base
+    from app.database.session import build_engine, get_db
     from app.main import create_app
     from app.models.biometric import FaceEmbedding, Person
     from app.models.camera import MediaObject
     from app.models.user import User
+    from app.services.biometric_crypto import encrypt_embedding_vector
     from app.services.seed_service import seed_initial_data
     from tests.conftest import auth_header
-    from sqlalchemy import select
 
     settings = _make_base_settings(tmp_path, SEED_ADMIN_PASSWORD="admin123", SEED_OPERATOR_PASSWORD="operator123")
     engine = build_engine(settings.DATABASE_URL)

@@ -233,6 +233,7 @@ async def start_processing(
     actor: User,
     settings: Settings,
     runtime: Any,
+    allow_waiting_for_mobile: bool = False,
 ) -> ProcessingSessionOut:
     cam = _load_camera_full_or_404(db, camera_id)
     assert_can_control_processing(db, cam, actor)
@@ -334,7 +335,9 @@ async def start_processing(
                 f"Mobile WebRTC streaming is unavailable on this server ({webrtc_err}).",
             )
         gw_info = runtime.gateway.get_session_info(cam.id)
-        if gw_info is None or gw_info.get("state") not in {"connected", "reconnecting"}:
+        if not allow_waiting_for_mobile and (
+            gw_info is None or gw_info.get("state") not in {"connected", "reconnecting"}
+        ):
             raise AppError(
                 409,
                 "MOBILE_STREAM_OFFLINE",
@@ -431,12 +434,22 @@ async def start_processing(
                 f"Maximum of {settings.MAX_CONCURRENT_PROCESSING} concurrent processing sessions reached.",
             )
 
+        initial_session_status = (
+            "waiting_for_source"
+            if (
+                cam.source_type == "MOBILE"
+                and cam.source_mode == "LIVE"
+                and allow_waiting_for_mobile
+                and (gw_info is None or gw_info.get("state") not in {"connected", "reconnecting"})
+            )
+            else "starting"
+        )
         row = ProcessingSession(
             id=session_id,
             camera_id=cam.id,
             source_type=cam.source_type,
             source_mode=cam.source_mode,
-            status="starting",
+            status=initial_session_status,
             sample_fps=sample_fps,
             max_frame_side=max_frame_side,
             playback_speed=playback_speed,
@@ -511,6 +524,7 @@ async def start_processing(
             port=port,
             username=username,
             password=password,
+            allow_waiting_for_mobile=allow_waiting_for_mobile,
         )
     except StreamManagerError as exc:
         if analysis_enabled and getattr(runtime, "analysis_scheduler", None) is not None:

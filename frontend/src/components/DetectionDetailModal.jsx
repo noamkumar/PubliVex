@@ -255,6 +255,13 @@ export function DetectionDetailModal({
                     </span>
                   )}
                   <StatusBadge status={detail.review_status} />
+                  <span className="text-[10px] font-medium text-slate-600">
+                    {detail.review_status === 'verified'
+                      ? 'Human-verified'
+                      : detail.review_status === 'rejected'
+                        ? 'Rejected by reviewer'
+                        : 'Machine match'}
+                  </span>
                 </div>
               </div>
 

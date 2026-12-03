@@ -670,6 +670,9 @@ class AnalysisScheduler:
                         "bbox_norm": bbox_norm,
                         "landmarks_norm": landmarks_norm,
                         "kind": "low_quality",
+                        "score": round(det_score, 4),
+                        "label": None,
+                        "person_ref": None,
                         "local_track_id": tr_info.local_track_id,
                     }
                 )
@@ -682,7 +685,10 @@ class AnalysisScheduler:
                     {
                         "bbox_norm": bbox_norm,
                         "landmarks_norm": landmarks_norm,
-                        "kind": "face",
+                        "kind": "no_match",
+                        "score": None,
+                        "label": None,
+                        "person_ref": None,
                         "local_track_id": tr_info.local_track_id,
                     }
                 )
@@ -704,7 +710,10 @@ class AnalysisScheduler:
                     {
                         "bbox_norm": bbox_norm,
                         "landmarks_norm": landmarks_norm,
-                        "kind": "face",
+                        "kind": "no_match",
+                        "score": None,
+                        "label": None,
+                        "person_ref": None,
                         "local_track_id": tr_info.local_track_id,
                     }
                 )
@@ -717,7 +726,12 @@ class AnalysisScheduler:
                     {
                         "bbox_norm": bbox_norm,
                         "landmarks_norm": landmarks_norm,
-                        "kind": "face",
+                        "kind": "no_match",
+                        "score": round(float(outcome.similarity_score), 4)
+                        if outcome.similarity_score is not None
+                        else None,
+                        "label": None,
+                        "person_ref": None,
                         "local_track_id": tr_info.local_track_id,
                     }
                 )
@@ -730,9 +744,10 @@ class AnalysisScheduler:
                     "bbox_norm": bbox_norm,
                     "landmarks_norm": landmarks_norm,
                     "kind": "candidate",
-                    "case_ref": outcome.best_case_ref,
-                    "score": round(outcome.similarity_score, 4),
+                    "score": round(float(outcome.similarity_score), 4),
                     "local_track_id": tr_info.local_track_id,
+                    "_candidate_display_name": outcome.best_display_name,
+                    "_candidate_person_ref": outcome.best_case_ref,
                 }
             )
 
@@ -796,15 +811,20 @@ class AnalysisScheduler:
         sess.e2e_latencies_ms.append(lag_ms)
 
         if self._on_analysis_result is not None:
+            frame_h, frame_w = pkt.frame_bgr.shape[:2]
             msg = {
                 "type": "analysis_result",
                 "camera_id": pkt.camera_id,
                 "session_id": pkt.session_id,
                 "seq": pkt.seq,
                 "frame_index": sess.frames_analyzed,
-                "faces": ws_faces,
+                "video_time_ms": round(float(pkt.video_pts_ms), 3) if pkt.video_pts_ms is not None else None,
+                "captured_at": to_utc_iso(pkt.captured_at) if pkt.timestamp_known else None,
                 "analyzed_at": to_utc_iso(done_utc),
                 "lag_ms": lag_ms,
+                "frame_width": int(frame_w),
+                "frame_height": int(frame_h),
+                "faces": ws_faces,
             }
             try:
                 cb_res = self._on_analysis_result(pkt.camera_id, msg)

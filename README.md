@@ -5,6 +5,22 @@ Public-safety monitoring console.
 
 ---
 
+## Quick Start Demo (One Command on Windows)
+
+To run PubliVex in demonstration mode with live synced video/phone overlays:
+
+```powershell
+.\deploy\demo.ps1
+# Or with local HTTPS/TLS for mobile phone cameras on LAN:
+.\deploy\demo.ps1 -Https
+# Dry-run preview without changes:
+.\deploy\demo.ps1 -WhatIf
+```
+
+See [docs/demo-walkthrough.md](docs/demo-walkthrough.md), [docs/demo-tips.md](docs/demo-tips.md), and [docs/responsible-use.md](docs/responsible-use.md).
+
+---
+
 ## Prerequisites (Windows)
 
 - **Python 3.11 or 3.12** (`py -3.11 --version`)

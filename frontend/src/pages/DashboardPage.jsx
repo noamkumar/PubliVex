@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useContext, useEffect, useMemo, useState } from 'react'
 import { Link } from 'react-router-dom'
 import {
   Activity,
@@ -11,6 +11,7 @@ import {
   Layers,
   RefreshCw,
   ShieldAlert,
+  Sparkles,
   Users,
 } from 'lucide-react'
 import {
@@ -28,12 +29,15 @@ import { DetectionDetailModal, EvidenceThumbnail } from '../components/Detection
 import { EmptyState } from '../components/EmptyState'
 import { ErrorState } from '../components/ErrorState'
 import { LoadingSpinner } from '../components/LoadingSpinner'
+import { QuickStartPanel } from '../components/QuickStartPanel'
 import { StatCard } from '../components/StatCard'
 import { StatusBadge } from '../components/StatusBadge'
+import { AuthContext } from '../context/authContextObject'
 import { useAsyncData } from '../hooks/useAsyncData'
 import { useAuthedFloorPlanImage } from '../hooks/useAuthedImage'
 import { useDetectionReviewModal } from '../hooks/useDetectionReviewModal'
 import { useNotifications } from '../hooks/useNotifications'
+import * as api from '../services/api'
 import { getDashboardSeries, getDashboardSummary } from '../services/api'
 import { formatDateTime } from '../utils/formatters'
 
@@ -85,10 +89,21 @@ function CompactPlanView({ plan }) {
 }
 
 export function DashboardPage() {
+  const authCtx = useContext(AuthContext)
+  const deploymentMode = authCtx?.deploymentMode || 'demo'
+  const userObj = authCtx?.user || null
+  const isUnrestrictedScope =
+    !userObj || userObj.role === 'admin' || !userObj.camera_scope || userObj.camera_scope === 'all'
+  const canOperateDemo =
+    deploymentMode === 'demo' &&
+    isUnrestrictedScope &&
+    (authCtx?.hasPermission ? authCtx.hasPermission('processing_control') : true)
+
   const [tzName, setTzName] = useState(() => defaultBrowserTz())
   const [seriesWindow, setSeriesWindow] = useState('24h') // 24h | 7d | 30d
   const [seriesGroup, setSeriesGroup] = useState('review_status') // review_status | camera
   const [selectedCompactPlanId, setSelectedCompactPlanId] = useState('')
+  const [inViewChips, setInViewChips] = useState([])
   const [wallCamIds, setWallCamIds] = useState(() => {
     try {
       const saved = JSON.parse(window.localStorage.getItem(WALL_STORAGE_KEY) || 'null')
@@ -117,7 +132,7 @@ export function DashboardPage() {
       bucket = 'day'
       fromIso = new Date(nowDt.getTime() - 29 * 86400_000).toISOString()
     }
-    const [summary, series] = await Promise.all([
+    const [summary, series, demoStatus] = await Promise.all([
       getDashboardSummary(tzName),
       getDashboardSeries({
         bucket,
@@ -125,11 +140,54 @@ export function DashboardPage() {
         tz: tzName,
         group: seriesGroup,
       }),
+      (async () => {
+        if (deploymentMode !== 'demo') return null
+        try {
+          return typeof api.getDemoStatus === 'function' ? await api.getDemoStatus().catch(() => null) : null
+        } catch {
+          return null
+        }
+      })(),
     ])
-    return { summary, series }
-  }, [tzName, seriesWindow, seriesGroup])
+    return { summary, series, demoStatus }
+  }, [tzName, seriesWindow, seriesGroup, deploymentMode])
 
   const { data, loading, error, reload } = useAsyncData(fetcher)
+
+  useEffect(() => {
+    const onSeen = (ev) => {
+      const detail = ev?.detail
+      if (!detail || !Array.isArray(detail.faces)) return
+      const nowMs = Date.now()
+      const nextEntries = detail.faces.map((f, idx) => ({
+        key: `${detail.camera_code}:${f.person_ref || f.case_ref || f.label || idx}`,
+        display: f.label || f.person_ref || f.case_ref || 'Candidate',
+        camera_code: detail.camera_code || '',
+        score: f.score ?? null,
+        expiresAt: nowMs + 3000,
+      }))
+      setInViewChips((prev) => {
+        const merged = new Map(prev.filter((item) => item.expiresAt > nowMs).map((item) => [item.key, item]))
+        for (const item of nextEntries) {
+          merged.set(item.key, item)
+        }
+        return Array.from(merged.values()).slice(0, 8)
+      })
+    }
+    window.addEventListener('publivex:live-candidates-seen', onSeen)
+    const pruneTimer = window.setInterval(() => {
+      const nowMs = Date.now()
+      setInViewChips((prev) => {
+        if (!prev.length) return prev
+        const kept = prev.filter((item) => item.expiresAt > nowMs)
+        return kept.length === prev.length ? prev : kept
+      })
+    }, 500)
+    return () => {
+      window.removeEventListener('publivex:live-candidates-seen', onSeen)
+      window.clearInterval(pruneTimer)
+    }
+  }, [])
 
   useEffect(() => {
     if (!latestAlerts.length && !liveDetections.length && !lastCameraStatusEvent) return undefined
@@ -146,20 +204,61 @@ export function DashboardPage() {
   )
 
   const summary = data?.summary || null
+  const demoStatus = data?.demoStatus || null
   const series = data?.series || null
   const kpis = summary?.kpis || {}
+  const reviewPolicy = summary?.review_policy || authCtx?.reviewPolicy || (deploymentMode === 'operational' ? 'required' : 'optional')
 
   const normalizedWallCameras = useMemo(() => {
-    return (summary?.camera_strip || []).map((c) => ({
-      ...c,
-      camera_id: c.camera_code,
-      location: { path: c.location_path },
-    }))
-  }, [summary])
+    const richByCode = new Map()
+    if (demoStatus?.quick_video_camera) {
+      richByCode.set(demoStatus.quick_video_camera.camera_id, demoStatus.quick_video_camera)
+    }
+    if (demoStatus?.quick_phone_camera) {
+      richByCode.set(demoStatus.quick_phone_camera.camera_id, demoStatus.quick_phone_camera)
+    }
+    const stripRows = summary?.camera_strip || []
+    const merged = stripRows.map((c) => {
+      const rich = richByCode.get(c.camera_code)
+      return {
+        ...(rich || {}),
+        ...c,
+        camera_id: c.camera_code,
+        source: rich?.source || c.source || null,
+        stream: rich?.stream || c.stream || null,
+        processing: rich?.processing || c.processing || null,
+        location: rich?.location || { path: c.location_path },
+      }
+    })
+    const seenCodes = new Set(merged.map((c) => c.camera_id))
+    for (const [code, rich] of richByCode.entries()) {
+      if (rich?.is_enabled && !seenCodes.has(code)) {
+        merged.unshift(rich)
+        seenCodes.add(code)
+      }
+    }
+    return merged
+  }, [summary, demoStatus])
 
   const enabledCameras = useMemo(
     () => normalizedWallCameras.filter((c) => c.is_enabled),
     [normalizedWallCameras],
+  )
+
+  const handleQuickSourceReady = useCallback(
+    (camCode) => {
+      if (!camCode) return
+      setWallCamIds((prev) => {
+        const next = [camCode, prev[1], prev[2], prev[3]]
+        try {
+          window.localStorage.setItem(WALL_STORAGE_KEY, JSON.stringify(next))
+        } catch {
+          // Ignore storage error
+        }
+        return next
+      })
+    },
+    [],
   )
 
   const effectiveWallIds = useMemo(() => {
@@ -284,9 +383,13 @@ export function DashboardPage() {
         <StatCard
           title="Pending Reviews"
           value={kpis.pending_reviews ?? 0}
-          subtitle={`${kpis.reviewed_today ?? 0} reviewed today (${kpis.total_detections ?? 0} total)`}
+          subtitle={
+            reviewPolicy === 'optional'
+              ? `Review optional in demo • ${kpis.reviewed_today ?? 0} reviewed (${kpis.total_detections ?? 0} total)`
+              : `${kpis.reviewed_today ?? 0} reviewed today (${kpis.total_detections ?? 0} total)`
+          }
           icon={CheckCircle2}
-          accent={(kpis.pending_reviews ?? 0) > 0 ? 'amber' : 'slate'}
+          accent={(kpis.pending_reviews ?? 0) > 0 && reviewPolicy !== 'optional' ? 'amber' : 'slate'}
         />
         <StatCard
           title="Open Alerts"
@@ -297,6 +400,39 @@ export function DashboardPage() {
         />
       </section>
 
+      {deploymentMode === 'demo' && (kpis.registered_faces ?? 0) === 0 && (
+        <section
+          data-testid="getting-started-card"
+          className="rounded-xl border border-indigo-200 bg-indigo-50/70 p-4 text-xs text-indigo-950 flex flex-wrap items-center justify-between gap-3"
+        >
+          <div className="space-y-1">
+            <p className="font-semibold text-sm flex items-center gap-1.5 text-indigo-950">
+              <Sparkles className="h-4 w-4 text-indigo-600" />
+              Getting started with PubliVex Demo
+            </p>
+            <p>
+              1. Register at least one face first · 2. Drop a local video clip or prepare a phone camera below · 3. Watch live machine-match boxes appear!
+            </p>
+          </div>
+          <Link
+            to="/register"
+            className="rounded-lg bg-indigo-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-indigo-700 shrink-0"
+          >
+            Register First Face
+          </Link>
+        </section>
+      )}
+
+      {deploymentMode === 'demo' && (
+        <QuickStartPanel
+          demoStatus={demoStatus}
+          enrolledCount={kpis.registered_faces ?? 0}
+          canOperate={canOperateDemo}
+          onQuickSourceReady={handleQuickSourceReady}
+          onRefreshDashboard={reload}
+        />
+      )}
+
       {/* Live Camera Wall (Reuses CameraPlayer, Never Auto-Starts Ingestion) */}
       <section className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -306,20 +442,36 @@ export function DashboardPage() {
               Processed frames, sampled. Select cameras to preview active feeds or monitor idle state; ingestion is never started automatically from the dashboard.
             </p>
           </div>
-          <Link to="/monitoring" className="text-xs font-semibold text-sky-700 hover:underline">
-            Full Monitoring Grid
-          </Link>
+          <div className="flex flex-wrap items-center gap-2">
+            {inViewChips.length > 0 && (
+              <div data-testid="in-view-now-strip" className="flex flex-wrap items-center gap-1.5">
+                <span className="text-[11px] font-semibold text-slate-500">In view now:</span>
+                {inViewChips.map((chip) => (
+                  <span
+                    key={chip.key}
+                    className="rounded-full border border-emerald-300 bg-emerald-50 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-900"
+                  >
+                    {chip.display} {chip.camera_code ? `(${chip.camera_code})` : ''}
+                  </span>
+                ))}
+              </div>
+            )}
+            <Link to="/monitoring" className="text-xs font-semibold text-sky-700 hover:underline">
+              Full Monitoring Grid
+            </Link>
+          </div>
         </div>
 
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
           {[0, 1, 2, 3].map((panelIdx) => (
             <CameraPlayer
               key={panelIdx}
-              panelIndex={panelIdx}
+              panelNumber={panelIdx + 1}
               enabledCameras={enabledCameras}
               selectedCameraId={effectiveWallIds[panelIdx]}
               onSelectCamera={(camCode) => handleSelectWallCamera(panelIdx, camCode)}
               onRefreshCameras={reload}
+              preferSyncedVideo={effectiveWallIds[panelIdx] === 'DEMO-VIDEO'}
             />
           ))}
         </div>

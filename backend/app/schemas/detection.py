@@ -12,6 +12,7 @@ class MatchingSettingsOut(BaseModel):
     probe_min_det_score: float
     probe_min_face_px: int
     dedup_window_seconds: float
+    review_policy: Literal["required", "optional"] = "optional"
     settings_version: int = 1
     updated_by: str | None = None
     updated_at: str | None = None
@@ -25,6 +26,35 @@ class MatchingSettingsUpdate(BaseModel):
     probe_min_det_score: float | None = Field(default=None, ge=0.30, le=0.95)
     probe_min_face_px: int | None = Field(default=None, ge=20, le=300)
     dedup_window_seconds: float | None = Field(default=None, ge=0.0, le=600.0)
+    review_policy: Literal["required", "optional"] | None = None
+
+
+class ReviewPolicyOut(BaseModel):
+    review_policy: Literal["required", "optional"]
+    deployment_mode: Literal["demo", "operational"]
+    locked: bool = False
+
+
+class ReviewPolicyUpdate(BaseModel):
+    review_policy: Literal["required", "optional"]
+
+
+class LiveOverlaySettingsOut(BaseModel):
+    show_names: bool
+    show_score: bool
+    show_no_match_label: bool
+    show_landmarks: bool
+    deployment_mode: Literal["demo", "operational"] = "demo"
+    updated_by: str | None = None
+    updated_at: str | None = None
+    warning: str = "Displaying person names on a shared screen exposes personal data; ensure authorized viewers only."
+
+
+class LiveOverlaySettingsUpdate(BaseModel):
+    show_names: bool | None = None
+    show_score: bool | None = None
+    show_no_match_label: bool | None = None
+    show_landmarks: bool | None = None
 
 
 class MatchingCalibrationOut(BaseModel):

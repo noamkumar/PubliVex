@@ -23,7 +23,7 @@ from app.models.processing import ProcessingSession
 from app.models.retention import Alert
 from app.models.user import User
 from app.services import alert_service, floorplan_service, timeline_service
-from app.services.analysis.settings_store import MATCHING_CALIBRATION_KEY
+from app.services.analysis.settings_store import MATCHING_CALIBRATION_KEY, get_effective_review_policy
 from app.services.facility_service import build_location_path
 from app.services.processing_service import ACTIVE_PROCESSING_STATUSES
 from app.services.timezone_utils import (
@@ -623,6 +623,7 @@ def get_dashboard_summary_sync(
         "today_local": day_label,
         "generated_at": to_utc_iso(ref_now),
         "generated_at_local": format_local_display(ref_now, zi, tz_clean),
+        "review_policy": get_effective_review_policy(db, settings),
         "calibration": calibration,
         "kpis": {
             "registered_faces": registered_faces,
@@ -929,6 +930,7 @@ def get_tracking_map_sync(
                     "note": pl_obj.note,
                     "has_first_sighting": False,
                     "has_last_confirmed_sighting": False,
+                    "has_last_machine_matched_event": False,
                     "visits": [],
                 }
             mk = cam_markers[cam_id]
@@ -937,6 +939,11 @@ def get_tracking_map_sync(
                 mk["has_first_sighting"] = True
             if visit_entry["is_last_confirmed_sighting"]:
                 mk["has_last_confirmed_sighting"] = True
+            if (
+                timeline.last_machine_matched_event is not None
+                and timeline.last_machine_matched_event.id in visit_entry["event_ids"]
+            ):
+                mk["has_last_machine_matched_event"] = True
             plan_visit_counts[fp_obj.id] = plan_visit_counts.get(fp_obj.id, 0) + 1
             plan_sighting_counts[fp_obj.id] = plan_sighting_counts.get(fp_obj.id, 0) + int(visit.sighting_count_sum)
         elif eval_info["status"] == "stale":
@@ -981,6 +988,15 @@ def get_tracking_map_sync(
         "policy": status_filter,
         "legend": SIGHTING_MAP_LEGEND,
         "disclaimer": timeline.disclaimer,
+        "review_policy": timeline.review_policy,
+        "first_sighting": timeline.first_sighting.model_dump() if timeline.first_sighting else None,
+        "last_confirmed_sighting": (
+            timeline.last_confirmed_sighting.model_dump() if timeline.last_confirmed_sighting else None
+        ),
+        "last_machine_matched_event": (
+            timeline.last_machine_matched_event.model_dump() if timeline.last_machine_matched_event else None
+        ),
+        "last_confirmed_caption": timeline.last_confirmed_caption,
         "plans": plans_out,
         "unplaced_cameras": list(unplaced_by_cam.values()),
         "stale_placements": list(stale_by_cam.values()),
@@ -1076,6 +1092,12 @@ def build_report_header_block(
     cams = list(db.scalars(cam_stmt).all())
     cal = get_calibration_status_info(db)
     mode = settings.deployment_mode_normalized if settings is not None else "demo"
+    review_policy = get_effective_review_policy(db, settings) if settings is not None else "required"
+    review_policy_note = (
+        "Human review is optional in demo mode; unverified records are machine matches only."
+        if review_policy == "optional"
+        else "Human verification required."
+    )
     auth_refs: list[dict[str, Any]] = []
     from sqlalchemy import inspect as sa_inspect
 
@@ -1087,6 +1109,8 @@ def build_report_header_block(
     return {
         "report_type": report_type,
         "policy": policy,
+        "review_policy": review_policy,
+        "review_policy_note": review_policy_note,
         "filters": filters_meta,
         "timezone": tz_name,
         "generated_by": actor.username,
@@ -1098,7 +1122,9 @@ def build_report_header_block(
         "camera_scope_notice": CAMERA_SCOPE_NOTICE if not eff_scope.is_all else None,
         "deployment_mode": mode,
         "mode_banner": (
-            "DEMONSTRATION MODE - use only with consenting participants." if mode == "demo" else None
+            "DEMONSTRATION MODE - use only with consenting participants. Review is optional here; names shown are machine matches."
+            if mode == "demo"
+            else None
         ),
         "authorization_references": auth_refs,
         "truncated": bool(truncated),
@@ -1290,6 +1316,37 @@ def build_person_report_sync(
                 "person": person_header,
                 "first_sighting": first_info,
                 "last_confirmed_sighting": last_conf_info,
+                "last_machine_matched_event": (
+                    {
+                        "detection_ref": f"DET-{tl.last_machine_matched_event.id:06d}",
+                        "camera_code": tl.last_machine_matched_event.camera_code_snapshot,
+                        "camera_name": tl.last_machine_matched_event.camera_name_snapshot,
+                        "location_path": tl.last_machine_matched_event.location_path_snapshot,
+                        "event_time_utc": to_utc_iso(
+                            ensure_utc(
+                                datetime.fromisoformat(
+                                    (tl.last_machine_matched_event.adjusted_event_time or tl.last_machine_matched_event.event_time).replace("Z", "+00:00")
+                                )
+                            )
+                        )
+                        if (tl.last_machine_matched_event.adjusted_event_time or tl.last_machine_matched_event.event_time)
+                        else None,
+                        "event_time_local": format_local_display(
+                            ensure_utc(
+                                datetime.fromisoformat(
+                                    (tl.last_machine_matched_event.adjusted_event_time or tl.last_machine_matched_event.event_time).replace("Z", "+00:00")
+                                )
+                            ),
+                            zi,
+                            tz_clean,
+                        )
+                        if (tl.last_machine_matched_event.adjusted_event_time or tl.last_machine_matched_event.event_time)
+                        else None,
+                    }
+                    if tl.last_machine_matched_event is not None
+                    else None
+                ),
+                "last_confirmed_caption": tl.last_confirmed_caption,
                 "newer_unreviewed_candidate": newer_unreviewed,
                 "counts": {
                     "total": ev_cnt,
@@ -1757,6 +1814,8 @@ def build_first_last_report_sync(
 
         ver_dets = [d for d in placed_dets if d.review_status == "verified"]
         last_conf = max(ver_dets, key=lambda d: (str(d.adjusted_event_time or d.event_time), d.id)) if ver_dets else None
+        non_rej_placed = [d for d in placed_dets if d.review_status != "rejected"]
+        last_mach = max(non_rej_placed, key=lambda d: (str(d.adjusted_event_time or d.event_time), d.id)) if non_rej_placed else None
 
         last_conf_raw = (last_conf.adjusted_event_time or last_conf.event_time) if last_conf else None
         pen_dets = [d for d in placed_dets if d.review_status == "pending"]
@@ -1800,6 +1859,8 @@ def build_first_last_report_sync(
             "status": p.status,
             "first_sighting": _fmt_milestone(first_det),
             "last_confirmed_sighting": _fmt_milestone(last_conf),
+            "last_machine_matched_event": _fmt_milestone(last_mach),
+            "last_confirmed_caption": tl.last_confirmed_caption,
             "newer_unreviewed_candidate": newer_unreviewed,
             "total": len(all_dets),
             "verified": v_cnt,

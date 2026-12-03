@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import mimetypes
 import re
 import threading
 import uuid
@@ -1075,3 +1076,43 @@ def commit_uploaded_media(
         raise
     db.expire_all()
     return get_camera(db, camera.id, current_user=actor, gateway=gateway, stream_manager=stream_manager)
+
+
+def resolve_recorded_video_file(
+    db: Session,
+    *,
+    camera_id: int,
+    settings: Settings,
+    store: MediaStore | None = None,
+) -> tuple[Path, str, int]:
+    """Resolve and verify an active uploaded recorded video file for streaming/playback."""
+    camera = _load_camera_or_404(db, camera_id)
+    if camera.source_mode != "RECORDED":
+        raise AppError(
+            409,
+            "INVALID_CAMERA_MODE",
+            "Video playback is only available for RECORDED cameras.",
+        )
+    vs = camera.video_source
+    mo = vs.upload_media if vs else None
+    if mo is None or not mo.is_active or mo.delete_state != "active":
+        raise AppError(404, "MEDIA_NOT_FOUND", "No active uploaded video file is attached to this camera.")
+
+    eff_store = store or build_media_store(settings)
+    try:
+        full_path = eff_store.resolve_path("video", mo.storage_key)
+    except InvalidStorageKeyError as exc:
+        raise AppError(404, "MEDIA_NOT_FOUND", "Video media file not found.") from exc
+    if not full_path.is_file():
+        raise AppError(404, "MEDIA_NOT_FOUND", "Video media file is missing from storage.")
+
+    ext = full_path.suffix.lower()
+    ext_mime = {
+        ".mp4": "video/mp4",
+        ".mov": "video/quicktime",
+        ".avi": "video/x-msvideo",
+        ".mkv": "video/x-matroska",
+    }.get(ext)
+    guessed, _ = mimetypes.guess_type(full_path.name)
+    mime = ext_mime or mo.mime_type or guessed or "video/mp4"
+    return full_path, mime, int(full_path.stat().st_size)

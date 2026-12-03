@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
+import copy
 from dataclasses import dataclass
 import logging
 import secrets
@@ -32,6 +34,7 @@ class _FrameSubscriber:
     wake_event: asyncio.Event
     sender_task: asyncio.Task[Any] | None = None
     auth_session_id: str | None = None
+    can_view_biometric: bool = False
 
 
 class FramePreviewHub:
@@ -44,13 +47,60 @@ class FramePreviewHub:
         queue_maxsize: int = 2,
         ctrl_queue_maxsize: int = 64,
         clock: Callable[[], float] = time.monotonic,
+        overlay_config_getter: Callable[[], dict[str, bool]] | None = None,
     ) -> None:
         self.ticket_ttl_seconds = ticket_ttl_seconds
         self.queue_maxsize = queue_maxsize
         self.ctrl_queue_maxsize = ctrl_queue_maxsize
         self._clock = clock
+        self._overlay_config_getter = overlay_config_getter
         self._tickets: dict[str, FrameTicketRecord] = {}
         self._subscribers: dict[int, dict[str, _FrameSubscriber]] = {}
+        self._recorded_overlays: dict[int, tuple[str | None, deque[dict[str, Any]]]] = {}
+
+    def clear_camera_overlays(self, camera_id: int) -> None:
+        self._recorded_overlays.pop(int(camera_id), None)
+
+    def get_recorded_overlays(
+        self,
+        camera_id: int,
+        *,
+        can_view_biometric: bool,
+        session_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        entry = self._recorded_overlays.get(int(camera_id))
+        if entry is None:
+            return []
+        stored_sess_id, buf = entry
+        if session_id and stored_sess_id and session_id != stored_sess_id:
+            return []
+        overlay_cfg = self._get_overlay_config()
+        return [
+            self._personalize_analysis_payload(
+                item,
+                can_view_biometric=can_view_biometric,
+                overlay_cfg=overlay_cfg,
+            )
+            for item in buf
+        ]
+
+    def attach_overlay_config_getter(self, getter: Callable[[], dict[str, bool]]) -> None:
+        self._overlay_config_getter = getter
+
+    def _get_overlay_config(self) -> dict[str, bool]:
+        if self._overlay_config_getter is not None:
+            try:
+                cfg = self._overlay_config_getter()
+                if isinstance(cfg, dict):
+                    return cfg
+            except Exception:
+                pass
+        return {
+            "show_names": False,
+            "show_score": True,
+            "show_no_match_label": False,
+            "show_landmarks": False,
+        }
 
     def issue_ticket(
         self,
@@ -143,6 +193,7 @@ class FramePreviewHub:
         *,
         user_id: int,
         auth_session_id: str | None = None,
+        can_view_biometric: bool = False,
     ) -> _FrameSubscriber:
         cam_id = int(camera_id)
         sub_id = secrets.token_hex(8)
@@ -155,6 +206,7 @@ class FramePreviewHub:
             ctrl_queue=asyncio.Queue(maxsize=self.ctrl_queue_maxsize),
             wake_event=asyncio.Event(),
             auth_session_id=auth_session_id,
+            can_view_biometric=bool(can_view_biometric),
         )
         sub.sender_task = asyncio.create_task(self._writer_loop(sub))
         self._subscribers.setdefault(cam_id, {})[sub_id] = sub
@@ -242,11 +294,87 @@ class FramePreviewHub:
             except asyncio.QueueFull:
                 pass
 
+    @staticmethod
+    def _personalize_analysis_payload(
+        payload: dict[str, Any],
+        *,
+        can_view_biometric: bool,
+        overlay_cfg: dict[str, bool],
+    ) -> dict[str, Any]:
+        show_names = bool(overlay_cfg.get("show_names", False))
+        show_landmarks = bool(overlay_cfg.get("show_landmarks", False))
+        allow_identity = bool(can_view_biometric)
+        allow_name_label = allow_identity and show_names
+
+        faces_out: list[dict[str, Any]] = []
+        for raw_face in payload.get("faces") or []:
+            if not isinstance(raw_face, dict):
+                continue
+            kind = str(raw_face.get("kind") or "no_match")
+            face_item: dict[str, Any] = {
+                "bbox_norm": raw_face.get("bbox_norm"),
+                "kind": kind,
+                "label": None,
+                "person_ref": None,
+                "score": raw_face.get("score"),
+                "local_track_id": raw_face.get("local_track_id"),
+            }
+            if kind == "candidate" and allow_identity:
+                if allow_name_label:
+                    face_item["label"] = raw_face.get("_candidate_display_name") or raw_face.get("label")
+                ref = raw_face.get("_candidate_person_ref") or raw_face.get("person_ref") or raw_face.get("case_ref")
+                face_item["person_ref"] = ref
+                face_item["case_ref"] = ref
+            if show_landmarks:
+                lms = raw_face.get("landmarks_norm") or raw_face.get("landmarks")
+                face_item["landmarks"] = lms
+                face_item["landmarks_norm"] = lms
+            faces_out.append(face_item)
+
+        out = {
+            k: v
+            for k, v in payload.items()
+            if k != "faces"
+        }
+        out["faces"] = faces_out
+        return out
+
     async def broadcast_analysis_result(self, camera_id: int, payload: dict[str, Any]) -> None:
-        """Broadcast Phase 6 frame overlay metadata (analysis_result) to /ws/frames subscribers."""
-        await self.broadcast_status(camera_id, payload)
+        """Broadcast Phase 10B per-client personalized analysis_result overlays to /ws/frames subscribers."""
+        cam_id = int(camera_id)
+        if payload.get("video_time_ms") is not None:
+            sess_id = str(payload.get("session_id") or "") or None
+            existing = self._recorded_overlays.get(cam_id)
+            if existing is None or (sess_id is not None and existing[0] != sess_id):
+                buf: deque[dict[str, Any]] = deque(maxlen=800)
+                self._recorded_overlays[cam_id] = (sess_id, buf)
+            else:
+                buf = existing[1]
+            buf.append(copy.deepcopy(payload))
+
+        cam_subs = self._subscribers.get(cam_id)
+        if not cam_subs:
+            return
+        overlay_cfg = self._get_overlay_config()
+        for sub in list(cam_subs.values()):
+            personalized = self._personalize_analysis_payload(
+                payload,
+                can_view_biometric=sub.can_view_biometric,
+                overlay_cfg=overlay_cfg,
+            )
+            if sub.ctrl_queue.full():
+                try:
+                    sub.ctrl_queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    pass
+            try:
+                sub.ctrl_queue.put_nowait(personalized)
+                sub.wake_event.set()
+            except asyncio.QueueFull:
+                pass
 
     async def close_all(self) -> None:
+        self._recorded_overlays.clear()
         for cam_id in list(self._subscribers.keys()):
             subs = self._subscribers.pop(cam_id, {})
             for sub in subs.values():

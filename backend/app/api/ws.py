@@ -8,7 +8,7 @@ from fastapi import APIRouter, Depends, WebSocket, WebSocketDisconnect
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.auth.access import CameraScope, get_camera_scope, load_camera_scope
+from app.auth.access import CameraScope, get_camera_scope, get_user_permissions, load_camera_scope
 from app.auth.security import (
     get_current_auth,
     is_session_active_sync,
@@ -46,20 +46,21 @@ def _user_and_scope_sync(
     *,
     user_id: int,
     auth_session_id: str | None,
-) -> tuple[bool, frozenset[int] | None]:
+) -> tuple[bool, frozenset[int] | None, bool]:
     if not is_session_active_sync(
         runtime.session_factory,
         session_jti=auth_session_id,
         user_id=user_id,
         settings=runtime.settings,
     ):
-        return False, None
+        return False, None, False
     with runtime.session_factory() as db:
         usr = db.scalar(select(User).where(User.id == user_id))
         if usr is None or not usr.is_active:
-            return False, None
+            return False, None, False
         scope = load_camera_scope(db, usr)
-        return True, None if scope.is_all else scope.allowed_camera_ids
+        perms = get_user_permissions(db, usr)
+        return True, None if scope.is_all else scope.allowed_camera_ids, ("biometric_view" in perms)
 
 
 def _mobile_snapshot_sync(
@@ -203,7 +204,7 @@ async def websocket_status(websocket: WebSocket) -> None:
         await websocket.close(code=1008)
         return
 
-    ok, allowed_ids = await asyncio.to_thread(
+    ok, allowed_ids, _ = await asyncio.to_thread(
         _user_and_scope_sync,
         runtime,
         user_id=record.user_id,
@@ -268,7 +269,7 @@ async def websocket_frames(websocket: WebSocket, camera_id: int) -> None:
         await websocket.close(code=1008)
         return
 
-    ok, allowed_ids = await asyncio.to_thread(
+    ok, allowed_ids, can_view_biometric = await asyncio.to_thread(
         _user_and_scope_sync,
         runtime,
         user_id=record.user_id,
@@ -288,6 +289,7 @@ async def websocket_frames(websocket: WebSocket, camera_id: int) -> None:
         websocket,
         user_id=record.user_id,
         auth_session_id=record.auth_session_id,
+        can_view_biometric=can_view_biometric,
     )
     try:
         proc_sum = dict(runtime.stream_manager.get_camera_processing_summary(camera_id))
@@ -351,7 +353,7 @@ async def websocket_mobile_control(websocket: WebSocket, session_id: str) -> Non
         await websocket.close(code=1008)
         return
 
-    ok, allowed_ids = await asyncio.to_thread(
+    ok, allowed_ids, _ = await asyncio.to_thread(
         _user_and_scope_sync,
         runtime,
         user_id=record.user_id,
@@ -457,7 +459,7 @@ async def websocket_notifications(websocket: WebSocket) -> None:
         await websocket.close(code=1008)
         return
 
-    ok, allowed_ids = await asyncio.to_thread(
+    ok, allowed_ids, _ = await asyncio.to_thread(
         _user_and_scope_sync,
         runtime,
         user_id=record.user_id,

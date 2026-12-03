@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useContext, useEffect, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import {
   Activity,
@@ -10,23 +10,32 @@ import {
   Pause,
   Play,
   Radio,
+  RotateCcw,
   Smartphone,
   Square,
   Upload,
   VideoOff,
   X,
 } from 'lucide-react'
+import { FaceOverlay } from './FaceOverlay'
 import { FaceOverlayFrame } from './FaceOverlayFrame'
 import { StatusBadge } from './StatusBadge'
+import { AuthContext } from '../context/authContextObject'
 import { useAuthedEvidenceImage } from '../hooks/useAuthedImage'
 import { useFramePreview } from '../hooks/useFramePreview'
 import { useToast } from '../hooks/useToast'
-import { getRealDetections, startCameraProcessing, stopCameraProcessing } from '../services/api'
+import * as api from '../services/api'
+import {
+  getRealDetections,
+  startCameraProcessing,
+  stopCameraProcessing,
+} from '../services/api'
 import { MonitorViewerSession } from '../services/monitorStream'
 import { formatCameraLocation, formatRelativeTime } from '../utils/formatters'
+import { computeLiveOverlayOpacity, createSyncPlaybackController, subscribeVideoFrameTick } from '../utils/syncPlayback'
 import { validateLocalVideoFile } from '../utils/validators'
 
-function EvidenceCandidateChip({ item }) {
+function EvidenceCandidateChip({ item, reviewPolicy = 'required' }) {
   const { src } = useAuthedEvidenceImage(item.id, item.sighting_count)
   return (
     <Link
@@ -47,7 +56,8 @@ function EvidenceCandidateChip({ item }) {
       <div className="min-w-0 leading-tight">
         <p className="font-mono font-bold text-slate-900 truncate">{item.case_ref_snapshot}</p>
         <p className="text-amber-950 font-medium whitespace-nowrap">
-          Candidate - needs review • sim {Number(item.similarity_score || 0).toFixed(2)}
+          {reviewPolicy === 'optional' ? 'Machine match' : 'Candidate - needs review'} • sim{' '}
+          {Number(item.similarity_score || 0).toFixed(2)}
         </p>
       </div>
     </Link>
@@ -64,13 +74,33 @@ export function CameraPlayer({
   onClearLocalFile,
   onRefreshCameras = null,
   webrtcUnavailable = false,
+  preferSyncedVideo = false,
+  liveOverlayOverride = null,
 }) {
+  const authCtx = useContext(AuthContext)
+  const liveOverlay = liveOverlayOverride || authCtx?.liveOverlay || {
+    show_names: true,
+    show_score: true,
+    show_no_match_label: true,
+    show_landmarks: false,
+  }
+  const reviewPolicy = authCtx?.reviewPolicy || 'optional'
+
   const { addToast } = useToast()
   const containerRef = useRef(null)
   const videoRef = useRef(null)
+  const recordedVideoRef = useRef(null)
   const liveVideoRef = useRef(null)
   const fileInputRef = useRef(null)
   const viewerSessionRef = useRef(null)
+  const syncControllerRef = useRef(null)
+  if (syncControllerRef.current === null) {
+    syncControllerRef.current = createSyncPlaybackController()
+  }
+  const userPausedSyncRef = useRef(false)
+  const syncHeldPausedRef = useRef(false)
+  const updateSyncTickRef = useRef(null)
+  const prevSyncResetRef = useRef({ mediaKey: '', sessionId: '' })
 
   const selectedCamera = enabledCameras.find((c) => c.camera_id === selectedCameraId) || null
   const selectedCamDbId = selectedCamera?.id || null
@@ -81,21 +111,235 @@ export function CameraPlayer({
   const activeSessionId = selectedCamera?.stream?.session_id || null
   const serverProc = selectedCamera?.processing || null
   const serverProcState = serverProc?.state || 'idle'
+  const isRecordedServerVideo = Boolean(
+    selectedCamera &&
+      selectedCamera.source_mode === 'RECORDED' &&
+      selectedCamera.source?.media &&
+      (preferSyncedVideo || selectedCamera.camera_id === 'DEMO-VIDEO'),
+  )
   const isProcessingActive = Boolean(
     selectedCamera &&
       !isMobileLive &&
       ['starting', 'running', 'reconnecting', 'waiting_for_source'].includes(serverProcState),
   )
+  const isMobileWsActive = Boolean(
+    selectedCamera &&
+      isMobileLive &&
+      ['starting', 'running', 'reconnecting', 'waiting_for_source'].includes(serverProcState),
+  )
   const isAnalysisEnabled = Boolean(serverProc?.analysis?.enabled)
 
-  const preview = useFramePreview(selectedCamDbId, isProcessingActive, { analysisEnabled: isAnalysisEnabled })
+  const [syncedVideoState, setSyncedVideoState] = useState({ camKey: '', url: '', loading: false, error: '' })
+  const [codecFallbackKey, setCodecFallbackKey] = useState('')
+  const [recordedMediaDims, setRecordedMediaDims] = useState({ width: 0, height: 0 })
+  const [liveMediaDims, setLiveMediaDims] = useState({ width: 0, height: 0 })
+  const [syncOverlayState, setSyncOverlayState] = useState({ key: '', value: null })
+  const [syncStatusState, setSyncStatusState] = useState({ key: '', text: '' })
+  const [syncUserPausedKey, setSyncUserPausedKey] = useState('')
+  const [phoneFadeState, setPhoneFadeState] = useState({ atMs: 0, tickMs: 0 })
+
+  const handleWsAnalysisResult = useCallback(
+    (msg) => {
+      if (isRecordedServerVideo && typeof msg?.video_time_ms === 'number') {
+        syncControllerRef.current.pushAnalysisFrame(msg)
+        updateSyncTickRef.current?.()
+      }
+    },
+    [isRecordedServerVideo],
+  )
+
+  const preview = useFramePreview(selectedCamDbId, isProcessingActive || isMobileWsActive, {
+    analysisEnabled: isAnalysisEnabled,
+    onAnalysisResult: handleWsAnalysisResult,
+  })
   const liveProc = preview.processing || serverProc
-  const liveAnalysis = liveProc?.analysis || serverProc?.analysis || null
+  const liveAnalysis = liveProc?.analysis || preview.analysis || serverProc?.analysis || null
   const candidateCounter = Number(liveAnalysis?.counters?.candidates_created ?? 0)
   const liveCandidateCount = preview.recentCandidates.length
 
   const [procBusy, setProcBusy] = useState(false)
   const [recentState, setRecentState] = useState({ camId: null, items: [] })
+
+  const activeSyncedKey = isRecordedServerVideo
+    ? `${selectedCamDbId}:${selectedCamera.source.media.original_filename || ''}:${selectedCamera.source.media.size_bytes || 0}`
+    : ''
+  const liveSessionId = liveProc?.session_id || serverProc?.session_id || ''
+  const syncedSessionKey = activeSyncedKey
+  const syncedCodecFallback = Boolean(syncedSessionKey && codecFallbackKey === syncedSessionKey)
+  const syncOverlay = syncedSessionKey && syncOverlayState.key === syncedSessionKey ? syncOverlayState.value : null
+  const syncPausedForUser = Boolean(syncedSessionKey && syncUserPausedKey === syncedSessionKey)
+
+  const effSyncState = liveProc?.state || serverProcState
+  const effSyncAnState = liveAnalysis?.state || ''
+  const isSyncAnalysisFailed = effSyncState === 'failed' || effSyncAnState === 'error' || effSyncAnState === 'disabled'
+  const syncStatusBanner = isSyncAnalysisFailed
+    ? 'Analysis unavailable; playing video without overlays.'
+    : syncedSessionKey && syncStatusState.key === syncedSessionKey
+      ? syncStatusState.text
+      : ''
+
+  useEffect(() => {
+    const prev = prevSyncResetRef.current
+    const mediaChanged = prev.mediaKey !== activeSyncedKey
+    const newNonEmptySession = Boolean(liveSessionId && prev.sessionId && prev.sessionId !== liveSessionId)
+    if (mediaChanged || newNonEmptySession) {
+      syncControllerRef.current.reset()
+      syncHeldPausedRef.current = false
+      userPausedSyncRef.current = false
+    }
+    prevSyncResetRef.current = {
+      mediaKey: activeSyncedKey,
+      sessionId: liveSessionId || (mediaChanged ? '' : prev.sessionId),
+    }
+  }, [activeSyncedKey, liveSessionId])
+
+  useEffect(() => {
+    if (effSyncState === 'completed' || effSyncState === 'completed_with_errors' || (!isProcessingActive && effSyncState === 'idle')) {
+      syncControllerRef.current.setAnalysisCompleted(true)
+      updateSyncTickRef.current?.()
+    } else if (isSyncAnalysisFailed) {
+      syncControllerRef.current.setAnalysisFailed(true)
+      updateSyncTickRef.current?.()
+    }
+  }, [effSyncState, isSyncAnalysisFailed, isProcessingActive])
+
+  useEffect(() => {
+    if (!isRecordedServerVideo || !selectedCamDbId || !activeSyncedKey) {
+      return undefined
+    }
+    let cancelled = false
+    let localObjUrl = ''
+    let fetchVideoFn = null
+    try {
+      fetchVideoFn = typeof api.fetchRecordedCameraVideoBlobUrl === 'function' ? api.fetchRecordedCameraVideoBlobUrl : null
+    } catch {
+      fetchVideoFn = null
+    }
+    if (!fetchVideoFn) return undefined
+    fetchVideoFn(selectedCamDbId)
+      .then((url) => {
+        if (cancelled) {
+          URL.revokeObjectURL(url)
+          return
+        }
+        localObjUrl = url
+        setSyncedVideoState({ camKey: activeSyncedKey, url, loading: false, error: '' })
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setSyncedVideoState({
+            camKey: activeSyncedKey,
+            url: '',
+            loading: false,
+            error: err?.message || 'Unable to load recorded video.',
+          })
+        }
+      })
+    return () => {
+      cancelled = true
+      if (localObjUrl) {
+        URL.revokeObjectURL(localObjUrl)
+      }
+    }
+  }, [isRecordedServerVideo, selectedCamDbId, activeSyncedKey])
+
+  useEffect(() => {
+    if (!isRecordedServerVideo || !selectedCamDbId) return undefined
+    let cancelled = false
+    const sessId = liveSessionId || null
+    let fetchOvFn = null
+    try {
+      fetchOvFn = typeof api.getRecordedCameraOverlays === 'function' ? api.getRecordedCameraOverlays : null
+    } catch {
+      fetchOvFn = null
+    }
+    if (!fetchOvFn) return undefined
+    fetchOvFn(selectedCamDbId, sessId)
+      .then((res) => {
+        if (!cancelled && Array.isArray(res?.frames) && res.frames.length > 0) {
+          syncControllerRef.current.loadHistory(res.frames)
+          if (effSyncState === 'completed' || effSyncState === 'completed_with_errors' || effSyncState === 'idle') {
+            syncControllerRef.current.setAnalysisCompleted(true)
+          }
+          updateSyncTickRef.current?.()
+        }
+      })
+      .catch(() => {})
+    return () => {
+      cancelled = true
+    }
+  }, [isRecordedServerVideo, selectedCamDbId, activeSyncedKey, liveSessionId, effSyncState])
+
+  const useSyncedPlaybackView =
+    isRecordedServerVideo && !syncedCodecFallback && syncedVideoState.camKey === activeSyncedKey && Boolean(syncedVideoState.url)
+
+  useEffect(() => {
+    const vid = recordedVideoRef.current
+    if (!useSyncedPlaybackView || !vid) {
+      updateSyncTickRef.current = null
+      return undefined
+    }
+    const ctrl = syncControllerRef.current
+    const curKey = syncedSessionKey
+    const updateTick = () => {
+      const tMs = (vid.currentTime || 0) * 1000
+      const ov = ctrl.getOverlayForVideoTime(tMs)
+      setSyncOverlayState({ key: curKey, value: ov })
+      const evalRes = ctrl.evaluatePlaybackSync({
+        currentTimeSeconds: vid.currentTime || 0,
+        currentlyHeldPaused: syncHeldPausedRef.current,
+      })
+      if (evalRes.shouldPauseForBuffer) {
+        syncHeldPausedRef.current = true
+        setSyncStatusState({ key: curKey, text: evalRes.statusText || 'Analysing...' })
+        if (!vid.paused && typeof vid.pause === 'function') {
+          try {
+            vid.pause()
+          } catch {
+            // Ignore jsdom pause
+          }
+        }
+      } else {
+        if (syncHeldPausedRef.current) {
+          syncHeldPausedRef.current = false
+          setSyncStatusState({ key: curKey, text: '' })
+          if (!userPausedSyncRef.current && !vid.ended && typeof vid.play === 'function') {
+            try {
+              const p = vid.play()
+              if (p && typeof p.catch === 'function') p.catch(() => {})
+            } catch {
+              // Ignore autoplay block
+            }
+          }
+        } else if (evalRes.statusText === '') {
+          setSyncStatusState((prev) => (prev.key === curKey && prev.text === 'Analysing...' ? { key: curKey, text: '' } : prev))
+        }
+      }
+    }
+    updateSyncTickRef.current = updateTick
+    updateTick()
+    const unsub = subscribeVideoFrameTick(vid, updateTick)
+    const onSeeked = () => updateTick()
+    vid.addEventListener('seeked', onSeeked)
+    return () => {
+      updateSyncTickRef.current = null
+      unsub()
+      vid.removeEventListener('seeked', onSeeked)
+    }
+  }, [useSyncedPlaybackView, syncedSessionKey])
+
+  useEffect(() => {
+    const targetAtMs = preview.latestAnalysisAtMs
+    if (!isMobileLive || !targetAtMs) return undefined
+    const timer = window.setInterval(() => {
+      const now = Date.now()
+      setPhoneFadeState({ atMs: targetAtMs, tickMs: now })
+      if (computeLiveOverlayOpacity(targetAtMs, now) <= 0) {
+        window.clearInterval(timer)
+      }
+    }, 100)
+    return () => window.clearInterval(timer)
+  }, [isMobileLive, preview.latestAnalysisAtMs])
 
   useEffect(() => {
     if (!selectedCamDbId || !isAnalysisEnabled) {
@@ -292,6 +536,76 @@ export function CameraPlayer({
   const displayFrame = isAnalysisEnabled ? preview.matchedFrame?.frame || null : preview.latestFrame
   const displayAnalysis = isAnalysisEnabled ? preview.matchedFrame?.analysis || null : null
 
+  useEffect(() => {
+    const activeOverlayFaces =
+      useSyncedPlaybackView && syncOverlay?.faces
+        ? syncOverlay.faces
+        : isMobileLive && preview.latestAnalysis?.faces
+          ? preview.latestAnalysis.faces
+          : displayAnalysis?.faces
+    if (!selectedCamera || !Array.isArray(activeOverlayFaces) || activeOverlayFaces.length === 0) {
+      return
+    }
+    const candidates = activeOverlayFaces.filter((f) => f && f.kind === 'candidate')
+    if (candidates.length > 0 && typeof window !== 'undefined') {
+      window.dispatchEvent(
+        new CustomEvent('publivex:live-candidates-seen', {
+          detail: {
+            camera_code: selectedCamera.camera_id,
+            faces: candidates,
+            seenAtMs: Date.now(),
+          },
+        }),
+      )
+    }
+  }, [selectedCamera, useSyncedPlaybackView, isMobileLive, syncOverlay, preview.latestAnalysis, displayAnalysis])
+
+  const effectivePhoneFadeNowMs =
+    phoneFadeState.atMs === preview.latestAnalysisAtMs && phoneFadeState.tickMs > 0
+      ? phoneFadeState.tickMs
+      : preview.latestAnalysisAtMs
+
+  const phoneOverlayOpacity =
+    isMobileLive && preview.latestAnalysis
+      ? computeLiveOverlayOpacity(preview.latestAnalysisAtMs, effectivePhoneFadeNowMs)
+      : 0
+
+  const handleSyncedReplay = () => {
+    const vid = recordedVideoRef.current
+    if (!vid) return
+    userPausedSyncRef.current = false
+    syncHeldPausedRef.current = false
+    setSyncUserPausedKey('')
+    setSyncStatusState((prev) => (prev.key === syncedSessionKey ? { key: syncedSessionKey, text: '' } : prev))
+    if (selectedCamDbId && syncControllerRef.current.getStats().frameCount === 0) {
+      try {
+        if (typeof api.getRecordedCameraOverlays === 'function') {
+          api.getRecordedCameraOverlays(selectedCamDbId, liveSessionId || null)
+            .then((res) => {
+              if (Array.isArray(res?.frames) && res.frames.length > 0) {
+                syncControllerRef.current.loadHistory(res.frames)
+                syncControllerRef.current.setAnalysisCompleted(true)
+                updateSyncTickRef.current?.()
+              }
+            })
+            .catch(() => {})
+        }
+      } catch {
+        // Ignore
+      }
+    }
+    vid.currentTime = 0
+    if (typeof vid.play === 'function') {
+      try {
+        const p = vid.play()
+        if (p && typeof p.catch === 'function') p.catch(() => {})
+      } catch {
+        // Ignore
+      }
+    }
+    updateSyncTickRef.current?.()
+  }
+
   return (
     <section
       ref={containerRef}
@@ -463,10 +777,32 @@ export function CameraPlayer({
               playsInline
               muted
               autoPlay
+              onLoadedMetadata={(e) => {
+                setLiveMediaDims({
+                  width: e.currentTarget.videoWidth || 0,
+                  height: e.currentTarget.videoHeight || 0,
+                })
+              }}
               className={`h-full w-full object-contain bg-black ${
                 serverStreamState === 'connected' || serverStreamState === 'reconnecting' ? 'block' : 'hidden'
               }`}
             />
+            {(serverStreamState === 'connected' || serverStreamState === 'reconnecting') &&
+              preview.latestAnalysis &&
+              phoneOverlayOpacity > 0 && (
+                <FaceOverlay
+                  faces={preview.latestAnalysis.faces || []}
+                  mediaWidth={liveMediaDims.width || preview.latestAnalysis.frame_width || 0}
+                  mediaHeight={liveMediaDims.height || preview.latestAnalysis.frame_height || 0}
+                  showNames={liveOverlay.show_names}
+                  showScore={liveOverlay.show_score}
+                  showNoMatchLabel={liveOverlay.show_no_match_label}
+                  showLandmarks={liveOverlay.show_landmarks}
+                  opacity={phoneOverlayOpacity}
+                  showDisclaimer={false}
+                  dataTestId={`phone-face-overlay-${panelNumber}`}
+                />
+              )}
             {serverStreamState !== 'connected' && serverStreamState !== 'reconnecting' && (
               <div className="flex flex-col items-center gap-2 px-4 text-slate-400">
                 <Smartphone className="h-8 w-8 text-slate-500" />
@@ -482,13 +818,15 @@ export function CameraPlayer({
                 ) : (
                   <>
                     <p className="text-sm font-medium text-slate-200">
-                      {serverStreamState === 'connecting'
-                        ? `${selectedCamera.camera_id} connecting...`
-                        : `${selectedCamera.camera_id} offline`}
+                      {serverProcState === 'waiting_for_source'
+                        ? `${selectedCamera.camera_id} waiting for phone camera...`
+                        : serverStreamState === 'connecting'
+                          ? `${selectedCamera.camera_id} connecting...`
+                          : `${selectedCamera.camera_id} offline`}
                     </p>
                     <p className="text-xs text-slate-400">
-                      {serverStreamState === 'connecting'
-                        ? 'Waiting for phone camera frames to reach the server.'
+                      {serverProcState === 'waiting_for_source' || serverStreamState === 'connecting'
+                        ? 'Open the QR/phone link and tap Start Streaming to publish live video.'
                         : 'Waiting for an assigned operator to start streaming from Mobile Camera.'}
                     </p>
                   </>
@@ -517,7 +855,50 @@ export function CameraPlayer({
                   {selectedCamera.stream.width && selectedCamera.stream.height
                     ? ` • ${selectedCamera.stream.width}x${selectedCamera.stream.height}`
                     : ''}
+                  {preview.latestAnalysis?.lag_ms != null ? ` • Lag: ${preview.latestAnalysis.lag_ms} ms` : ''}
                 </span>
+              </div>
+            )}
+          </>
+        ) : useSyncedPlaybackView ? (
+          <>
+            <video
+              ref={recordedVideoRef}
+              src={syncedVideoState.url}
+              playsInline
+              muted
+              autoPlay
+              controls
+              onLoadedMetadata={(e) => {
+                setRecordedMediaDims({
+                  width: e.currentTarget.videoWidth || 0,
+                  height: e.currentTarget.videoHeight || 0,
+                })
+              }}
+              onError={() => {
+                setCodecFallbackKey(syncedSessionKey)
+              }}
+              className="h-full w-full object-contain bg-black"
+            />
+            <FaceOverlay
+              faces={syncOverlay?.faces || []}
+              mediaWidth={recordedMediaDims.width || syncOverlay?.frame_width || 0}
+              mediaHeight={recordedMediaDims.height || syncOverlay?.frame_height || 0}
+              showNames={liveOverlay.show_names}
+              showScore={liveOverlay.show_score}
+              showNoMatchLabel={liveOverlay.show_no_match_label}
+              showLandmarks={liveOverlay.show_landmarks}
+              opacity={1}
+              showDisclaimer={false}
+              dataTestId={`synced-face-overlay-${panelNumber}`}
+            />
+            {syncStatusBanner && (
+              <div
+                data-testid={`sync-status-banner-${panelNumber}`}
+                className="pointer-events-none absolute top-2 left-1/2 -translate-x-1/2 rounded-full bg-slate-900/90 border border-sky-400/50 px-3 py-1 text-xs font-semibold text-sky-100 flex items-center gap-1.5"
+              >
+                <Loader2 className="h-3 w-3 animate-spin" />
+                <span>{syncStatusBanner}</span>
               </div>
             )}
           </>
@@ -529,7 +910,14 @@ export function CameraPlayer({
                 analysis={displayAnalysis}
                 greyed={serverProcState === 'reconnecting' || serverProcState === 'waiting_for_source'}
                 alt={`Ingested frame ${displayFrame.seq} from ${selectedCamera.camera_id}`}
+                liveOverlay={liveOverlay}
+                showDisclaimer={false}
               />
+              {syncedCodecFallback && (
+                <div className="absolute top-2 right-2 rounded bg-amber-950/90 border border-amber-400/50 px-2.5 py-1 text-[10px] font-medium text-amber-100">
+                  Video codec not supported by browser; showing sampled frames
+                </div>
+              )}
               {(serverProcState === 'reconnecting' || serverProcState === 'waiting_for_source') && (
                 <div className="absolute inset-x-0 top-2 mx-auto w-fit rounded bg-amber-950/90 px-3 py-1 text-xs font-semibold text-amber-200 flex items-center gap-1.5">
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -661,7 +1049,7 @@ export function CameraPlayer({
           ) : (
             <div className="flex items-center gap-2">
               {recentDetections.map((det) => (
-                <EvidenceCandidateChip key={det.id} item={det} />
+                <EvidenceCandidateChip key={det.id} item={det} reviewPolicy={reviewPolicy} />
               ))}
             </div>
           )}
@@ -669,9 +1057,67 @@ export function CameraPlayer({
         </>
       )}
 
+      {(liveOverlay.show_names &&
+        ((syncOverlay?.faces || []).some((f) => f?.kind === 'candidate' && f.label) ||
+          (displayAnalysis?.faces || []).some((f) => f?.kind === 'candidate' && f.label) ||
+          (preview.latestAnalysis?.faces || []).some((f) => f?.kind === 'candidate' && f.label))) && (
+        <div
+          data-testid={`player-names-disclaimer-${panelNumber}`}
+          className="border-t border-amber-200 bg-amber-50 px-3.5 py-1 text-[11px] font-medium text-amber-950"
+        >
+          Names are machine matches from enrolled faces, not human-verified. Matching has not been validated (demo).
+        </div>
+      )}
+
       {/* Transport Controls */}
       <div className="bg-slate-50 px-3.5 py-2 border-t border-slate-200 flex items-center justify-between gap-2">
-        {isMobileLive ? (
+        {useSyncedPlaybackView ? (
+          <div className="flex flex-wrap items-center gap-2 text-xs text-slate-700 font-medium">
+            <button
+              type="button"
+              onClick={() => {
+                const vid = recordedVideoRef.current
+                if (!vid) return
+                if (vid.paused) {
+                  userPausedSyncRef.current = false
+                  setSyncUserPausedKey('')
+                  vid.play?.().catch?.(() => {})
+                } else {
+                  userPausedSyncRef.current = true
+                  setSyncUserPausedKey(syncedSessionKey)
+                  vid.pause?.()
+                }
+              }}
+              className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100"
+            >
+              {syncPausedForUser ? <Play className="h-3.5 w-3.5" /> : <Pause className="h-3.5 w-3.5" />}
+              {syncPausedForUser ? 'Play' : 'Pause'}
+            </button>
+            <button
+              type="button"
+              onClick={handleSyncedReplay}
+              className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100"
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+              Replay
+            </button>
+            {isProcessingActive && (
+              <button
+                type="button"
+                disabled={procBusy}
+                onClick={handleStopIngest}
+                aria-label={`Stop processing panel ${panelNumber}`}
+                className="inline-flex items-center gap-1 rounded-md border border-red-300 bg-red-50 px-2.5 py-1 text-xs font-semibold text-red-800 hover:bg-red-100 disabled:opacity-50"
+              >
+                {procBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Square className="h-3.5 w-3.5" />}
+                Stop Processing
+              </button>
+            )}
+            <span className="text-[11px] font-mono text-slate-600">
+              Sampled: {liveProc?.frames_sampled ?? 0} • Analysed: {liveAnalysis?.counters?.frames_analyzed ?? 0}
+            </span>
+          </div>
+        ) : isMobileLive ? (
           <div className="text-xs text-slate-600 font-medium">
             {selectedCamera.stream?.session_id
               ? `Live session (${selectedCamera.stream.viewer_count || 0} viewer${

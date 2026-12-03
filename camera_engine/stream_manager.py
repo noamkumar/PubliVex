@@ -456,6 +456,7 @@ class StreamManager:
         port: int | None = None,
         username: str | None = None,
         password: str | None = None,
+        allow_waiting_for_mobile: bool = False,
     ) -> dict[str, Any]:
         async with self._lock_for(camera_id):
             if camera_id in self._sessions:
@@ -494,12 +495,15 @@ class StreamManager:
                         http_status=503,
                     )
                 gw_info = self.mobile_gateway.get_session_info(camera_id)
-                if gw_info is None or gw_info.get("state") not in {"connected", "reconnecting"}:
+                gw_active = gw_info is not None and gw_info.get("state") in {"connected", "reconnecting"}
+                if not gw_active and not allow_waiting_for_mobile:
                     raise StreamManagerError(
                         "MOBILE_STREAM_OFFLINE",
                         "Cannot start processing: mobile camera is not actively streaming frames.",
                         http_status=409,
                     )
+                if not gw_active:
+                    sess.state = "waiting_for_source"
 
                 async def _on_mobile_status(msg: dict[str, Any]) -> None:
                     await self._handle_session_control_msg(sess, msg)

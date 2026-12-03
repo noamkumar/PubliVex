@@ -13,6 +13,7 @@ from app.config import Settings
 from app.database.backend import (
     begin_write as immediate_transaction,
     casefold_search as unicode_casefold_contains,
+    write_with_retry,
 )
 from app.database.base import to_utc_iso, utc_now
 from app.errors import AppError
@@ -357,16 +358,25 @@ def get_decrypted_detection_evidence_sync(
     except (FileNotFoundError, InvalidStorageKeyError, MediaStorageError) as exc:
         raise AppError(404, "MEDIA_MISSING", "Encrypted evidence file is missing from storage.") from exc
 
+    det_id = int(row.id)
+    media_id = int(row.media.id)
+    camera_id = int(row.camera_id)
+    actor_id = int(actor.id)
     plaintext = decrypt_biometric_bytes(enc_bytes, settings)
-    record_audit_log(
-        db,
-        user_id=actor.id,
-        action="detection_evidence_viewed",
-        entity_type="detection",
-        entity_id=row.id,
-        details={"media_id": row.media.id, "camera_id": row.camera_id},
-    )
-    db.commit()
+    if db.in_transaction():
+        db.commit()
+
+    def _audit_ev_tx(session: Session) -> None:
+        record_audit_log(
+            session,
+            user_id=actor_id,
+            action="detection_evidence_viewed",
+            entity_type="detection",
+            entity_id=det_id,
+            details={"media_id": media_id, "camera_id": camera_id},
+        )
+
+    write_with_retry(db, _audit_ev_tx, immediate=True)
     return plaintext
 
 

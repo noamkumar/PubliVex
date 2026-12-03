@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useContext, useEffect, useMemo, useState } from 'react'
+import { AuthContext } from '../context/authContextObject'
 import {
   AlertTriangle,
   Check,
@@ -17,6 +18,7 @@ import { useAsyncData } from '../hooks/useAsyncData'
 import { useDetectionReviewModal } from '../hooks/useDetectionReviewModal'
 import { useNotifications } from '../hooks/useNotifications'
 import { useToast } from '../hooks/useToast'
+import * as api from '../services/api'
 import {
   acknowledgeAlert,
   getAlerts,
@@ -138,6 +140,26 @@ export function AlertsPage() {
     }
   }
 
+  const authCtx = useContext(AuthContext)
+  const userRole = authCtx?.role || 'operator'
+  const reviewPolicy = authCtx?.reviewPolicy || 'optional'
+  const [ackAllBusy, setAckAllBusy] = useState(false)
+
+  const handleAcknowledgeAll = async () => {
+    setAckAllBusy(true)
+    try {
+      const ackFn = typeof api.acknowledgeAllAlerts === 'function' ? api.acknowledgeAllAlerts : null
+      if (!ackFn) return
+      const res = await ackFn({ alertType: activeTab !== 'all' ? activeTab : 'all' })
+      addToast(`Marked ${res?.acknowledged_count ?? 0} alert(s) as seen.`, 'success')
+      await Promise.all([reload(), refreshSummary()])
+    } catch (err) {
+      addToast(err?.message || 'Failed to mark alerts as seen.', 'error')
+    } finally {
+      setAckAllBusy(false)
+    }
+  }
+
   const summary = data?.summary || {}
   const items = data?.alertsRes?.items || []
   const total = Number(data?.alertsRes?.total || 0)
@@ -160,14 +182,28 @@ export function AlertsPage() {
             Alert notifications contain generic metadata only; open individual candidate records to inspect crops.
           </p>
         </div>
-        <button
-          type="button"
-          onClick={reload}
-          className="inline-flex items-center gap-1 rounded-md border border-amber-300 bg-white px-2.5 py-1 text-xs font-semibold text-amber-950 hover:bg-amber-100"
-        >
-          <RefreshCw className="h-3.5 w-3.5" />
-          Refresh
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          {(userRole === 'admin' || userRole === 'operator') && (summary.open_total ?? 0) > 0 && (
+            <button
+              type="button"
+              disabled={ackAllBusy}
+              onClick={handleAcknowledgeAll}
+              data-testid="alerts-ack-all-btn"
+              className="inline-flex items-center gap-1 rounded-md border border-sky-300 bg-sky-50 px-2.5 py-1 text-xs font-semibold text-sky-900 hover:bg-sky-100 disabled:opacity-50"
+            >
+              <Check className="h-3.5 w-3.5" />
+              {ackAllBusy ? 'Marking seen...' : 'Mark all as seen'}
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={reload}
+            className="inline-flex items-center gap-1 rounded-md border border-amber-300 bg-white px-2.5 py-1 text-xs font-semibold text-amber-950 hover:bg-amber-100"
+          >
+            <RefreshCw className="h-3.5 w-3.5" />
+            Refresh
+          </button>
+        </div>
       </div>
 
       {/* Summary Strip */}
@@ -369,11 +405,15 @@ export function AlertsPage() {
                         <span
                           data-testid={`alert-unacked-age-${al.id}`}
                           className={`inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-semibold ${
-                            isWarnAge ? 'bg-red-100 text-red-900' : 'bg-slate-100 text-slate-700'
+                            isWarnAge && reviewPolicy !== 'optional'
+                              ? 'bg-red-100 text-red-900'
+                              : 'bg-slate-100 text-slate-700'
                           }`}
                         >
                           <Clock className="h-3 w-3" />
-                          Unacknowledged for {ageMins} min
+                          {reviewPolicy === 'optional'
+                            ? `Unacknowledged for ${ageMins} min (optional in demo)`
+                            : `Unacknowledged for ${ageMins} min`}
                         </span>
                       )}
                       {moreCount > 0 && (
