@@ -11,7 +11,7 @@ import threading
 from typing import Any
 from xml.sax.saxutils import escape as xml_escape
 
-from PIL import Image as PILImage
+from PIL import Image as PILImage, ImageDraw as PILImageDraw, ImageFont as PILImageFont
 from reportlab.lib import colors
 from reportlab.lib.enums import TA_LEFT
 from reportlab.lib.pagesizes import A4, landscape
@@ -38,7 +38,7 @@ from app.errors import AppError
 from app.models.biometric import Person
 from app.models.camera import Camera, MediaObject
 from app.models.detection import Detection
-from app.models.floor_plan import ReportExport
+from app.models.report import ReportExport
 from app.models.user import User
 from app.services import analytics_service
 from app.services.audit_service import record_audit_log
@@ -289,7 +289,9 @@ def _format_person_csv_rows_for_section(
     sec: dict[str, Any],
     *,
     include_names: bool,
+    review_policy: str = "required",
 ) -> list[list[Any]]:
+    review_off = review_policy == "off"
     rows: list[list[Any]] = []
     person = sec["person"]
     case_ref = person["case_ref"]
@@ -298,14 +300,22 @@ def _format_person_csv_rows_for_section(
 
     first_s = sec.get("first_sighting")
     last_c = sec.get("last_confirmed_sighting")
+    last_m = sec.get("last_machine_matched_event")
+    last_eff = last_m if review_off else last_c
     newer_u = sec.get("newer_unreviewed_candidate")
-    summary_parts = [f"total={counts['total']} verified={counts['verified']} pending={counts['pending']} rejected={counts['rejected']}"]
+    if review_off:
+        summary_parts = [f"total={counts['total']}"]
+    else:
+        summary_parts = [f"total={counts['total']} verified={counts['verified']} pending={counts['pending']} rejected={counts['rejected']}"]
     if first_s:
         summary_parts.append(f"first={first_s['camera_code']}@{first_s['event_time_local']}")
-    if last_c:
-        summary_parts.append(f"last_confirmed={last_c['camera_code']}@{last_c['event_time_local']}")
-    if newer_u:
-        summary_parts.append(f"newer_unreviewed={newer_u['camera_code']}@{newer_u['event_time_local']}")
+    if review_off and last_m:
+        summary_parts.append(f"last_detected={last_m['camera_code']}@{last_m['event_time_local']}")
+    elif not review_off:
+        if last_c:
+            summary_parts.append(f"last_confirmed={last_c['camera_code']}@{last_c['event_time_local']}")
+        if newer_u:
+            summary_parts.append(f"newer_unreviewed={newer_u['camera_code']}@{newer_u['event_time_local']}")
 
     base_summary = [case_ref]
     if include_names:
@@ -319,17 +329,15 @@ def _format_person_csv_rows_for_section(
         "",
         first_s["event_time_utc"] if first_s else "",
         first_s["event_time_local"] if first_s else "",
-        last_c["event_time_utc"] if last_c else "",
-        last_c["event_time_local"] if last_c else "",
+        last_eff["event_time_utc"] if last_eff else "",
+        last_eff["event_time_local"] if last_eff else "",
         "",
         0,
         counts["total"],
-        counts["verified"],
-        counts["pending"],
-        counts["rejected"],
-        "",
-        "; ".join(summary_parts),
     ])
+    if not review_off:
+        base_summary.extend([counts["verified"], counts["pending"], counts["rejected"]])
+    base_summary.extend(["", "; ".join(summary_parts), ""])
     rows.append(base_summary)
 
     for v in sec.get("visits") or []:
@@ -350,11 +358,13 @@ def _format_person_csv_rows_for_section(
             v["time_basis"],
             v["clock_offset_seconds"],
             v["event_count"],
-            v["verified_count"],
-            v["pending_count"],
-            v["rejected_count"],
+        ])
+        if not review_off:
+            row.extend([v["verified_count"], v["pending_count"], v["rejected_count"]])
+        row.extend([
             f"{float(v['best_similarity_score']):.4f}",
             ", ".join(v.get("flags") or []),
+            v.get("source_label") or "",
         ])
         rows.append(row)
 
@@ -376,12 +386,10 @@ def _format_person_csv_rows_for_section(
             "",
             "",
             "",
-            "",
-            "",
-            "",
-            "",
-            g["note"],
         ])
+        if not review_off:
+            row.extend(["", "", ""])
+        row.extend(["", g["note"], ""])
         rows.append(row)
 
     for u in sec.get("unplaced_events") or []:
@@ -402,17 +410,24 @@ def _format_person_csv_rows_for_section(
             u["timestamp_source"],
             "",
             1,
-            1 if u["review_status"] == "verified" else 0,
-            1 if u["review_status"] == "pending" else 0,
-            1 if u["review_status"] == "rejected" else 0,
+        ])
+        if not review_off:
+            row.extend([
+                1 if u["review_status"] == "verified" else 0,
+                1 if u["review_status"] == "pending" else 0,
+                1 if u["review_status"] == "rejected" else 0,
+            ])
+        row.extend([
             f"{float(u['similarity_score']):.4f}",
             u["detection_ref"],
+            u.get("source_label") or "",
         ])
         rows.append(row)
     return rows
 
 
-def _csv_columns_for_type(report_type: str, *, include_names: bool) -> list[str]:
+def _csv_columns_for_type(report_type: str, *, include_names: bool, review_policy: str = "required") -> list[str]:
+    review_off = review_policy == "off"
     if report_type == "person":
         cols = ["case_ref"]
         if include_names:
@@ -431,25 +446,29 @@ def _csv_columns_for_type(report_type: str, *, include_names: bool) -> list[str]
             "time_basis",
             "clock_offset_seconds",
             "event_count",
-            "verified_count",
-            "pending_count",
-            "rejected_count",
+        ])
+        if not review_off:
+            cols.extend(["verified_count", "pending_count", "rejected_count"])
+        cols.extend([
             "best_similarity_score",
             "flags_and_notes",
+            "source_label",
         ])
         return cols
     if report_type == "camera":
-        return [
+        cols = [
             "camera_code",
             "camera_name",
             "facility_name",
             "location_path",
             "source_type",
             "source_mode",
+            "source_label",
             "total_events",
-            "verified_count",
-            "pending_count",
-            "rejected_count",
+        ]
+        if not review_off:
+            cols.extend(["verified_count", "pending_count", "rejected_count"])
+        cols.extend([
             "distinct_persons",
             "first_event_utc",
             "first_event_local",
@@ -462,18 +481,14 @@ def _csv_columns_for_type(report_type: str, *, include_names: bool) -> list[str]
             "low_coverage_sessions",
             "offline_alerts_count",
             "flags",
-        ]
+        ])
+        return cols
     if report_type == "date":
-        return [
-            "local_date",
-            "total_events",
-            "verified_count",
-            "pending_count",
-            "rejected_count",
-            "distinct_persons",
-            "active_cameras",
-            "note",
-        ]
+        cols = ["local_date", "total_events"]
+        if not review_off:
+            cols.extend(["verified_count", "pending_count", "rejected_count"])
+        cols.extend(["distinct_persons", "active_cameras", "note"])
+        return cols
     cols = ["case_ref"]
     if include_names:
         cols.append("display_name")
@@ -484,17 +499,20 @@ def _csv_columns_for_type(report_type: str, *, include_names: bool) -> list[str]
         "first_location",
         "first_time_utc",
         "first_time_local",
-        "last_confirmed_camera",
-        "last_confirmed_location",
-        "last_confirmed_time_utc",
-        "last_confirmed_time_local",
-        "newer_unreviewed_camera",
-        "newer_unreviewed_time_utc",
-        "total_events",
-        "verified_count",
-        "pending_count",
-        "rejected_count",
+        ("last_detected_camera" if review_off else "last_confirmed_camera"),
+        ("last_detected_location" if review_off else "last_confirmed_location"),
+        ("last_detected_time_utc" if review_off else "last_confirmed_time_utc"),
+        ("last_detected_time_local" if review_off else "last_confirmed_time_local"),
+    ])
+    if not review_off:
+        cols.extend(["newer_unreviewed_camera", "newer_unreviewed_time_utc"])
+    cols.append("total_events")
+    if not review_off:
+        cols.extend(["verified_count", "pending_count", "rejected_count"])
+    cols.extend([
         "time_unknown_count",
+        "first_source_label",
+        ("last_detected_source_label" if review_off else "last_confirmed_source_label"),
     ])
     return cols
 
@@ -755,10 +773,15 @@ def stream_csv_export(
             hasher.update(data)
             return data
 
-        cols = _csv_columns_for_type(report_type, include_names=include_names)
-
         # Open a read session ONLY for data extraction, close BEFORE writing audit/export row
         with session_factory() as read_db:
+            from app.services.analysis.settings_store import get_effective_review_policy  # noqa: PLC0415
+
+            csv_review_policy = get_effective_review_policy(read_db, settings)
+            csv_review_off = csv_review_policy == "off"
+            cols = _csv_columns_for_type(
+                report_type, include_names=include_names, review_policy=csv_review_policy
+            )
             if report_type in ("camera", "date"):
                 if report_type == "camera":
                     rep = analytics_service.build_camera_report_sync(
@@ -787,36 +810,33 @@ def stream_csv_export(
                     batch: list[str] = []
                     for r in all_rows_raw[:max_rows]:
                         cov = r["coverage"]
-                        batch.append(
-                            _format_csv_line(
-                                [
-                                    r["camera_code"],
-                                    r["camera_name"],
-                                    r["facility_name"],
-                                    r["location_path"],
-                                    r["source_type"],
-                                    r["source_mode"],
-                                    r["total"],
-                                    r["verified"],
-                                    r["pending"],
-                                    r["rejected"],
-                                    r["distinct_persons"],
-                                    r["first_event_utc"] or "",
-                                    r["first_event_local"] or "",
-                                    r["last_event_utc"] or "",
-                                    r["last_event_local"] or "",
-                                    cov["processed_seconds"],
-                                    cov["frames_sampled"],
-                                    cov["frames_analyzed"],
-                                    cov["ratio"],
-                                    cov["low_coverage_sessions"],
-                                    cov["offline_alerts_count"],
-                                    ", ".join(r.get("flags") or []),
-                                ],
-                                s_buf,
-                                csv_writer,
-                            )
-                        )
+                        cam_csv_row: list[Any] = [
+                            r["camera_code"],
+                            r["camera_name"],
+                            r["facility_name"],
+                            r["location_path"],
+                            r["source_type"],
+                            r["source_mode"],
+                            r.get("source_label") or "",
+                            r["total"],
+                        ]
+                        if not csv_review_off:
+                            cam_csv_row.extend([r["verified"], r["pending"], r["rejected"]])
+                        cam_csv_row.extend([
+                            r["distinct_persons"],
+                            r["first_event_utc"] or "",
+                            r["first_event_local"] or "",
+                            r["last_event_utc"] or "",
+                            r["last_event_local"] or "",
+                            cov["processed_seconds"],
+                            cov["frames_sampled"],
+                            cov["frames_analyzed"],
+                            cov["ratio"],
+                            cov["low_coverage_sessions"],
+                            cov["offline_alerts_count"],
+                            ", ".join(r.get("flags") or []),
+                        ])
+                        batch.append(_format_csv_line(cam_csv_row, s_buf, csv_writer))
                         emitted_rows += 1
                         if len(batch) >= 200:
                             yield _emit_text("".join(batch))
@@ -860,22 +880,11 @@ def stream_csv_export(
 
                     batch = []
                     for r in combined[:max_rows]:
-                        batch.append(
-                            _format_csv_line(
-                                [
-                                    r["date"],
-                                    r["total"],
-                                    r["verified"],
-                                    r["pending"],
-                                    r["rejected"],
-                                    r["distinct_persons"],
-                                    r["active_cameras"],
-                                    r.get("note", ""),
-                                ],
-                                s_buf,
-                                csv_writer,
-                            )
-                        )
+                        date_csv_row: list[Any] = [r["date"], r["total"]]
+                        if not csv_review_off:
+                            date_csv_row.extend([r["verified"], r["pending"], r["rejected"]])
+                        date_csv_row.extend([r["distinct_persons"], r["active_cameras"], r.get("note", "")])
+                        batch.append(_format_csv_line(date_csv_row, s_buf, csv_writer))
                         emitted_rows += 1
                         if len(batch) >= 200:
                             yield _emit_text("".join(batch))
@@ -919,7 +928,7 @@ def stream_csv_export(
                             was_truncated = True
                             break
                         fs = item.get("first_sighting")
-                        lc = item.get("last_confirmed_sighting")
+                        lc = item.get("last_machine_matched_event") if csv_review_off else item.get("last_confirmed_sighting")
                         nu = item.get("newer_unreviewed_candidate")
                         row_vals: list[Any] = [item["case_ref"]]
                         if include_names:
@@ -935,13 +944,19 @@ def stream_csv_export(
                             lc["location_path"] if lc else "",
                             lc["event_time_utc"] if lc else "",
                             lc["event_time_local"] if lc else "",
-                            nu["camera_code"] if nu else "",
-                            nu["event_time_utc"] if nu else "",
-                            item["total"],
-                            item["verified"],
-                            item["pending"],
-                            item["rejected"],
+                        ])
+                        if not csv_review_off:
+                            row_vals.extend([
+                                nu["camera_code"] if nu else "",
+                                nu["event_time_utc"] if nu else "",
+                            ])
+                        row_vals.append(item["total"])
+                        if not csv_review_off:
+                            row_vals.extend([item["verified"], item["pending"], item["rejected"]])
+                        row_vals.extend([
                             item["time_unknown_count"],
+                            fs.get("source_label") or "" if fs else "",
+                            lc.get("source_label") or "" if lc else "",
                         ])
                         batch.append(_format_csv_line(row_vals, s_buf, csv_writer))
                         emitted_rows += 1
@@ -980,7 +995,9 @@ def stream_csv_export(
                     for sec in rep["sections"]:
                         if not person_ids and not sec["visits"] and not sec["unplaced_events"]:
                             continue
-                        for row_vals in _format_person_csv_rows_for_section(sec, include_names=include_names):
+                        for row_vals in _format_person_csv_rows_for_section(
+                            sec, include_names=include_names, review_policy=csv_review_policy
+                        ):
                             if emitted_rows >= max_rows:
                                 was_truncated = True
                                 break
@@ -1021,6 +1038,98 @@ def stream_csv_export(
     return _iter_bytes(), headers
 
 
+def _load_pil_annotation_font(font_dir: Path, text: str, size: int) -> Any:
+    filename = "NotoSans-Bold.ttf"
+    for ch in text:
+        cp = ord(ch)
+        if 0x0900 <= cp <= 0x097F:
+            filename = "NotoSansDevanagari-Bold.ttf"
+            break
+        if 0x0C00 <= cp <= 0x0C7F:
+            filename = "NotoSansTelugu-Bold.ttf"
+            break
+    path = font_dir / filename
+    if not path.is_file():
+        path = font_dir / "NotoSans-Bold.ttf"
+    try:
+        return PILImageFont.truetype(str(path), size=size)
+    except Exception:
+        return PILImageFont.load_default()
+
+
+def _annotate_snapshot_crop(
+    plain_bytes: bytes,
+    *,
+    bbox_json: dict[str, Any] | None,
+    uncertain: bool,
+    ambiguous: bool,
+    label_text: str | None,
+    font_dir: Path,
+) -> bytes:
+    """Draw detection box and optional name tag onto a context snapshot crop if crop_bbox_norm is present."""
+    crop_bbox = (bbox_json or {}).get("crop_bbox_norm")
+    if not isinstance(crop_bbox, dict):
+        return plain_bytes
+    try:
+        nx1 = float(crop_bbox["x1"])
+        ny1 = float(crop_bbox["y1"])
+        nx2 = float(crop_bbox["x2"])
+        ny2 = float(crop_bbox["y2"])
+    except (KeyError, TypeError, ValueError):
+        return plain_bytes
+
+    try:
+        with PILImage.open(io.BytesIO(plain_bytes)) as src_im:
+            im = src_im.convert("RGB")
+    except Exception:
+        return plain_bytes
+
+    w, h = im.size
+    x1 = max(0, min(w - 1, int(round(nx1 * w))))
+    y1 = max(0, min(h - 1, int(round(ny1 * h))))
+    x2 = max(0, min(w - 1, int(round(nx2 * w))))
+    y2 = max(0, min(h - 1, int(round(ny2 * h))))
+    if x2 <= x1 or y2 <= y1:
+        return plain_bytes
+
+    is_uncertain = bool(uncertain or ambiguous)
+    box_color = (245, 158, 11) if is_uncertain else (34, 197, 94)
+    tag_bg = (245, 158, 11) if is_uncertain else (21, 128, 61)
+    tag_fg = (17, 24, 39) if is_uncertain else (255, 255, 255)
+    stroke = max(2, min(4, int(round(min(w, h) * 0.009))))
+
+    draw = PILImageDraw.Draw(im)
+    draw.rectangle([x1, y1, x2, y2], outline=box_color, width=stroke)
+
+    clean_label = str(label_text or "").strip()
+    if clean_label:
+        font_size = max(11, min(18, int(round(min(w, h) * 0.055))))
+        font = _load_pil_annotation_font(font_dir, clean_label, font_size)
+        pad_x = 5
+        pad_y = 3
+        try:
+            lbox = draw.textbbox((0, 0), clean_label, font=font)
+            tw = max(1, int(lbox[2] - lbox[0]))
+            th = max(1, int(lbox[3] - lbox[1]))
+            tx_off = int(lbox[0])
+            ty_off = int(lbox[1])
+        except Exception:
+            tw, th = len(clean_label) * 7, 12
+            tx_off, ty_off = 0, 0
+        pill_w = tw + pad_x * 2
+        pill_h = th + pad_y * 2
+        px1 = max(0, min(max(0, w - pill_w), x1))
+        py1 = y2 + 3
+        if py1 + pill_h > h:
+            py1 = max(0, y1 - pill_h - 3)
+        draw.rectangle([px1, py1, px1 + pill_w, py1 + pill_h], fill=tag_bg)
+        draw.text((px1 + pad_x - tx_off, py1 + pad_y - ty_off), clean_label, fill=tag_fg, font=font)
+
+    out_buf = io.BytesIO()
+    im.save(out_buf, format="JPEG", quality=90)
+    return out_buf.getvalue()
+
+
 def _collect_report_evidence_photos(
     db: Session,
     *,
@@ -1034,6 +1143,10 @@ def _collect_report_evidence_photos(
     tz_clean: str,
     settings: Settings,
     max_photos: int,
+    include_names: bool = False,
+    review_policy: str = "required",
+    uncertain_shows_name: bool = True,
+    snapshot_draw_box: bool = False,
 ) -> tuple[list[dict[str, Any]], int]:
     """Load and decrypt up to `max_photos` detection evidence crops matching report filters."""
     rows, _, _, _ = analytics_service._load_filtered_report_detections(
@@ -1057,7 +1170,7 @@ def _collect_report_evidence_photos(
     selected = with_media[:max_photos]
     store = build_media_store(settings)
     person_map = {
-        p.id: p.case_ref
+        p.id: (p.case_ref, p.display_name)
         for p in db.scalars(
             select(Person).where(Person.id.in_({d.person_id for d in selected if d.person_id is not None}))
         ).all()
@@ -1070,16 +1183,49 @@ def _collect_report_evidence_photos(
             plain = decrypt_biometric_bytes(enc, settings)
         except (FileNotFoundError, InvalidStorageKeyError, MediaStorageError, Exception):
             continue
+        from app.services.analysis.matcher import zoom_snapshot_to_margin
+
+        plain, eff_bbox_json = zoom_snapshot_to_margin(
+            plain,
+            bbox_json=getattr(d, "bbox_json", None),
+            margin=float(getattr(settings, "EVIDENCE_CONTEXT_MARGIN", 0.4)),
+            max_side=int(getattr(settings, "EVIDENCE_MAX_SIDE", 480)),
+            quality=int(getattr(settings, "EVIDENCE_JPEG_QUALITY", 90)),
+        )
+        p_info = person_map.get(d.person_id) if d.person_id is not None else None
+        case_ref_val = p_info[0] if p_info is not None else f"PERSON-{d.person_id or 0}"
+        disp_name_val = p_info[1] if p_info is not None else None
+        is_uncertain = bool(getattr(d, "uncertain", False) or getattr(d, "ambiguous", False))
+        tag_label: str | None = None
+        if include_names and disp_name_val:
+            if is_uncertain:
+                tag_label = f"{disp_name_val}?" if uncertain_shows_name else None
+            else:
+                tag_label = str(disp_name_val)
+        draw_box = bool(snapshot_draw_box or getattr(settings, "SNAPSHOT_DRAW_BOX", False))
+        annotated = (
+            _annotate_snapshot_crop(
+                plain,
+                bbox_json=eff_bbox_json,
+                uncertain=bool(getattr(d, "uncertain", False)),
+                ambiguous=bool(getattr(d, "ambiguous", False)),
+                label_text=tag_label,
+                font_dir=settings.pdf_font_dir_path,
+            )
+            if draw_box
+            else plain
+        )
+        status_disp = "Detected (machine match)" if review_policy == "off" else d.review_status
         ev_utc = ensure_utc(d.event_time)
         items.append(
             {
-                "case_ref": person_map.get(d.person_id, f"PERSON-{d.person_id or 0}"),
+                "case_ref": case_ref_val,
                 "detection_ref": f"DET-{d.id:06d}",
                 "camera_code": d.camera_code_snapshot,
                 "score": f"{float(d.similarity_score):.4f}",
-                "review_status": d.review_status,
+                "review_status": status_disp,
                 "time_local": format_local_display(ev_utc, zi, tz_clean) if ev_utc else "Time unknown",
-                "image_bytes": plain,
+                "image_bytes": annotated,
             }
         )
     return items, total_available
@@ -1208,18 +1354,25 @@ def build_pdf_export_bytes(
         st = head_style if is_head else cell_style
         return Paragraph(_pdf_rich_markup(val, cmaps, unrenderable_counter, bold=is_head), st)
 
+    pdf_review_policy = str(header.get("review_policy") or "required")
+    pdf_review_off = pdf_review_policy == "off"
     raw_rows: list[list[Any]] = []
     if report_type == "person":
         for sec in report["sections"]:
-            raw_rows.extend(_format_person_csv_rows_for_section(sec, include_names=include_names))
+            raw_rows.extend(
+                _format_person_csv_rows_for_section(
+                    sec, include_names=include_names, review_policy=pdf_review_policy
+                )
+            )
     elif report_type == "camera":
         for r in report["rows"]:
             cov = r["coverage"]
             raw_rows.append([
                 r["camera_code"],
                 r["camera_name"],
+                r.get("source_label") or "",
                 r["location_path"],
-                f"{r['total']} (V:{r['verified']} P:{r['pending']} R:{r['rejected']})",
+                (str(r["total"]) if pdf_review_off else f"{r['total']} (V:{r['verified']} P:{r['pending']} R:{r['rejected']})"),
                 r["distinct_persons"],
                 r["first_event_local"] or "-",
                 r["last_event_local"] or "-",
@@ -1228,44 +1381,72 @@ def build_pdf_export_bytes(
             ])
     elif report_type == "date":
         for r in report["rows"]:
-            raw_rows.append([
-                r["local_date"] if "local_date" in r else r["date"],
-                r["total"],
-                r["verified"],
-                r["pending"],
-                r["rejected"],
-                r["distinct_persons"],
-                r["active_cameras"],
-                "",
-            ])
+            if pdf_review_off:
+                raw_rows.append([
+                    r["local_date"] if "local_date" in r else r["date"],
+                    r["total"],
+                    r["distinct_persons"],
+                    r["active_cameras"],
+                    "",
+                ])
+            else:
+                raw_rows.append([
+                    r["local_date"] if "local_date" in r else r["date"],
+                    r["total"],
+                    r["verified"],
+                    r["pending"],
+                    r["rejected"],
+                    r["distinct_persons"],
+                    r["active_cameras"],
+                    "",
+                ])
         tu = report["time_unknown_row"]
-        raw_rows.append(["time unknown", tu["count"], 0, 0, 0, 0, 0, tu["label"]])
+        if pdf_review_off:
+            raw_rows.append(["time unknown", tu["count"], 0, 0, tu["label"]])
+        else:
+            raw_rows.append(["time unknown", tu["count"], 0, 0, 0, 0, 0, tu["label"]])
     else:
         for item in report["rows"]:
             fs = item.get("first_sighting")
-            lc = item.get("last_confirmed_sighting")
+            lc = item.get("last_machine_matched_event") if pdf_review_off else item.get("last_confirmed_sighting")
             nu = item.get("newer_unreviewed_candidate")
             row_vals: list[Any] = [item["case_ref"]]
             if include_names:
                 row_vals.append(item.get("display_name") or "")
-            row_vals.extend([
-                f"{fs['camera_code']} @ {fs['event_time_local']}" if fs else "-",
-                (
-                    f"{lc['camera_code']} @ {lc['event_time_local']}"
-                    if lc
+            fs_src = f" [{fs['source_label']}]" if (fs and fs.get("source_label")) else ""
+            lc_src = f" [{lc['source_label']}]" if (lc and lc.get("source_label")) else ""
+            nu_src = f" [{nu['source_label']}]" if (nu and nu.get("source_label")) else ""
+            last_col = (
+                f"{lc['camera_code']}{lc_src} @ {lc['event_time_local']}"
+                if lc
+                else (
+                    "-"
+                    if pdf_review_off
                     else (
                         "No human-verified sighting (review is optional in demo mode)"
                         if header.get("review_policy") == "optional"
                         else "-"
                     )
-                ),
-                f"{nu['camera_code']} @ {nu['event_time_local']}" if nu else "-",
-                item["total"],
-                item["verified"],
-                item["pending"],
-                item["rejected"],
-                item["time_unknown_count"],
-            ])
+                )
+            )
+            if pdf_review_off:
+                row_vals.extend([
+                    f"{fs['camera_code']}{fs_src} @ {fs['event_time_local']}" if fs else "-",
+                    last_col,
+                    item["total"],
+                    item["time_unknown_count"],
+                ])
+            else:
+                row_vals.extend([
+                    f"{fs['camera_code']}{fs_src} @ {fs['event_time_local']}" if fs else "-",
+                    last_col,
+                    f"{nu['camera_code']}{nu_src} @ {nu['event_time_local']}" if nu else "-",
+                    item["total"],
+                    item["verified"],
+                    item["pending"],
+                    item["rejected"],
+                    item["time_unknown_count"],
+                ])
             raw_rows.append(row_vals)
 
     total_rows = len(raw_rows)
@@ -1276,6 +1457,9 @@ def build_pdf_export_bytes(
     photo_items: list[dict[str, Any]] = []
     total_photo_candidates = 0
     if include_photos:
+        from app.services.analysis.settings_store import LiveOverlaySettingsManager
+
+        ov_cfg = LiveOverlaySettingsManager(settings).load_from_db(db).as_dict()
         photo_items, total_photo_candidates = _collect_report_evidence_photos(
             db,
             report_type=report_type,
@@ -1288,6 +1472,10 @@ def build_pdf_export_bytes(
             tz_clean=tz_clean,
             settings=settings,
             max_photos=max_photos,
+            include_names=include_names,
+            review_policy=str(header.get("review_policy") or "required"),
+            uncertain_shows_name=bool(ov_cfg.get("uncertain_shows_name", True)),
+            snapshot_draw_box=bool(ov_cfg.get("snapshot_draw_box", False)),
         )
 
     # Build table headers + widths tuned for Landscape A4 (~273mm usable width)
@@ -1295,66 +1483,111 @@ def build_pdf_export_bytes(
         col_headers = ["Case Ref"]
         if include_names:
             col_headers.append("Name")
-        col_headers.extend(["Kind", "Cam", "Location", "Start (Local)", "End (Local)", "V/P/R", "Score", "Notes / Flags"])
-        # Project raw_rows from 18/19 cols down to compact readable wrapped PDF columns
+        col_headers.extend([
+            "Kind",
+            "Cam",
+            "Source",
+            "Location",
+            "Start (Local)",
+            "End (Local)",
+            ("Detected" if pdf_review_off else "V/P/R"),
+            "Score",
+            "Notes / Flags",
+        ])
+        # Project raw_rows down to compact readable wrapped PDF columns
         compact_rows = []
         for r in bounded_rows:
             idx_off = 1 if include_names else 0
             c_row = [r[0]]
             if include_names:
                 c_row.append(r[1])
-            c_row.extend([
-                r[1 + idx_off],  # row_kind
-                r[3 + idx_off],  # camera_code
-                r[6 + idx_off],  # location_path
-                r[8 + idx_off] or r[7 + idx_off],  # start local/utc
-                r[10 + idx_off] or r[9 + idx_off],  # end local/utc
-                f"{r[14 + idx_off]}/{r[15 + idx_off]}/{r[16 + idx_off]}",
-                r[17 + idx_off],
-                r[18 + idx_off],
-            ])
+            if pdf_review_off:
+                c_row.extend([
+                    r[1 + idx_off],  # row_kind
+                    r[3 + idx_off],  # camera_code
+                    r[16 + idx_off],  # source_label
+                    r[6 + idx_off],  # location_path
+                    r[8 + idx_off] or r[7 + idx_off],  # start local/utc
+                    r[10 + idx_off] or r[9 + idx_off],  # end local/utc
+                    r[13 + idx_off],  # event_count
+                    r[14 + idx_off],  # best_similarity_score
+                    r[15 + idx_off],  # flags_and_notes
+                ])
+            else:
+                c_row.extend([
+                    r[1 + idx_off],  # row_kind
+                    r[3 + idx_off],  # camera_code
+                    r[19 + idx_off],  # source_label
+                    r[6 + idx_off],  # location_path
+                    r[8 + idx_off] or r[7 + idx_off],  # start local/utc
+                    r[10 + idx_off] or r[9 + idx_off],  # end local/utc
+                    f"{r[14 + idx_off]}/{r[15 + idx_off]}/{r[16 + idx_off]}",
+                    r[17 + idx_off],
+                    r[18 + idx_off],
+                ])
             compact_rows.append(c_row)
         display_rows = compact_rows
-        col_widths = ([24 * mm, 28 * mm] if include_names else [26 * mm]) + [
+        col_widths = ([22 * mm, 26 * mm] if include_names else [24 * mm]) + [
+            16 * mm,
             18 * mm,
-            20 * mm,
-            40 * mm,
-            34 * mm,
-            34 * mm,
-            18 * mm,
-            15 * mm,
-            (40 * mm if include_names else 66 * mm),
+            28 * mm,
+            (36 * mm if include_names else 40 * mm),
+            (30 * mm if include_names else 32 * mm),
+            (30 * mm if include_names else 32 * mm),
+            16 * mm,
+            14 * mm,
+            (36 * mm if include_names else 48 * mm),
         ]
     elif report_type == "camera":
-        col_headers = ["Camera Code", "Name", "Location Path", "Events", "Persons", "First (Local)", "Last (Local)", "Coverage", "Flags"]
+        col_headers = ["Camera Code", "Name", "Source", "Location Path", ("Detected" if pdf_review_off else "Events"), "Persons", "First (Local)", "Last (Local)", "Coverage", "Flags"]
         display_rows = bounded_rows
-        col_widths = [22 * mm, 28 * mm, 42 * mm, 28 * mm, 14 * mm, 34 * mm, 34 * mm, 34 * mm, 35 * mm]
+        col_widths = [20 * mm, 24 * mm, 28 * mm, 38 * mm, 26 * mm, 13 * mm, 30 * mm, 30 * mm, 32 * mm, 30 * mm]
     elif report_type == "date":
-        col_headers = ["Local Date", "Total", "Verified", "Pending", "Rejected", "Persons", "Cameras", "Note"]
-        display_rows = bounded_rows
-        col_widths = [28 * mm, 20 * mm, 20 * mm, 20 * mm, 20 * mm, 20 * mm, 20 * mm, 123 * mm]
+        if pdf_review_off:
+            col_headers = ["Local Date", "Detected", "Persons", "Cameras", "Note"]
+            display_rows = bounded_rows
+            col_widths = [36 * mm, 28 * mm, 28 * mm, 28 * mm, 151 * mm]
+        else:
+            col_headers = ["Local Date", "Total", "Verified", "Pending", "Rejected", "Persons", "Cameras", "Note"]
+            display_rows = bounded_rows
+            col_widths = [28 * mm, 20 * mm, 20 * mm, 20 * mm, 20 * mm, 20 * mm, 20 * mm, 123 * mm]
     else:
-        col_headers = ["Case Ref"] + (["Name"] if include_names else []) + [
-            "First Sighting",
-            "Last Confirmed",
-            "Newer Unreviewed",
-            "Total",
-            "Verified",
-            "Pending",
-            "Rejected",
-            "Unknown",
-        ]
-        display_rows = bounded_rows
-        col_widths = ([22 * mm, 28 * mm] if include_names else [24 * mm]) + [
-            48 * mm,
-            48 * mm,
-            44 * mm,
-            16 * mm,
-            16 * mm,
-            16 * mm,
-            16 * mm,
-            17 * mm,
-        ]
+        if pdf_review_off:
+            col_headers = ["Case Ref"] + (["Name"] if include_names else []) + [
+                "First Sighting",
+                "Last Detected",
+                "Total",
+                "Unknown",
+            ]
+            display_rows = bounded_rows
+            col_widths = ([24 * mm, 34 * mm] if include_names else [28 * mm]) + [
+                (82 * mm if include_names else 96 * mm),
+                (82 * mm if include_names else 96 * mm),
+                24 * mm,
+                25 * mm,
+            ]
+        else:
+            col_headers = ["Case Ref"] + (["Name"] if include_names else []) + [
+                "First Sighting",
+                "Last Confirmed",
+                "Newer Unreviewed",
+                "Total",
+                "Verified",
+                "Pending",
+                "Rejected",
+                "Unknown",
+            ]
+            display_rows = bounded_rows
+            col_widths = ([22 * mm, 28 * mm] if include_names else [24 * mm]) + [
+                48 * mm,
+                48 * mm,
+                44 * mm,
+                16 * mm,
+                16 * mm,
+                16 * mm,
+                16 * mm,
+                17 * mm,
+            ]
 
     # Convert all rows first so we know `unrenderable_counter[0]` before emitting the metadata summary!
     table_data: list[list[Paragraph]] = [[_p(h, is_head=True) for h in col_headers]]
@@ -1390,7 +1623,7 @@ def build_pdf_export_bytes(
 
     meta_lines = [
         f"Report Type: {report_type} | Mode: {mode_str} | Authorization: {auth_refs_str}",
-        f"Policy: {header['policy']} | Review Policy: {header.get('review_policy', 'required')} | Timezone: {tz_clean}",
+        f"Policy: {header['policy']} | Review Policy: {header.get('review_policy', 'required')} ({header.get('review_policy_note', 'Human verification required.')}) | Timezone: {tz_clean}",
         f"Generated By: {header['generated_by']} | UTC: {header['generated_at_utc']} | Local: {header['generated_at_local']}",
         f"Filter Keys: {active_f_keys} | Clock Offsets Applied: {offsets_str}",
         f"Calibration: {header['calibration']['label']}",

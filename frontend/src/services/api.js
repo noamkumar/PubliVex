@@ -1,3 +1,5 @@
+import { getActiveRequestSignal } from './requestSignal'
+
 const API_BASE = (import.meta.env?.VITE_API_BASE_URL || '').replace(/\/+$/, '')
 const TOKEN_STORAGE_KEY = 'publivex_access_token'
 const USER_STORAGE_KEY = 'publivex_user'
@@ -53,6 +55,7 @@ function storeAuth(token, user) {
 }
 
 async function apiRequest(path, options = {}) {
+  const activeSignal = options.signal || getActiveRequestSignal() || undefined
   const token = getStoredToken()
   const headers = new Headers(options.headers || {})
   if (!headers.has('Accept')) {
@@ -67,6 +70,7 @@ async function apiRequest(path, options = {}) {
 
   const response = await fetch(`${API_BASE}${path}`, {
     ...options,
+    ...(activeSignal ? { signal: activeSignal } : {}),
     headers,
   })
 
@@ -206,7 +210,6 @@ export async function getCameras(filters = {}) {
   const params = new URLSearchParams()
   if (filters.status && filters.status !== 'all') params.set('status', filters.status)
   if (filters.source_type && filters.source_type !== 'all') params.set('source_type', filters.source_type)
-  if (filters.source_mode && filters.source_mode !== 'all') params.set('source_mode', filters.source_mode)
   if (filters.facility_id && filters.facility_id !== 'all') params.set('facility_id', String(filters.facility_id))
   if (filters.q && filters.q.trim()) params.set('q', filters.q.trim())
 
@@ -244,58 +247,20 @@ export async function testCamera(cameraId) {
   })
 }
 
-export async function uploadCameraSource(cameraId, file, onProgress = null) {
-  return new Promise((resolve, reject) => {
-    const xhr = new XMLHttpRequest()
-    xhr.open('POST', `${API_BASE}/api/cameras/${cameraId}/source-upload`)
+export async function getCameraDeletePreview(cameraId) {
+  return apiRequest(`/api/cameras/${cameraId}/delete-preview`)
+}
 
-    const token = getStoredToken()
-    if (token) {
-      xhr.setRequestHeader('Authorization', `Bearer ${token}`)
-    }
+export async function deleteCamera(cameraId) {
+  return apiRequest(`/api/cameras/${cameraId}`, {
+    method: 'DELETE',
+  })
+}
 
-    if (xhr.upload && typeof onProgress === 'function') {
-      xhr.upload.onprogress = (evt) => {
-        if (evt.lengthComputable && evt.total > 0) {
-          onProgress(Math.round((evt.loaded / evt.total) * 100))
-        }
-      }
-    }
-
-    xhr.onload = () => {
-      let data = null
-      try {
-        data = xhr.responseText ? JSON.parse(xhr.responseText) : null
-      } catch {
-        data = null
-      }
-      if (xhr.status >= 200 && xhr.status < 300) {
-        if (typeof onProgress === 'function') onProgress(100)
-        resolve(data)
-        return
-      }
-      if (xhr.status === 401) {
-        clearStoredAuth()
-        if (unauthorizedHandler) unauthorizedHandler()
-      }
-      const err = data?.error
-      reject(
-        new ApiError(
-          xhr.status,
-          err?.code || `HTTP_${xhr.status}`,
-          err?.message || 'Upload failed.',
-          err?.fields || {},
-        ),
-      )
-    }
-
-    xhr.onerror = () => {
-      reject(new ApiError(0, 'NETWORK_ERROR', 'Network error while uploading video file.'))
-    }
-
-    const formData = new FormData()
-    formData.append('file', file)
-    xhr.send(formData)
+export async function eraseCamera(cameraId, payload) {
+  return apiRequest(`/api/cameras/${cameraId}/erase`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
   })
 }
 
@@ -411,6 +376,10 @@ export async function getCameraSessions(cameraId, limit = 20) {
   return apiRequest(`/api/cameras/${cameraId}/sessions?limit=${limit}`)
 }
 
+export async function getMobileConfig() {
+  return apiRequest('/api/mobile/config')
+}
+
 export async function getMyMobileCameras() {
   return apiRequest('/api/mobile/cameras')
 }
@@ -501,6 +470,16 @@ export async function registerPerson({
   })
 }
 
+function emitPersonBiometricUpdated(personId) {
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(
+      new CustomEvent('publivex:person-biometric-removed', {
+        detail: { person_id: personId != null ? Number(personId) : null },
+      }),
+    )
+  }
+}
+
 export async function enrollPerson(
   personId,
   { photo, authorization_confirmed, acknowledge_warnings = false, replace = false, replace_reason = '' },
@@ -513,10 +492,12 @@ export async function enrollPerson(
   if (replace_reason) {
     formData.append('replace_reason', replace_reason)
   }
-  return apiRequest(`/api/persons/${personId}/enroll`, {
+  const res = await apiRequest(`/api/persons/${personId}/enroll`, {
     method: 'POST',
     body: formData,
   })
+  emitPersonBiometricUpdated(personId)
+  return res
 }
 
 export async function getPersons(filters = {}) {
@@ -545,23 +526,28 @@ export async function updatePerson(personId, payload) {
 }
 
 export async function setPersonActive(personId, active, reason = '') {
-  if (active) {
-    return apiRequest(`/api/persons/${personId}/reactivate`, { method: 'POST' })
-  }
-  return apiRequest(`/api/persons/${personId}/deactivate`, {
-    method: 'POST',
-    body: JSON.stringify({ reason }),
-  })
+  const res = active
+    ? await apiRequest(`/api/persons/${personId}/reactivate`, { method: 'POST' })
+    : await apiRequest(`/api/persons/${personId}/deactivate`, {
+        method: 'POST',
+        body: JSON.stringify({ reason }),
+      })
+  emitPersonBiometricUpdated(personId)
+  return res
 }
 
-export async function fetchPersonImageBlob(personId, variant = 'thumbnail') {
-  const path = variant === 'reference' ? `/api/persons/${personId}/reference-image` : `/api/persons/${personId}/thumbnail`
+export async function fetchPersonImageBlob(personId, variant = 'thumbnail', embeddingId = null, fetchOpts = undefined) {
+  let path = variant === 'reference' ? `/api/persons/${personId}/reference-image` : `/api/persons/${personId}/thumbnail`
+  if (embeddingId) {
+    path = `${path}?embedding_id=${encodeURIComponent(embeddingId)}`
+  }
   const token = getStoredToken()
   const headers = new Headers()
   if (token) {
     headers.set('Authorization', `Bearer ${token}`)
   }
-  const response = await fetch(`${API_BASE}${path}`, { headers })
+  const reqInit = fetchOpts?.signal ? { headers, signal: fetchOpts.signal } : { headers }
+  const response = await fetch(`${API_BASE}${path}`, reqInit)
   if (!response.ok) {
     if (response.status === 401) {
       clearStoredAuth()
@@ -570,6 +556,35 @@ export async function fetchPersonImageBlob(personId, variant = 'thumbnail') {
     throw new ApiError(response.status, `HTTP_${response.status}`, 'Unable to load biometric image.')
   }
   return response.blob()
+}
+
+export async function listPersonEmbeddings(personId) {
+  return apiRequest(`/api/persons/${personId}/embeddings`)
+}
+
+export async function addPersonReferencePhoto(
+  personId,
+  { photo, authorization_confirmed = false, acknowledge_warnings = false },
+) {
+  const formData = new FormData()
+  formData.append('photo', photo)
+  formData.append('authorization_confirmed', authorization_confirmed ? 'true' : 'false')
+  formData.append('acknowledge_warnings', acknowledge_warnings ? 'true' : 'false')
+  const res = await apiRequest(`/api/persons/${personId}/embeddings`, {
+    method: 'POST',
+    body: formData,
+  })
+  emitPersonBiometricUpdated(personId)
+  return res
+}
+
+export async function removePersonReferencePhoto(personId, embeddingId, reason = 'removed') {
+  const qs = reason ? `?reason=${encodeURIComponent(reason)}` : ''
+  const res = await apiRequest(`/api/persons/${personId}/embeddings/${embeddingId}${qs}`, {
+    method: 'DELETE',
+  })
+  emitPersonBiometricUpdated(personId)
+  return res
 }
 
 export const getPersonImage = fetchPersonImageBlob
@@ -593,8 +608,15 @@ export async function startCameraProcessing(cameraId, payload = {}) {
   })
 }
 
-export async function stopCameraProcessing(cameraId) {
-  return apiRequest(`/api/cameras/${cameraId}/processing/stop`, {
+export async function stopCameraProcessing(cameraId, sessionId = null) {
+  const qs = sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : ''
+  return apiRequest(`/api/cameras/${cameraId}/processing/stop${qs}`, {
+    method: 'POST',
+  })
+}
+
+export async function stopProcessingSession(sessionId) {
+  return apiRequest(`/api/processing/sessions/${encodeURIComponent(sessionId)}/stop`, {
     method: 'POST',
   })
 }
@@ -637,6 +659,7 @@ export async function getRealDetections(filters = {}) {
   if (filters.q) params.set('q', String(filters.q))
   if (filters.person && filters.person !== 'all') params.set('person', String(filters.person))
   if (filters.camera_id && filters.camera_id !== 'all') params.set('camera_id', String(filters.camera_id))
+  if (filters.source && filters.source !== 'all') params.set('source', String(filters.source))
   if (filters.date_from) params.set('date_from', String(filters.date_from))
   if (filters.date_to) params.set('date_to', String(filters.date_to))
   if (filters.min_score !== '' && filters.min_score !== null && filters.min_score !== undefined) {
@@ -660,13 +683,19 @@ export async function getDetectionDetail(detectionId) {
   return apiRequest(`/api/detections/${detectionId}`)
 }
 
-export async function fetchDetectionEvidenceBlob(detectionId) {
+export async function fetchDetectionEvidenceBlob(detectionId, fetchOpts = undefined) {
   const token = getStoredToken()
   const headers = new Headers()
   if (token) {
     headers.set('Authorization', `Bearer ${token}`)
   }
-  const response = await fetch(`${API_BASE}/api/detections/${detectionId}/evidence`, { headers })
+  const sp = new URLSearchParams()
+  if (fetchOpts?.maxSide != null) {
+    sp.set('max_side', String(fetchOpts.maxSide))
+  }
+  const suffix = sp.toString() ? `?${sp.toString()}` : ''
+  const reqInit = fetchOpts?.signal ? { headers, signal: fetchOpts.signal } : { headers }
+  const response = await fetch(`${API_BASE}/api/detections/${detectionId}/evidence${suffix}`, reqInit)
   if (!response.ok) {
     if (response.status === 401) {
       clearStoredAuth()
@@ -796,19 +825,52 @@ export async function getPersonErasurePreview(personId) {
 }
 
 export async function erasePersonData(personId, payload) {
-  return apiRequest(`/api/persons/${personId}/erase`, {
+  const res = await apiRequest(`/api/persons/${personId}/erase`, {
     method: 'POST',
     body: JSON.stringify(payload),
   })
+  emitPersonBiometricUpdated(personId)
+  return res
+}
+
+export async function getPersonDeletePreview(personId) {
+  return apiRequest(`/api/persons/${personId}/delete-preview`)
+}
+
+export async function deletePersonDemo(personId, mode = 'all') {
+  const res = await apiRequest(`/api/persons/${personId}?mode=${encodeURIComponent(mode)}`, {
+    method: 'DELETE',
+  })
+  emitPersonBiometricUpdated(personId)
+  return res
 }
 
 // ============================================================
-// Phase 9 Real Backend Endpoints (Dashboard, Alerts, Floor Plans, Reports)
+// Phase 9 Real Backend Endpoints (Dashboard, Alerts, Reports)
 // ============================================================
 
 export async function getDashboardSummary(tz = '') {
   const qs = tz ? `?tz=${encodeURIComponent(tz)}` : ''
   return apiRequest(`/api/dashboard/summary${qs}`)
+}
+
+export async function getDashboardBootstrap(params = {}) {
+  const sp = new URLSearchParams()
+  if (params.tz) sp.set('tz', String(params.tz))
+  if (params.bucket) sp.set('bucket', String(params.bucket))
+  if (params.from) sp.set('from', String(params.from))
+  if (params.to) sp.set('to', String(params.to))
+  if (params.group) sp.set('group', String(params.group))
+  if (params.limit) sp.set('limit', String(params.limit))
+  const qs = sp.toString()
+  return apiRequest(`/api/dashboard/bootstrap${qs ? `?${qs}` : ''}`)
+}
+
+export async function getDashboardLatestDetections({ limit = 10, source = '' } = {}) {
+  const sp = new URLSearchParams()
+  sp.set('limit', String(limit))
+  if (source && source !== 'all') sp.set('source', String(source))
+  return apiRequest(`/api/dashboard/latest-detections?${sp.toString()}`)
 }
 
 export async function getDashboardSeries(params = {}) {
@@ -860,86 +922,6 @@ export async function resolveOfflineAlert(alertId, note, tz = '') {
     method: 'POST',
     body: JSON.stringify({ note }),
   })
-}
-
-export async function getFloorPlans({ facility_id = null, include_inactive = true } = {}) {
-  const sp = new URLSearchParams()
-  if (facility_id !== null && facility_id !== undefined && facility_id !== 'all') {
-    sp.set('facility_id', String(facility_id))
-  }
-  sp.set('include_inactive', include_inactive ? 'true' : 'false')
-  return apiRequest(`/api/floor-plans?${sp.toString()}`)
-}
-
-export async function uploadFloorPlan({ facility_id, location_id, name, sort_order = 0, replace_active = false, file }) {
-  const formData = new FormData()
-  formData.append('facility_id', String(facility_id))
-  formData.append('location_id', String(location_id))
-  formData.append('name', name)
-  formData.append('sort_order', String(sort_order))
-  formData.append('replace_active', replace_active ? 'true' : 'false')
-  formData.append('file', file)
-  return apiRequest('/api/floor-plans', {
-    method: 'POST',
-    body: formData,
-  })
-}
-
-export async function replaceFloorPlanImage(planId, file) {
-  const formData = new FormData()
-  formData.append('file', file)
-  return apiRequest(`/api/floor-plans/${planId}/image`, {
-    method: 'PUT',
-    body: formData,
-  })
-}
-
-export async function updateFloorPlan(planId, payload) {
-  return apiRequest(`/api/floor-plans/${planId}`, {
-    method: 'PATCH',
-    body: JSON.stringify(payload),
-  })
-}
-
-export async function fetchFloorPlanImageBlob(planId) {
-  const token = getStoredToken()
-  const headers = new Headers()
-  if (token) {
-    headers.set('Authorization', `Bearer ${token}`)
-  }
-  const response = await fetch(`${API_BASE}/api/floor-plans/${planId}/image`, { headers })
-  if (!response.ok) {
-    if (response.status === 401) {
-      clearStoredAuth()
-      if (unauthorizedHandler) unauthorizedHandler()
-    }
-    throw new ApiError(response.status, `HTTP_${response.status}`, 'Unable to load floor plan image.')
-  }
-  return response.blob()
-}
-
-export async function saveCameraPlacement(cameraId, payload) {
-  return apiRequest(`/api/cameras/${cameraId}/placement`, {
-    method: 'PUT',
-    body: JSON.stringify(payload),
-  })
-}
-
-export async function removeCameraPlacement(cameraId) {
-  return apiRequest(`/api/cameras/${cameraId}/placement`, {
-    method: 'DELETE',
-  })
-}
-
-export async function getPersonTimelineMap(personId, filters = {}) {
-  const sp = new URLSearchParams()
-  if (filters.status_filter) sp.set('status_filter', String(filters.status_filter))
-  if (filters.from_ts) sp.set('from_ts', String(filters.from_ts))
-  if (filters.to_ts) sp.set('to_ts', String(filters.to_ts))
-  if (filters.camera_id && filters.camera_id !== 'all') sp.set('camera_id', String(filters.camera_id))
-  if (filters.tz) sp.set('tz', String(filters.tz))
-  const qs = sp.toString()
-  return apiRequest(`/api/persons/${personId}/timeline/map${qs ? `?${qs}` : ''}`)
 }
 
 function buildReportQuery(filters = {}) {
@@ -1025,58 +1007,6 @@ export async function getDemoStatus() {
   return apiRequest('/api/demo/status')
 }
 
-export async function startDemoQuickVideo({ file, sampleFps = null, onProgress = null } = {}) {
-  return new Promise((resolve, reject) => {
-    const xhr = new XMLHttpRequest()
-    xhr.open('POST', `${API_BASE}/api/demo/quick-video`)
-    const token = getStoredToken()
-    if (token) {
-      xhr.setRequestHeader('Authorization', `Bearer ${token}`)
-    }
-    xhr.upload.onprogress = (ev) => {
-      if (onProgress && ev.lengthComputable) {
-        onProgress(Math.round((ev.loaded / ev.total) * 100))
-      }
-    }
-    xhr.onload = () => {
-      let data = null
-      try {
-        data = xhr.responseText ? JSON.parse(xhr.responseText) : null
-      } catch {
-        data = null
-      }
-      if (xhr.status >= 200 && xhr.status < 300) {
-        resolve(data)
-      } else {
-        if (xhr.status === 401 && unauthorizedHandler) {
-          clearStoredAuth()
-          unauthorizedHandler()
-        }
-        const err = new ApiError(
-          xhr.status,
-          data?.code || `HTTP_${xhr.status}`,
-          data?.message || 'Unable to start Quick Start demo video.',
-          data?.fields || null,
-        )
-        reject(err)
-      }
-    }
-    xhr.onerror = () => {
-      reject(new ApiError(0, 'NETWORK_ERROR', 'Network error while uploading demo video.'))
-    }
-    const form = new FormData()
-    form.append('file', file)
-    if (sampleFps !== null && sampleFps !== undefined) {
-      form.append('sample_fps', String(sampleFps))
-    }
-    xhr.send(form)
-  })
-}
-
-export async function clearDemoQuickVideo() {
-  return apiRequest('/api/demo/quick-video', { method: 'DELETE' })
-}
-
 export async function startDemoQuickPhone({ sampleFps = null } = {}) {
   return apiRequest('/api/demo/quick-phone', {
     method: 'POST',
@@ -1103,6 +1033,13 @@ export async function updateLiveOverlaySettings(payload) {
   return apiRequest('/api/settings/live-overlay', {
     method: 'PATCH',
     body: JSON.stringify(payload),
+  })
+}
+
+export async function reextractReferenceEmbeddings({ dryRun = false } = {}) {
+  const qs = dryRun ? '?dry_run=true' : ''
+  return apiRequest(`/api/settings/reextract-embeddings${qs}`, {
+    method: 'POST',
   })
 }
 
@@ -1134,6 +1071,126 @@ export async function fetchRecordedCameraVideoBlobUrl(cameraId) {
   }
   const blob = await response.blob()
   return URL.createObjectURL(blob)
+}
+
+// ============================================================
+// Update Pass U1 Part 5: Video Processing Library & Playback Tickets
+// ============================================================
+
+export async function getVideos() {
+  return apiRequest('/api/videos')
+}
+
+export async function uploadLibraryVideo({
+  file,
+  title = '',
+  cameraId = null,
+  recordingStartedAt = null,
+  recordingTimeUnknown = true,
+  onProgress = null,
+}) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest()
+    xhr.open('POST', `${API_BASE}/api/videos/upload`)
+    const token = getStoredToken()
+    if (token) {
+      xhr.setRequestHeader('Authorization', `Bearer ${token}`)
+    }
+    xhr.upload.onprogress = (ev) => {
+      if (ev.lengthComputable && typeof onProgress === 'function') {
+        onProgress(Math.round((ev.loaded / ev.total) * 100))
+      }
+    }
+    xhr.onload = () => {
+      let data = null
+      try {
+        data = xhr.responseText ? JSON.parse(xhr.responseText) : null
+      } catch {
+        data = null
+      }
+      if (xhr.status >= 200 && xhr.status < 300) {
+        resolve(data)
+      } else {
+        if (xhr.status === 401 && unauthorizedHandler) {
+          clearStoredAuth()
+          unauthorizedHandler()
+        }
+        const detail = data?.error || data
+        reject(
+          new ApiError(
+            xhr.status,
+            detail?.code || `HTTP_${xhr.status}`,
+            detail?.message || 'Unable to upload video file.',
+            detail?.fields || null,
+          ),
+        )
+      }
+    }
+    xhr.onerror = () => {
+      reject(new ApiError(0, 'NETWORK_ERROR', 'Network error while uploading video.'))
+    }
+    const form = new FormData()
+    form.append('file', file)
+    if (title) form.append('title', String(title))
+    if (cameraId !== null && cameraId !== undefined && cameraId !== '') {
+      form.append('camera_id', String(cameraId))
+    }
+    form.append('recording_time_unknown', recordingTimeUnknown ? 'true' : 'false')
+    if (recordingStartedAt && !recordingTimeUnknown) {
+      form.append('recording_started_at', String(recordingStartedAt))
+    }
+    xhr.send(form)
+  })
+}
+
+export async function updateLibraryVideo(mediaId, payload) {
+  return apiRequest(`/api/videos/${mediaId}`, {
+    method: 'PATCH',
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function deleteLibraryVideo(mediaId) {
+  return apiRequest(`/api/videos/${mediaId}`, {
+    method: 'DELETE',
+  })
+}
+
+export async function selectVideoActiveForCamera(mediaId, cameraId) {
+  return apiRequest(`/api/videos/${mediaId}/select-active`, {
+    method: 'POST',
+    body: JSON.stringify({ camera_id: Number(cameraId) }),
+  })
+}
+
+export async function detectVideoTimeOverlay(mediaId, payload = {}, requestOptions = {}) {
+  return apiRequest(`/api/videos/${mediaId}/time-overlay/detect`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+    ...(requestOptions?.signal ? { signal: requestOptions.signal } : {}),
+  })
+}
+
+export async function processLibraryVideo(mediaId, payload) {
+  return apiRequest(`/api/videos/${mediaId}/process`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function createVideoPlaybackTicket(mediaId) {
+  return apiRequest(`/api/videos/${mediaId}/playback-ticket`, {
+    method: 'POST',
+  })
+}
+
+export async function getVideoOverlay(mediaId, sessionId = null) {
+  const qs = sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : ''
+  return apiRequest(`/api/videos/${mediaId}/overlay${qs}`)
+}
+
+export function buildVideoStreamUrl(mediaId, ticket) {
+  return `${API_BASE}/api/videos/${mediaId}/stream?ticket=${encodeURIComponent(ticket)}`
 }
 
 export async function getRecordedCameraOverlays(cameraId, sessionId = null) {

@@ -35,6 +35,7 @@ from app.schemas.timeline import (
 )
 from app.services.audit_service import record_audit_log
 from app.services.facility_service import build_location_path
+from app.services.source_labels import derive_detection_source, format_camera_snapshot_label
 
 _TIMELINE_AUDIT_THROTTLE_SECONDS = 60.0
 _audit_lock = threading.Lock()
@@ -125,19 +126,32 @@ def _adjust_event_times(
     u_end = (adj_last + timedelta(seconds=u_s)) if (adj_last is not None and u_s is not None) else None
 
     relocated = False
-    if cam is not None:
+    if cam is not None and getattr(cam, "deleted_at", None) is None:
         if row.location_id is not None and cam.location_id is not None and row.location_id != cam.location_id:
             relocated = True
         elif current_cam_location_path and row.location_path_snapshot != current_cam_location_path:
             relocated = True
 
+    cam_code_disp, cam_name_disp, cam_deleted = format_camera_snapshot_label(
+        camera=cam,
+        code_snapshot=row.camera_code_snapshot,
+        name_snapshot=row.camera_name_snapshot,
+    )
+
     links = list(row.track_links or [])
     primary_track = links[0].track if links and links[0].track is not None else None
     local_track_id = int(primary_track.local_track_id) if primary_track is not None else None
+    sess = getattr(row, "processing_session", None)
+    src_type = (sess.source_type if sess is not None else None) or (cam.source_type if cam is not None else None)
+    src_mode = (sess.source_mode if sess is not None else None) or (cam.source_mode if cam is not None else None)
+    _, src_label = derive_detection_source(src_type, src_mode)
 
     return {
         "row": row,
         "cam": cam,
+        "camera_code_disp": cam_code_disp,
+        "camera_name_disp": cam_name_disp,
+        "camera_deleted": cam_deleted,
         "raw_ev": raw_ev,
         "raw_first": raw_first,
         "raw_last": raw_last,
@@ -155,8 +169,9 @@ def _adjust_event_times(
         "camera_relocated": relocated,
         "current_camera_location_path": current_cam_location_path,
         "local_track_id": local_track_id,
-        "source_mode": cam.source_mode if cam is not None else None,
-        "source_type": cam.source_type if cam is not None else None,
+        "source_mode": src_mode,
+        "source_type": src_type,
+        "source_label": src_label,
     }
 
 
@@ -164,6 +179,8 @@ def _build_person_summary(
     person: Person,
     detections: list[Detection],
     cam_map: dict[int, Camera],
+    *,
+    review_policy: str = "required",
 ) -> TimelinePersonSummaryOut:
     verified = 0
     pending = 0
@@ -207,19 +224,31 @@ def _build_person_summary(
         has_reference_image=_has_active_reference_image(person),
         is_read_only=(person.status != "active"),
         total_events=len(detections),
-        verified_count=verified,
-        pending_count=pending,
-        rejected_count=rejected,
+        verified_count=0 if review_policy == "off" else verified,
+        pending_count=0 if review_policy == "off" else pending,
+        rejected_count=0 if review_policy == "off" else rejected,
         unplaced_count=unplaced,
         track_conflict_count=conflicts,
         distinct_cameras_confirmed=len(confirmed_cams),
         first_sighting_at=to_utc_iso(first_sighting_dt),
         last_confirmed_at=to_utc_iso(last_confirmed_item[0]) if last_confirmed_item else None,
         last_confirmed_camera_code=(
-            last_confirmed_item[2].camera_code_snapshot if last_confirmed_item else None
+            format_camera_snapshot_label(
+                camera=last_confirmed_item[3],
+                code_snapshot=last_confirmed_item[2].camera_code_snapshot,
+                name_snapshot=last_confirmed_item[2].camera_name_snapshot,
+            )[0]
+            if last_confirmed_item
+            else None
         ),
         last_confirmed_camera_name=(
-            last_confirmed_item[2].camera_name_snapshot if last_confirmed_item else None
+            format_camera_snapshot_label(
+                camera=last_confirmed_item[3],
+                code_snapshot=last_confirmed_item[2].camera_code_snapshot,
+                name_snapshot=last_confirmed_item[2].camera_name_snapshot,
+            )[1]
+            if last_confirmed_item
+            else None
         ),
         last_confirmed_location_path=(
             last_confirmed_item[2].location_path_snapshot if last_confirmed_item else None
@@ -235,6 +264,7 @@ def list_timeline_persons_sync(
     status_filter: str | None = None,
     with_events_only: bool = False,
     scope: Any = None,
+    settings: Settings | None = None,
 ) -> TimelinePersonListResponse:
     stmt = (
         select(Person)
@@ -275,12 +305,16 @@ def list_timeline_persons_sync(
         if d.person_id is not None:
             by_person[d.person_id].append(d)
 
+    from app.config import get_settings
+    from app.services.analysis.settings_store import get_effective_review_policy
+
+    eff_policy = get_effective_review_policy(db, settings or get_settings())
     summaries: list[TimelinePersonSummaryOut] = []
     for p in persons:
         p_dets = by_person.get(p.id, [])
         if with_events_only and not p_dets:
             continue
-        summaries.append(_build_person_summary(p, p_dets, cams))
+        summaries.append(_build_person_summary(p, p_dets, cams, review_policy=eff_policy))
 
     summaries.sort(
         key=lambda item: (
@@ -306,12 +340,14 @@ def _to_timeline_detection_out(
         person_id=row.person_id,
         case_ref_snapshot=row.case_ref_snapshot,
         camera_id=row.camera_id,
-        camera_code_snapshot=row.camera_code_snapshot,
-        camera_name_snapshot=row.camera_name_snapshot,
+        camera_code_snapshot=item.get("camera_code_disp") or row.camera_code_snapshot,
+        camera_name_snapshot=item.get("camera_name_disp") or row.camera_name_snapshot,
+        camera_deleted=bool(item.get("camera_deleted", False)),
         facility_snapshot=row.facility_snapshot,
         location_path_snapshot=row.location_path_snapshot,
         source_mode=item["source_mode"],
         source_type=item["source_type"],
+        source_label=item.get("source_label") or "Unknown source",
         processing_session_id=row.processing_session_id,
         event_time=to_utc_iso(item["raw_ev"]),
         first_seen_at=to_utc_iso(item["raw_first"]),
@@ -344,6 +380,8 @@ def _to_timeline_detection_out(
             else None
         ),
         sighting_count=int(row.sighting_count),
+        evidence_replacements=int(getattr(row, "evidence_replacements", 0) or 0),
+        bbox_json=dict(getattr(row, "bbox_json", None) or {}),
         review_status=row.review_status,
         has_evidence=bool(
             row.media_id
@@ -438,6 +476,7 @@ def get_person_timeline_sync(
         select(Detection)
         .options(
             joinedload(Detection.media),
+            joinedload(Detection.processing_session),
             joinedload(Detection.track_links).joinedload(TrackEvent.track),
         )
         .where(Detection.person_id == person_id)
@@ -472,7 +511,10 @@ def get_person_timeline_sync(
             l_path = "Unknown location"
         cam_loc_paths[c.id] = (f_name, l_path)
 
-    person_summary = _build_person_summary(person, all_dets, cam_map)
+    from app.services.analysis.settings_store import get_effective_review_policy
+
+    eff_review_policy = get_effective_review_policy(db, settings)
+    person_summary = _build_person_summary(person, all_dets, cam_map, review_policy=eff_review_policy)
 
     allowed_statuses = (
         {"verified"}
@@ -641,12 +683,14 @@ def get_person_timeline_sync(
             TimelineVisitOut(
                 visit_id=f"visit-{idx}",
                 camera_id=first_it["row"].camera_id,
-                camera_code=first_it["row"].camera_code_snapshot,
-                camera_name=first_it["row"].camera_name_snapshot,
+                camera_code=first_it.get("camera_code_disp") or first_it["row"].camera_code_snapshot,
+                camera_name=first_it.get("camera_name_disp") or first_it["row"].camera_name_snapshot,
+                camera_deleted=bool(first_it.get("camera_deleted", False)),
                 facility_name=first_it["row"].facility_snapshot,
                 location_path=first_it["row"].location_path_snapshot,
                 source_type=first_it["source_type"],
                 source_mode=first_it["source_mode"],
+                source_label=first_it.get("source_label") or "Unknown source",
                 first_seen_at=to_utc_iso(v_adj_first) or "",
                 last_seen_at=to_utc_iso(v_adj_last) or "",
                 raw_first_seen_at=to_utc_iso(v_raw_first) or "",
@@ -785,16 +829,21 @@ def get_person_timeline_sync(
     for cid, grp in cam_groups.items():
         first_row: Detection = grp[0]["row"]
         cam_obj = cam_map.get(cid)
+        first_src_type = grp[0].get("source_type") or (cam_obj.source_type if cam_obj else None)
+        first_src_mode = grp[0].get("source_mode") or (cam_obj.source_mode if cam_obj else None)
+        _, cam_rec_src_label = derive_detection_source(first_src_type, first_src_mode)
         placed_times = [it["adj_ev"] for it in grp if it["adj_ev"] is not None]
         camera_records.append(
             TimelineCameraRecordOut(
                 camera_id=cid,
-                camera_code=first_row.camera_code_snapshot,
-                camera_name=first_row.camera_name_snapshot,
+                camera_code=grp[0].get("camera_code_disp") or first_row.camera_code_snapshot,
+                camera_name=grp[0].get("camera_name_disp") or first_row.camera_name_snapshot,
+                camera_deleted=bool(grp[0].get("camera_deleted", False)),
                 facility_name=first_row.facility_snapshot,
                 location_path=first_row.location_path_snapshot,
-                source_type=cam_obj.source_type if cam_obj else None,
-                source_mode=cam_obj.source_mode if cam_obj else None,
+                source_type=first_src_type,
+                source_mode=first_src_mode,
+                source_label=cam_rec_src_label,
                 clock_offset_seconds=int(getattr(cam_obj, "clock_offset_seconds", 0) or 0) if cam_obj else 0,
                 clock_note=getattr(cam_obj, "clock_note", None) if cam_obj else None,
                 event_count=len(grp),
@@ -823,11 +872,12 @@ def get_person_timeline_sync(
 
     eff_review_policy = get_effective_review_policy(db, settings)
     if last_confirmed_out is None and filtered:
-        last_confirmed_caption = (
-            "No human-verified sighting (review is optional in demo mode)"
-            if eff_review_policy == "optional"
-            else "No human-verified sighting yet."
-        )
+        if eff_review_policy == "off":
+            last_confirmed_caption = "Off in demo mode; last detected sighting shown from machine matches."
+        elif eff_review_policy == "optional":
+            last_confirmed_caption = "No human-verified sighting (review is optional in demo mode)"
+        else:
+            last_confirmed_caption = "No human-verified sighting yet."
     else:
         last_confirmed_caption = None
 
@@ -861,7 +911,12 @@ def get_person_timeline_sync(
 
 
 def list_timeline_cameras_sync(db: Session, *, scope: Any = None) -> TimelineCamerasResponse:
-    cam_stmt = select(Camera).options(joinedload(Camera.location)).order_by(Camera.id.asc())
+    cam_stmt = (
+        select(Camera)
+        .options(joinedload(Camera.location))
+        .where(Camera.deleted_at.is_(None))
+        .order_by(Camera.id.asc())
+    )
     det_stmt = select(Detection)
     sess_stmt = select(ProcessingSession)
     if scope is not None and not scope.is_all:
@@ -901,6 +956,7 @@ def list_timeline_cameras_sync(db: Session, *, scope: Any = None) -> TimelineCam
             for d in c_dets
             if d.event_time is not None
         ]
+        _, cam_src_label = derive_detection_source(c.source_type, c.source_mode)
         items.append(
             TimelineCameraSummaryItemOut(
                 camera_id=c.id,
@@ -908,6 +964,7 @@ def list_timeline_cameras_sync(db: Session, *, scope: Any = None) -> TimelineCam
                 camera_name=c.name,
                 source_type=c.source_type,
                 source_mode=c.source_mode,
+                source_label=cam_src_label,
                 status=c.status,
                 location_path=l_path,
                 facility_name=f_name,

@@ -49,6 +49,7 @@ class FakeFaceEngine:
         self,
         *,
         handler: Callable[[np.ndarray], dict[str, Any]] | None = None,
+        ocr_handler: Callable[[np.ndarray, Any, str, str], dict[str, Any]] | None = None,
         dimension: int = 512,
         model_name: str = "buffalo_l/w600k_r50",
         model_version: str = "buffalo_l-fake00000001",
@@ -59,6 +60,7 @@ class FakeFaceEngine:
         if os.environ.get("TESTING") != "1":
             raise RuntimeError("FakeFaceEngine refuses to load unless TESTING=1.")
         self._handler = handler
+        self._ocr_handler = ocr_handler
         self.dimension = int(dimension)
         self.model_name = model_name
         self.model_version = model_version
@@ -182,6 +184,7 @@ class FakeFaceEngine:
         *,
         det_size: int = 640,
         max_faces: int = 20,
+        reid_skip_boxes: list[tuple[float, float, float, float]] | None = None,
     ) -> dict[str, Any]:
         if not self.loaded:
             self.load()
@@ -275,6 +278,7 @@ class FakeFaceEngine:
             model_meta=meta,
             det_size=det_size,
             max_faces=max_faces,
+            reid_skip_boxes=reid_skip_boxes,
         )
         if spec.get("alignment_spec") is not None:
             out["engine"]["alignment_spec"] = spec["alignment_spec"]
@@ -286,14 +290,21 @@ class FakeFaceEngine:
 def _select_providers(device: str, available: list[str]) -> tuple[list[str], str, int]:
     mode = (device or "auto").lower()
     has_cuda = "CUDAExecutionProvider" in available
+    has_dml = "DmlExecutionProvider" in available
     if mode == "cpu":
         return ["CPUExecutionProvider"], "cpu", -1
     if mode == "cuda":
         if not has_cuda:
             raise RuntimeError("FACE_DEVICE=cuda requested, but CUDAExecutionProvider is unavailable in onnxruntime.")
         return ["CUDAExecutionProvider", "CPUExecutionProvider"], "cuda", 0
+    if mode in {"directml", "dml"}:
+        if not has_dml:
+            raise RuntimeError("FACE_DEVICE=directml requested, but DmlExecutionProvider is unavailable in onnxruntime.")
+        return ["DmlExecutionProvider", "CPUExecutionProvider"], "directml", -1
     if has_cuda:
         return ["CUDAExecutionProvider", "CPUExecutionProvider"], "cuda", 0
+    if has_dml:
+        return ["DmlExecutionProvider", "CPUExecutionProvider"], "directml", -1
     return ["CPUExecutionProvider"], "cpu", -1
 
 
@@ -301,7 +312,12 @@ def _load_real_models(cfg: FaceEngineConfig) -> tuple[Any, Any, dict[str, Any]]:
     import onnxruntime as ort
     from insightface.app import FaceAnalysis
 
-    from ai_engine.cnn_model.recognizer import ArcFaceRecognizerWrapper
+    from ai_engine.cnn_model.recognizer import (
+        ALIGNMENT_SPEC,
+        ArcFaceRecognizerWrapper,
+        EMBEDDING_NORMALIZATION,
+        SIMILARITY_METRIC,
+    )
     from ai_engine.face_detection.detector import SCRFDDetectorWrapper
 
     avail = list(ort.get_available_providers())
@@ -314,6 +330,11 @@ def _load_real_models(cfg: FaceEngineConfig) -> tuple[Any, Any, dict[str, Any]]:
 
     intra_threads = max(0, int(getattr(cfg, "ort_intra_op_threads", 0) or 0))
     inter_threads = max(0, int(getattr(cfg, "ort_inter_op_threads", 0) or 0))
+    worker_count = max(1, int(getattr(cfg, "workers", 1) or 1))
+    if intra_threads == 0 and selected_device == "cpu" and worker_count >= 2:
+        intra_threads = max(1, (os.cpu_count() or 4) // max(1, worker_count * 2))
+        if inter_threads == 0:
+            inter_threads = 1
     face_kwargs: dict[str, Any] = {
         "name": load_target,
         "root": str(model_dir),
@@ -343,7 +364,34 @@ def _load_real_models(cfg: FaceEngineConfig) -> tuple[Any, Any, dict[str, Any]]:
     recognizer = ArcFaceRecognizerWrapper(rec_model, pack_name=cfg.model_name)
 
     providers_in_use = recognizer.providers_in_use or detector.providers_in_use or providers
-    actual_device = "cuda" if "CUDAExecutionProvider" in providers_in_use else "cpu"
+    actual_device = (
+        "cuda"
+        if "CUDAExecutionProvider" in providers_in_use
+        else "directml"
+        if "DmlExecutionProvider" in providers_in_use
+        else "cpu"
+    )
+
+    onnx_dir = next(
+        (d for d in (direct_dir, model_dir / "models" / cfg.model_name) if d.is_dir() and list(d.glob("*.onnx"))),
+        None,
+    )
+    onnx_files: list[dict[str, Any]] = []
+    if onnx_dir is not None:
+        import hashlib as _hl  # noqa: PLC0415
+
+        for p in sorted(onnx_dir.glob("*.onnx")):
+            h = _hl.sha256()
+            with p.open("rb") as fh:
+                for chunk in iter(lambda: fh.read(65536), b""):
+                    h.update(chunk)
+            onnx_files.append(
+                {
+                    "name": p.name,
+                    "size_bytes": int(p.stat().st_size),
+                    "sha256": h.hexdigest(),
+                }
+            )
 
     meta = {
         "state": "ready",
@@ -352,6 +400,10 @@ def _load_real_models(cfg: FaceEngineConfig) -> tuple[Any, Any, dict[str, Any]]:
         "dimension": recognizer.dimension,
         "detector_name": detector.detector_name,
         "detector_version": detector.detector_version,
+        "alignment_spec": ALIGNMENT_SPEC,
+        "embedding_normalization": EMBEDDING_NORMALIZATION,
+        "similarity_metric": SIMILARITY_METRIC,
+        "onnx_files": onnx_files,
         "device": actual_device,
         "providers_in_use": providers_in_use,
         "ort_intra_op_threads": intra_threads,
@@ -405,15 +457,33 @@ def _worker_main(conn: Any, cfg_dict: dict[str, Any]) -> None:
                 elif cmd == "analyze_frame":
                     status_meta = _ensure_loaded()
                     bgr = np.frombuffer(req["bgr_bytes"], dtype=np.uint8).reshape(req["shape"])
+                    eff_det_sz = req.get("det_size")
+                    # SCRFD ONNX Reshape_223 fails on non-640 shapes under DirectML; lock 640 when on DirectML
+                    if status_meta.get("device") == "directml" and eff_det_sz and int(eff_det_sz) != 640:
+                        eff_det_sz = 640
                     result = run_frame_analysis(
                         bgr_image=bgr,
                         detector=detector,
                         recognizer=recognizer,
                         model_meta={k: v for k, v in status_meta.items() if k != "last_error" and k != "state"},
-                        det_size=req.get("det_size"),
+                        det_size=eff_det_sz,
                         max_faces=int(req.get("max_faces") or 20),
+                        reid_skip_boxes=req.get("reid_skip_boxes"),
                     )
                     conn.send({"ok": True, "status": status_meta, "result": result})
+                elif cmd == "ocr_region":
+                    from ai_engine.ocr.clock_reader import get_ocr_info, read_timestamp_from_bgr
+
+                    bgr = np.frombuffer(req["bgr_bytes"], dtype=np.uint8).reshape(req["shape"])
+                    result = read_timestamp_from_bgr(
+                        bgr,
+                        roi_norm=req.get("roi_norm"),
+                        date_format=str(req.get("date_format") or "auto"),
+                        timezone_name=str(req.get("timezone_name") or "UTC"),
+                    )
+                    ocr_meta = get_ocr_info()
+                    cur_meta = dict(meta) if meta is not None else {"state": "not_loaded"}
+                    conn.send({"ok": True, "status": {**cur_meta, **ocr_meta}, "result": result})
                 else:
                     conn.send({"ok": False, "code": "ENGINE_ERROR", "message": f"Unknown worker command: {cmd}"})
             except Exception as exc:
@@ -453,6 +523,7 @@ class FaceEngineClient:
             {"proc": None, "conn": None, "lock": threading.Lock()}
             for _ in range(self._worker_count)
         ]
+        self._ocr_slot: dict[str, Any] = {"proc": None, "conn": None, "lock": threading.Lock()}
         self._rr_lock = threading.Lock()
         self._rr_index = 0
         self._counter_lock = threading.Lock()
@@ -489,6 +560,9 @@ class FaceEngineClient:
         self._slots[0]["conn"] = value
 
     def status(self) -> dict[str, Any]:
+        from ai_engine.ocr.clock_reader import get_ocr_info
+
+        ocr_info = get_ocr_info()
         return {
             "state": self._state,
             "model_name": self._meta.get("model_name"),
@@ -496,12 +570,18 @@ class FaceEngineClient:
             "dimension": self._meta.get("dimension"),
             "detector": self._meta.get("detector_name"),
             "detector_version": self._meta.get("detector_version"),
+            "alignment_spec": self._meta.get("alignment_spec"),
+            "embedding_normalization": self._meta.get("embedding_normalization"),
+            "similarity_metric": self._meta.get("similarity_metric"),
+            "onnx_files": list(self._meta.get("onnx_files") or []),
             "device": self._meta.get("device"),
             "providers_in_use": list(self._meta.get("providers_in_use") or []),
             "preload": self.config.preload,
             "workers": self._worker_count,
             "ort_intra_op_threads": int(self._meta.get("ort_intra_op_threads", self.config.ort_intra_op_threads)),
             "ort_inter_op_threads": int(self._meta.get("ort_inter_op_threads", self.config.ort_inter_op_threads)),
+            "ocr_available": bool(ocr_info.get("ocr_available", False)),
+            "ocr_engine": ocr_info.get("ocr_engine"),
             "last_error": self._last_error,
         }
 
@@ -514,6 +594,8 @@ class FaceEngineClient:
         for slot in self._slots:
             with slot["lock"]:
                 self._terminate_slot(slot)
+        with self._ocr_slot["lock"]:
+            self._terminate_slot(self._ocr_slot)
 
     def _next_slot(self) -> dict[str, Any]:
         if len(self._slots) == 1:
@@ -523,7 +605,7 @@ class FaceEngineClient:
             self._rr_index += 1
             return slot
 
-    def _spawn_slot(self, slot: dict[str, Any]) -> None:
+    def _spawn_slot(self, slot: dict[str, Any], *, ocr_only: bool = False) -> None:
         parent_conn, child_conn = self._ctx.Pipe(duplex=True)
         cfg_dict = {
             "model_name": self.config.model_name,
@@ -533,10 +615,10 @@ class FaceEngineClient:
             "min_det_score": self.config.min_det_score,
             "job_timeout_seconds": self.config.job_timeout_seconds,
             "max_pending_jobs": self.config.max_pending_jobs,
-            "preload": self.config.preload,
-            "workers": self._worker_count,
-            "ort_intra_op_threads": int(self.config.ort_intra_op_threads),
-            "ort_inter_op_threads": int(self.config.ort_inter_op_threads),
+            "preload": False if ocr_only else self.config.preload,
+            "workers": 1 if ocr_only else self._worker_count,
+            "ort_intra_op_threads": 1 if ocr_only else int(self.config.ort_intra_op_threads),
+            "ort_inter_op_threads": 1 if ocr_only else int(self.config.ort_inter_op_threads),
         }
         proc = self._ctx.Process(target=self._worker_target, args=(child_conn, cfg_dict), daemon=True)
         proc.start()
@@ -595,21 +677,24 @@ class FaceEngineClient:
 
     def _send_ipc(self, payload: dict[str, Any], slot: dict[str, Any] | None = None) -> dict[str, Any]:
         target = slot or self._slots[0]
+        is_face_job = payload.get("cmd") != "ocr_region"
         for attempt in range(2):
             if target["proc"] is None or not target["proc"].is_alive() or target["conn"] is None:
                 self._terminate_slot(target, force=True)
-                self._spawn_slot(target)
+                self._spawn_slot(target, ocr_only=not is_face_job)
 
-            if self._state in {"not_loaded", "error"}:
+            if is_face_job and self._state in {"not_loaded", "error"}:
                 self._state = "loading"
 
             try:
                 target["conn"].send(payload)
                 if not target["conn"].poll(self.config.job_timeout_seconds):
                     self._terminate_slot(target, force=True)
-                    self._state = "error"
-                    self._last_error = f"Face engine job timed out after {self.config.job_timeout_seconds:.0f}s."
-                    raise FaceEngineError("ENGINE_TIMEOUT", self._last_error, http_status=504)
+                    if is_face_job:
+                        self._state = "error"
+                        self._last_error = f"Face engine job timed out after {self.config.job_timeout_seconds:.0f}s."
+                        raise FaceEngineError("ENGINE_TIMEOUT", self._last_error, http_status=504)
+                    raise FaceEngineError("OCR_TIMEOUT", "OCR worker job timed out.", http_status=504)
                 resp = target["conn"].recv()
             except FaceEngineError:
                 raise
@@ -618,14 +703,16 @@ class FaceEngineClient:
                 if attempt == 0:
                     logger.warning("Face engine worker crashed (%s); recreating once and retrying.", type(exc).__name__)
                     continue
-                self._state = "error"
-                self._last_error = "Face inference worker process crashed repeatedly."
-                raise FaceEngineError("ENGINE_UNAVAILABLE", self._last_error, http_status=503) from exc
+                if is_face_job:
+                    self._state = "error"
+                    self._last_error = "Face inference worker process crashed repeatedly."
+                raise FaceEngineError("ENGINE_UNAVAILABLE", "Face inference worker process crashed repeatedly.", http_status=503) from exc
 
             if not resp.get("ok"):
                 msg = resp.get("message") or "Face recognition engine unavailable."
-                self._state = "error"
-                self._last_error = msg
+                if is_face_job:
+                    self._state = "error"
+                    self._last_error = msg
                 raise FaceEngineError(
                     resp.get("code") or "ENGINE_UNAVAILABLE",
                     f"Face engine unavailable: {msg}. Verify model pack '{self.config.model_name}' in FACE_MODEL_DIR.",
@@ -633,21 +720,26 @@ class FaceEngineClient:
                 )
 
             status_meta = resp.get("status") or {}
-            self._state = "ready"
-            self._last_error = None
-            self._meta.update(
-                {
-                    "model_name": status_meta.get("model_name"),
-                    "model_version": status_meta.get("model_version"),
-                    "dimension": status_meta.get("dimension"),
-                    "detector_name": status_meta.get("detector_name"),
-                    "detector_version": status_meta.get("detector_version"),
-                    "device": status_meta.get("device"),
-                    "providers_in_use": status_meta.get("providers_in_use") or [],
-                    "ort_intra_op_threads": int(status_meta.get("ort_intra_op_threads", self.config.ort_intra_op_threads)),
-                    "ort_inter_op_threads": int(status_meta.get("ort_inter_op_threads", self.config.ort_inter_op_threads)),
-                }
-            )
+            if is_face_job or status_meta.get("state") == "ready":
+                self._state = "ready"
+                self._last_error = None
+                self._meta.update(
+                    {
+                        "model_name": status_meta.get("model_name"),
+                        "model_version": status_meta.get("model_version"),
+                        "dimension": status_meta.get("dimension"),
+                        "detector_name": status_meta.get("detector_name"),
+                        "detector_version": status_meta.get("detector_version"),
+                        "alignment_spec": status_meta.get("alignment_spec"),
+                        "embedding_normalization": status_meta.get("embedding_normalization"),
+                        "similarity_metric": status_meta.get("similarity_metric"),
+                        "onnx_files": list(status_meta.get("onnx_files") or []),
+                        "device": status_meta.get("device"),
+                        "providers_in_use": status_meta.get("providers_in_use") or [],
+                        "ort_intra_op_threads": int(status_meta.get("ort_intra_op_threads", self.config.ort_intra_op_threads)),
+                        "ort_inter_op_threads": int(status_meta.get("ort_inter_op_threads", self.config.ort_inter_op_threads)),
+                    }
+                )
             return resp
 
         raise FaceEngineError("ENGINE_UNAVAILABLE", "Face inference worker failed.", http_status=503)
@@ -730,6 +822,7 @@ class FaceEngineClient:
         *,
         det_size: int | None = None,
         max_faces: int = 20,
+        reid_skip_boxes: list[tuple[float, float, float, float]] | None = None,
     ) -> dict[str, Any]:
         if not isinstance(bgr_image, np.ndarray) or bgr_image.ndim != 3 or bgr_image.shape[2] != 3:
             raise ValueError("analyze_frame requires an (H, W, 3) uint8 BGR numpy array.")
@@ -750,7 +843,10 @@ class FaceEngineClient:
                         raise
                     self._meta.update(meta)
                 result = self._testing_fake.analyze_frame(
-                    frame_u8, det_size=eff_det_size, max_faces=max_faces
+                    frame_u8,
+                    det_size=eff_det_size,
+                    max_faces=max_faces,
+                    reid_skip_boxes=reid_skip_boxes,
                 )
                 self._state = "ready"
                 self._last_error = None
@@ -767,8 +863,53 @@ class FaceEngineClient:
                     "shape": tuple(frame_u8.shape),
                     "det_size": eff_det_size,
                     "max_faces": int(max_faces),
+                    "reid_skip_boxes": reid_skip_boxes,
                 },
                 slot=sl,
             )
         )
         return resp["result"]
+
+    def ocr_region(
+        self,
+        bgr_image: np.ndarray,
+        *,
+        roi_norm: dict[str, Any] | tuple[float, float, float, float] | None = None,
+        date_format: str = "auto",
+        timezone_name: str = "UTC",
+    ) -> dict[str, Any]:
+        if not isinstance(bgr_image, np.ndarray) or bgr_image.ndim != 3 or bgr_image.shape[2] != 3:
+            raise ValueError("ocr_region requires an (H, W, 3) uint8 BGR numpy array.")
+        frame_u8 = np.ascontiguousarray(bgr_image, dtype=np.uint8)
+
+        if self._testing_fake is not None:
+            def _fake_ocr() -> dict[str, Any]:
+                if os.environ.get("TESTING") != "1":
+                    raise RuntimeError("FakeFaceEngine disabled outside TESTING=1.")
+                if getattr(self._testing_fake, "_ocr_handler", None) is not None:
+                    return self._testing_fake._ocr_handler(frame_u8, roi_norm, date_format, timezone_name)  # type: ignore[misc]
+                from ai_engine.ocr.clock_reader import read_timestamp_from_bgr
+
+                return read_timestamp_from_bgr(
+                    frame_u8,
+                    roi_norm=roi_norm,
+                    date_format=date_format,
+                    timezone_name=timezone_name,
+                )
+
+            with self._ocr_slot["lock"]:
+                return _fake_ocr()
+
+        with self._ocr_slot["lock"]:
+            resp = self._send_ipc(
+                {
+                    "cmd": "ocr_region",
+                    "bgr_bytes": frame_u8.tobytes(),
+                    "shape": tuple(frame_u8.shape),
+                    "roi_norm": roi_norm,
+                    "date_format": str(date_format or "auto"),
+                    "timezone_name": str(timezone_name or "UTC"),
+                },
+                slot=self._ocr_slot,
+            )
+            return resp["result"]

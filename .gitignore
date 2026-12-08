@@ -7,6 +7,8 @@ backend/.env
 # Virtual environments & dependencies
 .venv/
 venv/
+backend/.venv-gpu/
+.venv-gpu/
 node_modules/
 __pycache__/
 *.py[cod]

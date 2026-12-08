@@ -43,6 +43,7 @@ vi.mock('../services/api', () => ({
   getSecurityCheck: vi.fn(),
   runSecurityCheck: vi.fn(),
   getDashboardSummary: vi.fn(),
+  getDashboardLatestDetections: vi.fn(),
   getDashboardSeries: vi.fn(),
   getTimelinePersons: vi.fn(),
   getPersonTimeline: vi.fn(),
@@ -333,10 +334,11 @@ describe('Phase 10A UI: Login Lockout, Forced Password Change, Idle Warning, Mod
     )
 
     cleanup()
-    // DetectionDetailModal without biometric_view or review permissions
+    // DetectionDetailModal in operational mode without biometric_view or review permissions
+    const opRestrictedReview = { ...RESTRICTED_OP, deployment_mode: 'operational', review_policy: 'required' }
     const { container } = render(
       <ToastProvider>
-        <AuthProvider initialUser={RESTRICTED_OP}>
+        <AuthProvider initialUser={opRestrictedReview}>
           <DetectionDetailModal
             detail={{
               id: 42,

@@ -157,7 +157,9 @@ export function Timeline({
   unplacedEvents = [],
   disclaimer = '',
   onInspectDetection = null,
+  reviewPolicy = 'required',
 }) {
+  const reviewOff = reviewPolicy === 'off'
   const hasTimestampedVisits = visits && visits.length > 0
   const hasUnplaced = unplacedEvents && unplacedEvents.length > 0
 
@@ -175,7 +177,8 @@ export function Timeline({
   return (
     <div className="space-y-5">
       <div className="rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs text-slate-700">
-        {disclaimer || DEFAULT_DISCLAIMER} A cosine similarity score is not a probability; human review is required.
+        {disclaimer || DEFAULT_DISCLAIMER}{' '}
+        {reviewOff ? 'A cosine similarity score is not a probability.' : 'A cosine similarity score is not a probability; human review is required.'}
       </div>
 
       {hasTimestampedVisits && (
@@ -201,7 +204,7 @@ export function Timeline({
               >
                 <span
                   className={`absolute -left-[33px] top-5 h-4 w-4 rounded-full border-2 border-white ${
-                    hasConfirmed ? 'bg-emerald-500' : hasPending ? 'bg-amber-500' : 'bg-slate-400'
+                    reviewOff ? 'bg-sky-500' : hasConfirmed ? 'bg-emerald-500' : hasPending ? 'bg-amber-500' : 'bg-slate-400'
                   }`}
                 />
 
@@ -212,9 +215,9 @@ export function Timeline({
                         <Camera className="h-4 w-4 text-slate-500" />
                         {visit.camera_code} — {visit.camera_name}
                       </span>
-                      {visit.source_type && visit.source_mode && (
-                        <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-mono text-slate-700">
-                          {visit.source_type}/{visit.source_mode}
+                      {(visit.source_label || (visit.source_type && visit.source_mode)) && (
+                        <span className="rounded bg-slate-100 border border-slate-200 px-1.5 py-0.5 text-[10px] font-medium text-slate-700">
+                          {visit.source_label || `${visit.source_type}/${visit.source_mode}`}
                         </span>
                       )}
                       {visit.is_first_sighting && (
@@ -222,7 +225,7 @@ export function Timeline({
                           First Sighting
                         </span>
                       )}
-                      {visit.is_last_confirmed_sighting && (
+                      {!reviewOff && visit.is_last_confirmed_sighting && (
                         <span className="rounded-full bg-emerald-600 px-2.5 py-0.5 text-[11px] font-semibold text-white">
                           Last Confirmed Sighting
                         </span>
@@ -330,7 +333,11 @@ export function Timeline({
                             <span className="text-[11px] text-slate-500">
                               (similarity score, not a probability • thresh {Number(det.threshold_used).toFixed(2)})
                             </span>
-                            <StatusBadge status={det.review_status} />
+                            {reviewOff ? (
+                              <StatusBadge status="detected" label="Detected" />
+                            ) : (
+                              <StatusBadge status={det.review_status} />
+                            )}
                           </div>
 
                           <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-600">
@@ -340,6 +347,11 @@ export function Timeline({
                             </span>
                             {det.detection_ref && <span className="font-mono text-slate-500">• {det.detection_ref}</span>}
                             <span>• sightings: {det.sighting_count}</span>
+                            {det.source_label && (
+                              <span className="rounded bg-slate-100 border border-slate-200 px-1.5 py-0.5 text-[10px] text-slate-700">
+                                {det.source_label}
+                              </span>
+                            )}
                             {det.local_track_id !== null && det.local_track_id !== undefined && (
                               <span
                                 className="rounded bg-slate-200/80 px-1.5 py-0.5 font-mono text-[10px] text-slate-800"
@@ -379,7 +391,7 @@ export function Timeline({
                           className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-100"
                         >
                           <Eye className="h-3.5 w-3.5" />
-                          Inspect / Review
+                          {reviewOff ? 'Inspect' : 'Inspect / Review'}
                         </button>
                       )}
                     </div>
@@ -418,7 +430,11 @@ export function Timeline({
                     <div className="flex flex-wrap items-center gap-1.5">
                       <span className="font-mono font-bold text-slate-900">{det.camera_code_snapshot}</span>
                       <span className="text-slate-700">{det.camera_name_snapshot}</span>
-                      <StatusBadge status={det.review_status} />
+                      {reviewOff ? (
+                        <StatusBadge status="detected" label="Detected" />
+                      ) : (
+                        <StatusBadge status={det.review_status} />
+                      )}
                     </div>
                     <p className="text-[11px] text-slate-600">{det.location_path_snapshot}</p>
                     <p className="text-[11px] font-mono text-amber-900">
@@ -437,7 +453,7 @@ export function Timeline({
                     className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
                   >
                     <Eye className="h-3.5 w-3.5" />
-                    Inspect / Review
+                    {reviewOff ? 'Inspect' : 'Inspect / Review'}
                   </button>
                 )}
               </div>

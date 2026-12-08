@@ -39,8 +39,10 @@ const PLAYBACK_SPEED_OPTIONS = [
   { value: '4', label: '4x' },
 ]
 
-export function ProcessingPage() {
-  const { user, role, hasPermission } = useAuth()
+export function ProcessingPage({ showHeader = true } = {}) {
+  const { user, role, hasPermission, reviewPolicy, liveOverlay, deploymentMode } = useAuth()
+  const reviewOff = reviewPolicy === 'off'
+  const isOperationalMode = deploymentMode === 'operational'
   const canControlProcessing = typeof hasPermission === 'function' ? hasPermission('processing_control') : true
   const { addToast } = useToast()
   const { streamStates, wsConnected } = useStreamStatus(true)
@@ -215,6 +217,7 @@ export function ProcessingPage() {
   return (
     <div className="space-y-6">
       {/* Header */}
+      {showHeader && (
       <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
@@ -257,9 +260,14 @@ export function ProcessingPage() {
 
         <div className="rounded-lg border border-sky-200 bg-sky-50/70 px-3 py-2 text-xs text-sky-950 flex items-center gap-2">
           <Info className="h-4 w-4 text-sky-700 shrink-0" />
-          <span>Candidates are not identity decisions. Every candidate needs human review. Unmatched faces are not stored.</span>
+          <span>
+            {reviewOff
+              ? 'Candidates are not identity decisions. Scores are cosine similarities only. Unmatched faces are not stored.'
+              : 'Candidates are not identity decisions. Every candidate needs human review. Unmatched faces are not stored.'}
+          </span>
         </div>
       </div>
+      )}
 
       {/* Live Preview Panel (when selected) */}
       {previewCamera && (
@@ -293,6 +301,8 @@ export function ProcessingPage() {
                 <FaceOverlayFrame
                   frame={previewDisplayFrame}
                   analysis={previewDisplayAnalysis}
+                  liveOverlay={liveOverlay}
+                  isOperationalMode={isOperationalMode}
                   alt={`Processed preview frame ${previewDisplayFrame.seq} from ${previewCamera.camera_id}`}
                 />
               ) : (

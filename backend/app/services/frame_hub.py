@@ -48,18 +48,68 @@ class FramePreviewHub:
         ctrl_queue_maxsize: int = 64,
         clock: Callable[[], float] = time.monotonic,
         overlay_config_getter: Callable[[], dict[str, bool]] | None = None,
+        is_operational: bool = False,
     ) -> None:
         self.ticket_ttl_seconds = ticket_ttl_seconds
         self.queue_maxsize = queue_maxsize
         self.ctrl_queue_maxsize = ctrl_queue_maxsize
         self._clock = clock
         self._overlay_config_getter = overlay_config_getter
+        self._is_operational = bool(is_operational)
         self._tickets: dict[str, FrameTicketRecord] = {}
         self._subscribers: dict[int, dict[str, _FrameSubscriber]] = {}
         self._recorded_overlays: dict[int, tuple[str | None, deque[dict[str, Any]]]] = {}
 
     def clear_camera_overlays(self, camera_id: int) -> None:
         self._recorded_overlays.pop(int(camera_id), None)
+
+    def evict_person(self, person_id: int) -> int:
+        """Downgrade any cached recorded overlay entries for a removed/erased person immediately."""
+        pid = int(person_id)
+        changed = 0
+        for _cam_id, (_sess_id, buf) in list(self._recorded_overlays.items()):
+            for payload in list(buf):
+                faces = payload.get("faces")
+                if not isinstance(faces, list):
+                    continue
+                for idx, face in enumerate(faces):
+                    if not isinstance(face, dict):
+                        continue
+                    face_pid = face.get("person_id")
+                    raw_cand_pid = face.get("_candidate_person_id")
+                    cand = face.get("candidate") if isinstance(face.get("candidate"), dict) else None
+                    cand_pid = cand.get("person_id") if cand else None
+                    matches_pid = False
+                    for candidate_pid in (face_pid, raw_cand_pid, cand_pid):
+                        if candidate_pid is not None:
+                            try:
+                                if int(candidate_pid) == pid:
+                                    matches_pid = True
+                                    break
+                            except (TypeError, ValueError):
+                                continue
+                    if matches_pid:
+                        cleaned = dict(face)
+                        cleaned["kind"] = "no_match"
+                        cleaned["status"] = "no_match"
+                        cleaned["person_id"] = None
+                        cleaned["person_ref"] = None
+                        cleaned["case_ref"] = None
+                        cleaned["label"] = None
+                        cleaned["display_name"] = None
+                        cleaned["case_type"] = None
+                        cleaned["score"] = None
+                        cleaned["similarity"] = None
+                        cleaned["uncertain"] = False
+                        cleaned["ambiguous"] = False
+                        cleaned["candidate"] = None
+                        cleaned.pop("_candidate_display_name", None)
+                        cleaned.pop("_candidate_person_ref", None)
+                        cleaned.pop("_candidate_case_type", None)
+                        cleaned.pop("_candidate_person_id", None)
+                        faces[idx] = cleaned
+                        changed += 1
+        return changed
 
     def get_recorded_overlays(
         self,
@@ -80,14 +130,15 @@ class FramePreviewHub:
                 item,
                 can_view_biometric=can_view_biometric,
                 overlay_cfg=overlay_cfg,
+                is_operational=self._is_operational,
             )
             for item in buf
         ]
 
-    def attach_overlay_config_getter(self, getter: Callable[[], dict[str, bool]]) -> None:
+    def attach_overlay_config_getter(self, getter: Callable[[], dict[str, Any]]) -> None:
         self._overlay_config_getter = getter
 
-    def _get_overlay_config(self) -> dict[str, bool]:
+    def _get_overlay_config(self) -> dict[str, Any]:
         if self._overlay_config_getter is not None:
             try:
                 cfg = self._overlay_config_getter()
@@ -97,9 +148,15 @@ class FramePreviewHub:
                 pass
         return {
             "show_names": False,
-            "show_score": True,
+            "uncertain_shows_name": False,
+            "show_score": False,
             "show_no_match_label": False,
             "show_landmarks": False,
+            "overlay_style": "reference",
+            "name_bar_size": "standard",
+            "show_unregistered_boxes": False,
+            "show_case_type_tag": False,
+            "snapshot_draw_box": False,
         }
 
     def issue_ticket(
@@ -295,14 +352,28 @@ class FramePreviewHub:
                 pass
 
     @staticmethod
+    def _sanitize_case_type(raw_val: Any) -> str | None:
+        if raw_val is None:
+            return None
+        txt = str(raw_val).strip().lower()
+        if not txt or "suspect" in txt:
+            return None
+        if txt in {"missing_child", "criminal", "other"}:
+            return txt
+        return None
+
+    @staticmethod
     def _personalize_analysis_payload(
         payload: dict[str, Any],
         *,
         can_view_biometric: bool,
-        overlay_cfg: dict[str, bool],
+        overlay_cfg: dict[str, Any],
+        is_operational: bool = False,
     ) -> dict[str, Any]:
         show_names = bool(overlay_cfg.get("show_names", False))
+        uncertain_shows_name = (False if is_operational else bool(overlay_cfg.get("uncertain_shows_name", False)))
         show_landmarks = bool(overlay_cfg.get("show_landmarks", False))
+        show_case_type_tag = bool(overlay_cfg.get("show_case_type_tag", False))
         allow_identity = bool(can_view_biometric)
         allow_name_label = allow_identity and show_names
 
@@ -314,17 +385,48 @@ class FramePreviewHub:
             face_item: dict[str, Any] = {
                 "bbox_norm": raw_face.get("bbox_norm"),
                 "kind": kind,
+                "person_id": None,
                 "label": None,
                 "person_ref": None,
                 "score": raw_face.get("score"),
+                "uncertain": bool(raw_face.get("uncertain", False)),
+                "ambiguous": bool(raw_face.get("ambiguous", False)),
                 "local_track_id": raw_face.get("local_track_id"),
             }
-            if kind == "candidate" and allow_identity:
+            is_unc = bool(kind == "uncertain" or face_item["uncertain"] or face_item["ambiguous"])
+            if kind == "candidate" and not is_unc and allow_identity:
+                raw_pid = raw_face.get("person_id")
+                if raw_pid is None:
+                    raw_pid = raw_face.get("_candidate_person_id")
+                if raw_pid is None and isinstance(raw_face.get("candidate"), dict):
+                    raw_pid = raw_face["candidate"].get("person_id")
+                if raw_pid is not None:
+                    try:
+                        face_item["person_id"] = int(raw_pid)
+                    except (TypeError, ValueError):
+                        face_item["person_id"] = None
                 if allow_name_label:
                     face_item["label"] = raw_face.get("_candidate_display_name") or raw_face.get("label")
                 ref = raw_face.get("_candidate_person_ref") or raw_face.get("person_ref") or raw_face.get("case_ref")
                 face_item["person_ref"] = ref
                 face_item["case_ref"] = ref
+                if show_case_type_tag:
+                    ctype = FramePreviewHub._sanitize_case_type(
+                        raw_face.get("_candidate_case_type") or raw_face.get("case_type")
+                    )
+                    if ctype:
+                        face_item["case_type"] = ctype
+            elif kind == "uncertain" and allow_identity and allow_name_label and uncertain_shows_name:
+                face_item["label"] = raw_face.get("_candidate_display_name") or raw_face.get("label")
+                ref = raw_face.get("_candidate_person_ref") or raw_face.get("person_ref") or raw_face.get("case_ref")
+                face_item["person_ref"] = ref
+                face_item["case_ref"] = ref
+                if show_case_type_tag:
+                    ctype = FramePreviewHub._sanitize_case_type(
+                        raw_face.get("_candidate_case_type") or raw_face.get("case_type")
+                    )
+                    if ctype:
+                        face_item["case_type"] = ctype
             if show_landmarks:
                 lms = raw_face.get("landmarks_norm") or raw_face.get("landmarks")
                 face_item["landmarks"] = lms
@@ -361,6 +463,7 @@ class FramePreviewHub:
                 payload,
                 can_view_biometric=sub.can_view_biometric,
                 overlay_cfg=overlay_cfg,
+                is_operational=self._is_operational,
             )
             if sub.ctrl_queue.full():
                 try:

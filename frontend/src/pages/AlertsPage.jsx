@@ -45,6 +45,10 @@ function defaultBrowserTz() {
 export function AlertsPage() {
   const { addToast } = useToast()
   const { latestAlerts, refreshSummary } = useNotifications()
+  const authCtx = useContext(AuthContext)
+  const userRole = authCtx?.role || 'operator'
+  const reviewPolicy = authCtx?.reviewPolicy || 'off'
+  const [ackAllBusy, setAckAllBusy] = useState(false)
 
   const [activeTab, setActiveTab] = useState('all')
   const [statusFilter, setStatusFilter] = useState('all')
@@ -65,10 +69,18 @@ export function AlertsPage() {
     return Array.from(new Set([b, 'UTC', 'Asia/Kolkata', 'Europe/London', 'America/New_York']))
   }, [])
 
+  const visibleTabs = useMemo(() => {
+    if (reviewPolicy === 'off') {
+      return TABS.filter((tab) => tab.id !== 'potential_match')
+    }
+    return TABS
+  }, [reviewPolicy])
+  const effectiveTab = reviewPolicy === 'off' && activeTab === 'potential_match' ? 'all' : activeTab
+
   const fetcher = useCallback(async () => {
     const [alertsRes, summaryRes, camerasRes] = await Promise.all([
       getAlerts({
-        alert_type: activeTab,
+        alert_type: effectiveTab,
         status: statusFilter,
         priority: priorityFilter,
         camera_id: cameraFilter,
@@ -86,7 +98,7 @@ export function AlertsPage() {
       summary: summaryRes || {},
       cameras: camerasRes || [],
     }
-  }, [activeTab, statusFilter, priorityFilter, cameraFilter, fromDate, toDate, tzName, page])
+  }, [effectiveTab, statusFilter, priorityFilter, cameraFilter, fromDate, toDate, tzName, page])
 
   const { data, loading, error, reload } = useAsyncData(fetcher)
 
@@ -140,17 +152,12 @@ export function AlertsPage() {
     }
   }
 
-  const authCtx = useContext(AuthContext)
-  const userRole = authCtx?.role || 'operator'
-  const reviewPolicy = authCtx?.reviewPolicy || 'optional'
-  const [ackAllBusy, setAckAllBusy] = useState(false)
-
   const handleAcknowledgeAll = async () => {
     setAckAllBusy(true)
     try {
       const ackFn = typeof api.acknowledgeAllAlerts === 'function' ? api.acknowledgeAllAlerts : null
       if (!ackFn) return
-      const res = await ackFn({ alertType: activeTab !== 'all' ? activeTab : 'all' })
+      const res = await ackFn({ alertType: effectiveTab !== 'all' ? effectiveTab : 'all' })
       addToast(`Marked ${res?.acknowledged_count ?? 0} alert(s) as seen.`, 'success')
       await Promise.all([reload(), refreshSummary()])
     } catch (err) {
@@ -214,10 +221,19 @@ export function AlertsPage() {
         <StatCard title="Unacked Escalation Due" value={summary.unacked_warn_count ?? 0} accent={(summary.unacked_warn_count ?? 0) > 0 ? 'amber' : 'emerald'} />
       </div>
 
+      {reviewPolicy === 'off' && (
+        <div
+          data-testid="alerts-review-off-notice"
+          className="rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 text-xs text-slate-700"
+        >
+          Potential-match alerts are disabled here. Only camera status alerts appear.
+        </div>
+      )}
+
       {/* Tabs */}
       <div className="flex flex-wrap gap-2 border-b border-slate-200 pb-2" role="tablist" aria-label="Alert types">
-        {TABS.map((tab) => {
-          const active = activeTab === tab.id
+        {visibleTabs.map((tab) => {
+          const active = effectiveTab === tab.id
           return (
             <button
               key={tab.id}
@@ -405,15 +421,17 @@ export function AlertsPage() {
                         <span
                           data-testid={`alert-unacked-age-${al.id}`}
                           className={`inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-semibold ${
-                            isWarnAge && reviewPolicy !== 'optional'
+                            isWarnAge && reviewPolicy !== 'optional' && reviewPolicy !== 'off'
                               ? 'bg-red-100 text-red-900'
                               : 'bg-slate-100 text-slate-700'
                           }`}
                         >
                           <Clock className="h-3 w-3" />
-                          {reviewPolicy === 'optional'
-                            ? `Unacknowledged for ${ageMins} min (optional in demo)`
-                            : `Unacknowledged for ${ageMins} min`}
+                          {reviewPolicy === 'off'
+                            ? `Unacknowledged for ${ageMins} min`
+                            : reviewPolicy === 'optional'
+                              ? `Unacknowledged for ${ageMins} min (optional in demo)`
+                              : `Unacknowledged for ${ageMins} min`}
                         </span>
                       )}
                       {moreCount > 0 && (
@@ -423,9 +441,16 @@ export function AlertsPage() {
                       )}
                     </div>
 
-                    <p className="text-xs text-slate-800">
-                      <strong className="font-mono">{al.camera_code || 'Camera'}</strong> — {al.camera_name} •{' '}
-                      {al.location_path}
+                    <p className="text-xs text-slate-800 flex flex-wrap items-center gap-1.5">
+                      <span>
+                        <strong className="font-mono">{al.camera_code || 'Camera'}</strong> — {al.camera_name} •{' '}
+                        {al.location_path}
+                      </span>
+                      {al.source_label && (
+                        <span className="rounded bg-slate-100 border border-slate-200 px-1.5 py-0.5 text-[10px] font-medium text-slate-700">
+                          {al.source_label}
+                        </span>
+                      )}
                     </p>
                     <p className="text-[11px] text-slate-500">
                       Created: {al.created_at_display || formatDateTime(al.created_at)}
@@ -461,7 +486,7 @@ export function AlertsPage() {
                         className="inline-flex items-center gap-1 rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-sky-700"
                       >
                         <Eye className="h-3.5 w-3.5" />
-                        Inspect &amp; Review
+                        {reviewPolicy === 'off' ? 'Inspect' : 'Inspect & Review'}
                       </button>
                     )}
 

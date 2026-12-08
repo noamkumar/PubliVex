@@ -81,7 +81,7 @@ def list_users_for_assignment(db: Session) -> list[UserSummaryOut]:
 
 
 def get_camera_or_404(db: Session, camera_id: int) -> Camera:
-    cam = db.scalar(select(Camera).where(Camera.id == camera_id))
+    cam = db.scalar(select(Camera).where(Camera.id == camera_id, Camera.deleted_at.is_(None)))
     if cam is None:
         raise AppError(404, "CAMERA_NOT_FOUND", "Camera not found.")
     return cam
@@ -481,6 +481,7 @@ def reconcile_stale_streams_sync(db: Session, *, reason: str = "server_restart")
         stale_cameras = list(
             session.scalars(
                 select(Camera).where(
+                    Camera.deleted_at.is_(None),
                     Camera.source_type == "MOBILE",
                     Camera.source_mode == "LIVE",
                     Camera.status.in_(["online", "connecting", "reconnecting"]),

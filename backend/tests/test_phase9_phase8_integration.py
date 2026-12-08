@@ -17,7 +17,7 @@ from app.config import Settings
 from app.database.base import utc_now
 from app.models.biometric import Person
 from app.models.camera import MediaObject
-from app.models.floor_plan import CameraPlacement, FloorPlan, ReportExport
+from app.models.report import ReportExport
 from app.models.processing import ProcessingSession
 from app.models.retention import Alert, ErasureRecord
 from app.models.user import User
@@ -65,9 +65,6 @@ def test_phase9_erasure_retention_backup_restore_and_integrity_checks(tmp_path: 
         loc2 = client.post(f"/api/facilities/{fac['id']}/locations", headers=admin_hdr, json={"name": "Zone B", "location_type": "zone"}).json()
         cam = client.post("/api/cameras", headers=admin_hdr, json={"camera_code": "P9-I1", "name": "IntCam", "source_type": "CCTV", "source_mode": "RECORDED", "facility_id": fac["id"], "location_id": loc["id"], "is_enabled": True, "protocol": "UPLOAD"}).json()
 
-        fp = client.post("/api/floor-plans", headers=admin_hdr, data={"facility_id": str(fac["id"]), "location_id": str(loc["id"]), "name": "Zone A Map"}, files={"file": ("z.png", _png_bytes(), "image/png")}).json()
-        assert client.put(f"/api/cameras/{cam['id']}/placement", headers=admin_hdr, json={"floor_plan_id": fp["id"], "x_norm": 0.4, "y_norm": 0.6}).status_code == 200
-
         with SessionLocal() as db:
             adm = db.scalar(select(User).where(User.username == "admin"))
             p_erase = _seed_person_with_embedding(db, settings, case_ref="ERASE-P9-SECRET", display_name="SECRET_MARKER_PERSON_99")
@@ -90,7 +87,7 @@ def test_phase9_erasure_retention_backup_restore_and_integrity_checks(tmp_path: 
             # Materialize real encrypted bytes for all seeded biometric/evidence MediaObject rows
             store = build_media_store(settings)
             kind_alias = {"person_reference": "reference_face", "detected_face_crop": "detection_evidence"}
-            for mo in db.scalars(select(MediaObject).where(MediaObject.media_type != "floor_plan")).all():
+            for mo in db.scalars(select(MediaObject)).all():
                 store_kind = kind_alias.get(mo.media_type, mo.media_type)
                 mo.media_type = store_kind
                 stored_obj = store.put_bytes(
@@ -143,11 +140,11 @@ def test_phase9_erasure_retention_backup_restore_and_integrity_checks(tmp_path: 
         # Re-open engine/client for backup/restore/retention/integrity tests
         app2, engine2, SL2 = make_client_for_settings(settings)
         with SL2() as db:
-            # Verify clean state (including floor plan active and healthy BEFORE injecting faults)
+            # Verify clean state BEFORE injecting faults
             int_clean = check_integrity_sync(db, settings=settings, deep=True)
             assert int_clean["healthy"] is True
 
-        # Backup + Verify + Restore preserves floor_plans, placements, alerts & floor_plan PNGs cleanly
+        # Backup + Verify + Restore preserves alerts & report_exports cleanly
         bak = create_backup(settings=settings, passphrase="phase9-strong-backup-passphrase")
         ver = verify_backup(Path(bak["backup_path"]), passphrase="phase9-strong-backup-passphrase")
         assert ver["valid"] is True and ver["file_count"] >= 2
@@ -169,8 +166,6 @@ def test_phase9_erasure_retention_backup_restore_and_integrity_checks(tmp_path: 
             r_sf = _sm(bind=r_engine, autoflush=False, autocommit=False, expire_on_commit=False)
             r_settings = settings.model_copy(update={"DATABASE_URL": f"sqlite:///{rest_db.as_posix()}", "STORAGE_ROOT": str(rest_store_dir)})
             with r_sf() as rdb:
-                assert len(list(rdb.scalars(select(FloorPlan)).all())) == 1
-                assert len(list(rdb.scalars(select(CameraPlacement)).all())) == 1
                 assert len(list(rdb.scalars(select(Alert)).all())) == 1
                 assert len(list(rdb.scalars(select(ReportExport)).all())) == 1
                 assert check_integrity_sync(rdb, settings=r_settings, deep=True)["healthy"] is True
@@ -178,7 +173,7 @@ def test_phase9_erasure_retention_backup_restore_and_integrity_checks(tmp_path: 
             if r_engine is not None:
                 r_engine.dispose()
 
-        # Retention dry-run & execute clean expired resolved alerts + report_exports, NEVER floor plans/placements!
+        # Retention dry-run & execute clean expired resolved alerts + report_exports
         with SL2() as db:
             adm = db.scalar(select(User).where(User.username == "admin"))
             store = build_media_store(settings)
@@ -188,10 +183,8 @@ def test_phase9_erasure_retention_backup_restore_and_integrity_checks(tmp_path: 
             execute_retention_sync(db, settings=settings, store=store, actor=adm, confirm_phrase="RUN RETENTION")
             assert db.get(Alert, al_old_id) is None
             assert db.get(ReportExport, exp_old_id) is None
-            assert db.get(FloorPlan, fp["id"]) is not None
-            assert db.scalar(select(CameraPlacement).where(CameraPlacement.camera_id == cam["id"])) is not None
 
-        # Test all 5 Phase 9 Integrity faults explicitly
+        # Test Integrity faults explicitly
         with SL2() as db:
             # 1) Potential-match detection >24h without alert (al_old_res was purged by retention above!)
             # Create one recent (<24h) unalerted det -> NOT flagged; existing det_keep_old (5d old) -> FLAGGED!
@@ -222,42 +215,23 @@ def test_phase9_erasure_retention_backup_restore_and_integrity_checks(tmp_path: 
             db.add(Alert(detection_id=det_keep_old_id, camera_id=cam["id"], person_id=p_keep_id, alert_type="potential_match", priority="normal", severity="medium", status="open", occurrence_count=1, created_at=utc_now()))
             db.commit()
 
-            # 2) Stale placement (informational ONLY -> still healthy=True!)
-            cam_row = db.get(CameraPlacement, 1).camera
-            cam_row.location_id = loc2["id"]
-            db.commit()
-            rep_stale = check_integrity_sync(db, settings=settings)
-            assert rep_stale["stale_placements_count"] == 1
-            assert rep_stale["healthy"] is True
-
-            # 3) Missing floor_plan file on disk
-            fp_row = db.get(FloorPlan, fp["id"])
-            fp_media = fp_row.media
-            build_media_store(settings).delete("floor_plan", fp_media.storage_key)
-            rep_fp_miss = check_integrity_sync(db, settings=settings)
-            assert rep_fp_miss["floor_plans_missing_media_count"] == 1
-            assert rep_fp_miss["healthy"] is False
-
-            # 4) Alert broken reference & Placement broken reference via direct FK-off SQL
+            # 2) Alert broken reference via direct FK-off SQL
             conn2 = sqlite3.connect(db_file)
             conn2.execute("PRAGMA foreign_keys=OFF")
             conn2.execute(
                 "INSERT INTO alerts (detection_id, camera_id, person_id, alert_type, priority, severity, status, occurrence_count, payload_json, created_at, updated_at) "
                 "VALUES (999999, 999999, NULL, 'potential_match', 'normal', 'medium', 'open', 1, '{}', '2026-01-01', '2026-01-01')"
             )
-            conn2.execute("UPDATE camera_placements SET floor_plan_id = 999999")
             conn2.commit()
             conn2.close()
 
             rep_broken = check_integrity_sync(db, settings=settings)
             assert rep_broken["alerts_broken_refs_count"] >= 1
-            assert rep_broken["placements_broken_refs_count"] >= 1
             assert rep_broken["healthy"] is False
         engine2.dispose()
 
 
-def test_cli_sample_floorplans_pdf_font_test_and_demo_prepare_idempotent(tmp_path: Path) -> None:
-    sample_dir = tmp_path / "sample_plans"
+def test_cli_pdf_font_test_and_demo_prepare_idempotent(tmp_path: Path) -> None:
     pdf_out = tmp_path / "font_test.pdf"
     demo_db = tmp_path / "demo_prep.db"
     demo_store = tmp_path / "demo_storage"
@@ -274,9 +248,6 @@ def test_cli_sample_floorplans_pdf_font_test_and_demo_prepare_idempotent(tmp_pat
     )
     app, engine, _ = make_client_for_settings(settings)
     engine.dispose()
-
-    rc1 = cli_main(["sample-floorplans", "create", "--out", str(sample_dir)])
-    assert rc1 == 0 and len(list(sample_dir.glob("*.png"))) == 10
 
     rc2 = cli_main(["pdf-font-test", "--out", str(pdf_out)])
     assert rc2 == 0 and pdf_out.is_file() and pdf_out.stat().st_size > 5000

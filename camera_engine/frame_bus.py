@@ -5,9 +5,11 @@ import asyncio
 from collections import OrderedDict, deque
 from dataclasses import dataclass, field
 import logging
+import threading
 import time
 from typing import Any, Awaitable, Callable, Literal
 
+from camera_engine.daemon_executor import stop_cooperative_worker
 from camera_engine.frame_packet import FramePacket
 
 logger = logging.getLogger(__name__)
@@ -71,6 +73,11 @@ class FrameBus:
         self._on_drop = on_drop
         self._clock = clock
         self._started: bool = False
+        self._stop_event = threading.Event()
+
+    @property
+    def stop_event(self) -> threading.Event:
+        return self._stop_event
 
     def register_consumer(self, consumer: FrameConsumer) -> None:
         if consumer.name in self._consumers:
@@ -97,6 +104,7 @@ class FrameBus:
             reg.worker_task = asyncio.create_task(self._consumer_loop(reg))
 
     async def start(self) -> None:
+        self._stop_event.clear()
         self._started = True
         for reg in self._consumers.values():
             self._start_consumer_task(reg)
@@ -104,15 +112,31 @@ class FrameBus:
     async def stop(self) -> None:
         self._started = False
         tasks: list[asyncio.Task[Any]] = []
+        wake_events: list[asyncio.Event] = []
         for reg in self._consumers.values():
+            if reg.wake_event is not None:
+                wake_events.append(reg.wake_event)
             if reg.worker_task is not None:
-                reg.worker_task.cancel()
                 tasks.append(reg.worker_task)
                 reg.worker_task = None
             reg.queues.clear()
             reg.queue_order.clear()
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
+        for ev in wake_events:
+            ev.set()
+        await stop_cooperative_worker(
+            stop_event=self._stop_event,
+            tasks=tasks,
+            executor=None,
+            grace_seconds=0.35,
+            cancel_timeout=0.35,
+        )
+        for reg in self._consumers.values():
+            close_fn = getattr(reg.consumer, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
 
     def _ensure_session_queue(self, reg: _ConsumerRegistration, session_id: str) -> asyncio.Queue[FramePacket]:
         q = reg.queues.get(session_id)
@@ -185,9 +209,11 @@ class FrameBus:
             self._start_consumer_task(reg)
             q = self._ensure_session_queue(reg, packet.session_id)
 
-            # Live sources NEVER queue up latency or block: always drop_oldest per consumer queue.
+            # Live and live-paced sources NEVER queue up latency or block: drop_oldest and count drops.
             effective_policy: BackpressurePolicy = (
-                "drop_oldest" if packet.source_mode == "LIVE" else reg.consumer.policy
+                "drop_oldest"
+                if (packet.source_mode == "LIVE" or packet.session_mode == "live_paced")
+                else reg.consumer.policy
             )
 
             if effective_policy == "drop_oldest":

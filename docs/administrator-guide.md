@@ -20,7 +20,7 @@ In **Settings → Users & Permissions** (admin-only):
   - `enroll` — analyze photos, create/edit enrolled person profiles, re-enroll faces.
   - `review` — confirm or reject candidate detections.
   - `processing_control` — start/stop camera video processing.
-- **Camera Scope:** Assign `all` cameras or restrict an operator to explicit cameras grouped by facility. Restricted operators receive `404` on out-of-scope cameras/detections/alerts/floor plans, cannot access `/api/demo/*` Quick Start controls, and see `"Some results may be hidden by your camera access."` on timeline/report views.
+- **Camera Scope:** Assign `all` cameras or restrict an operator to explicit cameras grouped by facility. Restricted operators receive `404` on out-of-scope cameras/detections/alerts, cannot access `/api/demo/*` Quick Start controls, and see `"Some results may be hidden by your camera access."` on timeline/report views.
 
 ## 2a. Review Policy & Live Video Overlay Controls (Phase 10B)
 
@@ -33,8 +33,15 @@ Under **Settings → Matching, Engine & Storage**:
   - Defaults in `operational`: names OFF (displaying a privacy/PII warning when enabled by an admin), scores ON, "No match" labels OFF, landmarks OFF.
   - Names (`label`, `person_ref`) are stripped server-side inside `/ws/frames/{camera_id}` and `/api/cameras/{id}/recorded-overlays` for any session lacking `biometric_view`.
 - **Instant Session Revocation & Lockout Recovery:**
-  - Editing role, permissions, camera scope, active state, resetting password, or clicking **Revoke Sessions** immediately invalidates all DB `auth_sessions` rows and closes active WebSockets.
+  - Editing role, permissions, camera scope, active state, resetting password, or clicking **Revoke Sessions** immediately invalidates all DB `auth_sessions` rows (including any active `VIDEO_PLAYBACK_TICKET_MINUTES` media playback tickets) and closes active WebSockets.
   - Brute-force lockouts (HTTP `429` with `Retry-After`) trigger per-username SHA-256 hash (`LOGIN_MAX_FAILURES`) and per-IP (`LOGIN_MAX_FAILURES_PER_IP`); admins clear lockouts via **Unlock**.
+
+## 2b. LAN Origin, QR Links & Media Playback Settings (Update Pass U1)
+
+- **`PUBLIC_FRONTEND_URL`:** Optional canonical frontend URL (e.g. `https://10.250.27.51:5173` in Vite dev or `https://10.250.27.51:8443` under TLS `app.serve`) used by `/api/mobile/config` and Quick Start phone QR links and automatically accepted by WebSocket `Origin` checks.
+- **Serving & Vite-Dev Boundary:** Always start the backend via **`python -m app.serve`** (`--reload` is refused; never run `uvicorn --reload` for streaming or video processing). When developing with Vite (`npm run dev`), keep the backend on `HOST=127.0.0.1` and `PORT=8000` without TLS (`--allow-missing-static`) and expose only the Vite frontend port (`5173`). A single `Ctrl+C` / `CTRL_BREAK` drains streams cleanly within `SHUTDOWN_GRACE_SECONDS` (default `5`) with a hard child-cleanup watchdog at `SHUTDOWN_HARD_TIMEOUT_SECONDS` (default `12`).
+- **Dev Vite LAN Proxy (`vite.config.js`):** Accepts Vite `Origin` headers during proxied API/WS forwarding so LAN phone browsers connecting to `https://<LAN-IP>:5173` reach `/ws/status`, `/ws/frames`, `/ws/mobile`, and `/ws/notifications` without `403`.
+- **`VIDEO_PLAYBACK_TICKET_MINUTES` (default `15`):** Lifetime of single-session media playback tickets (`POST /api/videos/{media_id}/playback-ticket`) used for `<video>` HTTP `Range` (`206 Partial Content`) streaming. Tickets bind to both the authenticated user and `AuthSession.id`.
 
 ## 3. Switching from `demo` to `operational` Mode
 

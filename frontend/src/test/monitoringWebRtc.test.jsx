@@ -16,6 +16,10 @@ vi.mock('../services/api', async (importOriginal) => {
     sendViewerOffer: vi.fn(),
     stopViewerStream: vi.fn(),
     createWsTicket: vi.fn(),
+    getDashboardSummary: vi.fn(),
+    getDashboardSeries: vi.fn(),
+    getDashboardLatestDetections: vi.fn(),
+    getSystemHealth: vi.fn(),
   }
 })
 
@@ -89,10 +93,25 @@ describe('Phase 3 Monitoring WebRTC & Admin Operators/Release', () => {
 
   beforeEach(() => {
     vi.clearAllMocks()
+    localStorage.clear()
     originalRTCPC = window.RTCPeerConnection
     window.RTCPeerConnection = FakeViewerRtcPC
     api.getFacilities.mockResolvedValue([])
     api.createWsTicket.mockRejectedValue(new Error('No WS in jsdom'))
+    api.getDashboardSummary.mockResolvedValue({
+      timezone: 'UTC',
+      generated_at_local: '2026-11-29 05:10',
+      calibration: { calibrated: false },
+      kpis: {},
+      live_candidate_feed: [],
+      recent_alerts: [],
+      processing_rows: [],
+      camera_strip: [],
+      compact_floor_plans: [],
+    })
+    api.getDashboardSeries.mockResolvedValue({ timezone: 'UTC', buckets: [], by_camera: [], totals: {} })
+    api.getDashboardLatestDetections.mockResolvedValue({ items: [], total: 0 })
+    api.getSystemHealth.mockResolvedValue({ status: 'ok', webrtc_available: true })
     api.sendViewerOffer.mockResolvedValue({
       viewer_id: 'vw-1',
       camera_id: 21,
@@ -108,17 +127,17 @@ describe('Phase 3 Monitoring WebRTC & Admin Operators/Release', () => {
     window.RTCPeerConnection = originalRTCPC
   })
 
-  it('never renders SAMPLE VIDEO badge for MOBILE+LIVE cameras and does not show LIVE until frames advance', async () => {
+  it('shows MOBILE+LIVE Waiting for frames and never shows LIVE badge until frames advance', async () => {
     api.getCameras.mockResolvedValue([MOBILE_CAMERA_CONNECTED])
 
-    renderWithApp('/monitoring', OPERATOR_USER)
+    renderWithApp('/', OPERATOR_USER)
 
     await waitFor(() => {
       expect(screen.getByText(/CAM-MOB-LIVE • Field Bodycam/)).toBeInTheDocument()
     })
 
-    // Hard Rule 1: only 3 unassigned panels show SAMPLE VIDEO, never the MOBILE+LIVE panel
-    expect(screen.getAllByText('SAMPLE VIDEO - NOT A LIVE CCTV FEED')).toHaveLength(3)
+    expect(screen.queryByText('SAMPLE VIDEO - NOT A LIVE CCTV FEED')).not.toBeInTheDocument()
+    expect(screen.getAllByText('NO CAMERA SELECTED')).toHaveLength(3)
     expect(screen.queryByTestId('panel-live-badge-1')).not.toBeInTheDocument()
     expect(screen.getByText('Waiting for frames...')).toBeInTheDocument()
 

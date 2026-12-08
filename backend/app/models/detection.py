@@ -43,7 +43,7 @@ class Detection(Base):
         ),
         CheckConstraint(
             "timestamp_source IN ('server_receive', 'recording_start', 'recording_start_plus_pts', "
-            "'recording_clock_unknown', 'unknown_clock')",
+            "'recording_clock_unknown', 'unknown_clock', 'video_overlay_ocr')",
             name="ck_detections_timestamp_source",
         ),
         Index("ix_detections_person_id", "person_id"),
@@ -56,6 +56,8 @@ class Detection(Base):
         Index("ix_detections_person_time_id", "person_id", "event_time", "id"),
         Index("ix_detections_score_status", "similarity_score", "review_status"),
         Index("ix_detections_cam_status_score", "camera_id", "review_status", "similarity_score"),
+        Index("ix_detections_created_id", "created_at", "id"),
+        Index("ix_detections_event_created_id", "event_time", "created_at", "id"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
@@ -87,6 +89,7 @@ class Detection(Base):
     video_pts_ms_first: Mapped[float | None] = mapped_column(Float, nullable=True)
     video_pts_ms_last: Mapped[float | None] = mapped_column(Float, nullable=True)
     timestamp_source: Mapped[str] = mapped_column(String(32), nullable=False)
+    time_meta_json: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     ingested_at: Mapped[datetime] = mapped_column(UTCTimestamp(), nullable=False, default=utc_now)
 
     similarity_score: Mapped[float] = mapped_column(Float, nullable=False)
@@ -244,3 +247,51 @@ class SystemSetting(Base):
     updated_at: Mapped[datetime] = mapped_column(UTCTimestamp(), nullable=False, default=utc_now)
 
     updater = relationship("User", foreign_keys=[updated_by])
+
+
+class DetectionSample(Base):
+    """Per-frame persisted face overlay boxes for recorded replay synchronization (no plaintext name cache)."""
+
+    __tablename__ = "detection_samples"
+    __table_args__ = (
+        CheckConstraint(
+            "kind IN ('candidate', 'uncertain', 'no_match', 'low_quality')",
+            name="ck_detection_samples_kind",
+        ),
+        CheckConstraint("video_time_ms >= 0.0", name="ck_detection_samples_video_time_nonneg"),
+        CheckConstraint("frame_index >= 0", name="ck_detection_samples_frame_index_nonneg"),
+        Index("ix_detection_samples_session_time", "processing_session_id", "video_time_ms", "id"),
+        Index("ix_detection_samples_camera_id", "camera_id"),
+        Index("ix_detection_samples_person_id", "person_id"),
+        Index("ix_detection_samples_detection_id", "detection_id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    processing_session_id: Mapped[str] = mapped_column(
+        ForeignKey("processing_sessions.id", ondelete="CASCADE"), nullable=False
+    )
+    camera_id: Mapped[int] = mapped_column(
+        ForeignKey("cameras.id", ondelete="CASCADE"), nullable=False
+    )
+    person_id: Mapped[int | None] = mapped_column(
+        ForeignKey("persons.id", ondelete="SET NULL"), nullable=True
+    )
+    detection_id: Mapped[int | None] = mapped_column(
+        ForeignKey("detections.id", ondelete="SET NULL"), nullable=True
+    )
+    video_time_ms: Mapped[float] = mapped_column(Float, nullable=False)
+    frame_index: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    kind: Mapped[str] = mapped_column(String(24), nullable=False)
+    score: Mapped[float | None] = mapped_column(Float, nullable=True)
+    ambiguous: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    uncertain: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    bbox_x1: Mapped[float] = mapped_column(Float, nullable=False)
+    bbox_y1: Mapped[float] = mapped_column(Float, nullable=False)
+    bbox_x2: Mapped[float] = mapped_column(Float, nullable=False)
+    bbox_y2: Mapped[float] = mapped_column(Float, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(UTCTimestamp(), nullable=False, default=utc_now)
+
+    processing_session = relationship("ProcessingSession", foreign_keys=[processing_session_id])
+    camera = relationship("Camera", foreign_keys=[camera_id])
+    person = relationship("Person", foreign_keys=[person_id])
+    detection = relationship("Detection", foreign_keys=[detection_id])

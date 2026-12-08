@@ -1,29 +1,55 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, Query
+import logging
 from sqlalchemy import select
 from sqlalchemy.orm import Session, joinedload
 
-from app.auth.access import CameraScope, get_camera_scope
+from app.auth.access import CameraScope, get_camera_scope, get_user_permissions
 from app.auth.security import get_current_user
+from app.config import Settings, get_settings
 from app.database.session import get_db
 from app.errors import AppError
 from app.models.camera import Camera, VideoSource
 from app.models.mobile import CameraAssignment
+from app.models.processing import ProcessingSession
 from app.models.user import User
 from app.schemas.camera import CameraOut
+from app.schemas.processing import ProcessingStartRequest
 from app.schemas.mobile import (
+    IceServerOut,
+    MobileConfigOut,
     MobileOfferRequest,
     MobileOfferResponse,
     MobileStopRequest,
     MobileStopResponse,
     StreamSessionOut,
 )
-from app.services import camera_service, mobile_service
+from app.services import camera_service, mobile_service, processing_service
 from app.services.runtime import MobileRuntime, get_mobile_runtime
 from camera_engine.mobile.gateway import GatewayError, check_webrtc_available
 
+logger = logging.getLogger(__name__)
 router = APIRouter(tags=["mobile-streaming"])
+
+
+@router.get("/api/mobile/config", response_model=MobileConfigOut)
+def get_mobile_config(
+    _current_user: User = Depends(get_current_user),
+    runtime: MobileRuntime = Depends(get_mobile_runtime),
+) -> MobileConfigOut:
+    webrtc_ok, webrtc_err = check_webrtc_available()
+    ice_servers = runtime.gateway.ice_servers_config()
+    cfg = runtime.gateway.config
+    return MobileConfigOut(
+        webrtc_available=bool(webrtc_ok),
+        webrtc_error=webrtc_err,
+        ice_servers=[IceServerOut(**item) for item in ice_servers if item.get("urls")],
+        max_width=int(cfg.max_width),
+        max_height=int(cfg.max_height),
+        max_fps=int(cfg.max_fps),
+        video_only=True,
+    )
 
 
 @router.get("/api/mobile/cameras", response_model=list[CameraOut])
@@ -42,6 +68,7 @@ def list_my_mobile_cameras(
         )
         .where(
             CameraAssignment.user_id == current_user.id,
+            Camera.deleted_at.is_(None),
             Camera.source_type == "MOBILE",
             Camera.source_mode == "LIVE",
             Camera.is_enabled.is_(True),
@@ -57,6 +84,7 @@ def list_my_mobile_cameras(
             current_user=current_user,
             gateway=runtime.gateway,
             stream_manager=runtime.stream_manager,
+            analysis_scheduler=runtime.analysis_scheduler,
         )
         for cam in cameras
     ]
@@ -69,6 +97,7 @@ async def publisher_webrtc_offer(
     current_user: User = Depends(get_current_user),
     scope: CameraScope = Depends(get_camera_scope),
     db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
     runtime: MobileRuntime = Depends(get_mobile_runtime),
 ) -> MobileOfferResponse:
     scope.require_camera(camera_id)
@@ -134,6 +163,78 @@ async def publisher_webrtc_offer(
             reason=exc.message,
         )
         raise AppError(exc.http_status, exc.code, exc.message) from exc
+
+    # Auto-start (or attach to existing active) processing session on successful mobile WebRTC offer.
+    if getattr(runtime, "stream_manager", None) is not None:
+        existing_active = db.scalar(
+            select(ProcessingSession).where(
+                ProcessingSession.camera_id == camera_id,
+                ProcessingSession.source_mode == "LIVE",
+                ProcessingSession.status.in_(processing_service.ACTIVE_PROCESSING_STATUSES),
+            )
+        )
+        if existing_active is not None:
+            result["processing_session_id"] = existing_active.id
+            result["processing_status"] = existing_active.status
+        else:
+            perms = get_user_permissions(db, current_user)
+            if db.in_transaction():
+                db.commit()
+            if "processing_control" in perms:
+                auto_sess = None
+                try:
+                    auto_sess = await processing_service.start_processing(
+                        db,
+                        camera_id=camera_id,
+                        payload=ProcessingStartRequest(analysis_enabled=True),
+                        actor=current_user,
+                        settings=settings,
+                        runtime=runtime,
+                        allow_waiting_for_mobile=True,
+                    )
+                except AppError as proc_exc:
+                    if proc_exc.code == "ANALYSIS_UNAVAILABLE":
+                        try:
+                            auto_sess = await processing_service.start_processing(
+                                db,
+                                camera_id=camera_id,
+                                payload=ProcessingStartRequest(analysis_enabled=False),
+                                actor=current_user,
+                                settings=settings,
+                                runtime=runtime,
+                                allow_waiting_for_mobile=True,
+                            )
+                        except AppError as fallback_exc:
+                            logger.warning(
+                                "Mobile offer auto-processing fallback skipped camera_id=%s code=%s",
+                                camera_id,
+                                fallback_exc.code,
+                            )
+                    elif proc_exc.code == "ALREADY_PROCESSING":
+                        raced = db.scalar(
+                            select(ProcessingSession).where(
+                                ProcessingSession.camera_id == camera_id,
+                                ProcessingSession.source_mode == "LIVE",
+                                ProcessingSession.status.in_(processing_service.ACTIVE_PROCESSING_STATUSES),
+                            )
+                        )
+                        if raced is not None:
+                            result["processing_session_id"] = raced.id
+                            result["processing_status"] = raced.status
+                    else:
+                        logger.warning(
+                            "Mobile offer auto-processing skipped camera_id=%s code=%s",
+                            camera_id,
+                            proc_exc.code,
+                        )
+                if auto_sess is not None:
+                    auto_map = getattr(runtime, "auto_started_mobile_sessions", None)
+                    if isinstance(auto_map, dict):
+                        auto_map[camera_id] = auto_sess.id
+                    result["processing_session_id"] = auto_sess.id
+                    result["processing_status"] = auto_sess.status
+            if db.in_transaction():
+                db.commit()
 
     return MobileOfferResponse(**result)
 

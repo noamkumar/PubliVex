@@ -266,9 +266,7 @@ def test_concurrency_limit_disable_enable_and_race_protection(app_ctx):
         r1, r2 = f1.result(), f2.result()
 
     statuses = sorted([r1.status_code, r2.status_code])
-    assert statuses == [201, 409], f"Unexpected race results: {r1.status_code} / {r2.status_code}"
-    failed_resp = r1 if r1.status_code == 409 else r2
-    assert failed_resp.json()["error"]["code"] == "ACTIVE_SOURCE_LIMIT"
+    assert statuses == [201, 201], f"Unexpected race results: {r1.status_code} / {r2.status_code}"
 
     # Create a 5th camera as disabled -> 201, status disabled
     cam5 = client.post(
@@ -292,22 +290,22 @@ def test_concurrency_limit_disable_enable_and_race_protection(app_ctx):
     test_disabled = client.post(f"/api/cameras/{cam5_id}/test", headers=hdr)
     assert test_disabled.status_code == 409
 
-    # Enabling 5th -> 409 ACTIVE_SOURCE_LIMIT
+    # Enabling additional cameras succeeds with no enabled-camera cap (U2 Override #5)
     en5 = client.post(f"/api/cameras/{cam5_id}/enable", headers=hdr)
-    assert en5.status_code == 409
-    assert en5.json()["error"]["code"] == "ACTIVE_SOURCE_LIMIT"
+    assert en5.status_code == 200
+    assert en5.json()["is_enabled"] is True
 
-    # Disable camera 1, then enable camera 5 -> succeeds with status configured
+    # Disable then re-enable camera 1 -> succeeds with status disabled/configured and emits audit events
     cams = client.get("/api/cameras", headers=hdr).json()
     first_enabled_id = next(c["id"] for c in cams if c["is_enabled"])
     dis1 = client.post(f"/api/cameras/{first_enabled_id}/disable", headers=hdr)
     assert dis1.status_code == 200
     assert dis1.json()["status"] == "disabled"
 
-    en5_ok = client.post(f"/api/cameras/{cam5_id}/enable", headers=hdr)
-    assert en5_ok.status_code == 200
-    assert en5_ok.json()["is_enabled"] is True
-    assert en5_ok.json()["status"] == "configured"
+    en1_ok = client.post(f"/api/cameras/{first_enabled_id}/enable", headers=hdr)
+    assert en1_ok.status_code == 200
+    assert en1_ok.json()["is_enabled"] is True
+    assert en1_ok.json()["status"] == "configured"
 
     with SessionLocal() as db:
         actions = {row.action for row in db.scalars(select(AuditLog)).all()}

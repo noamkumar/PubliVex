@@ -7,7 +7,7 @@ import time
 from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import case, event, func, select
+from sqlalchemy import and_, case, event, func, select
 from sqlalchemy.orm import Session, joinedload
 
 from app.auth.access import CAMERA_SCOPE_NOTICE, CameraScope, load_camera_scope
@@ -15,17 +15,17 @@ from app.config import Settings
 from app.database.base import ensure_utc, to_utc_iso, utc_now
 from app.errors import AppError
 from app.models.biometric import FaceEmbedding, Person
-from app.models.camera import Camera
+from app.models.camera import Camera, VideoSource
 from app.models.detection import Detection, SystemSetting
 from app.models.facility import Facility, Location
-from app.models.floor_plan import CameraPlacement, FloorPlan
 from app.models.processing import ProcessingSession
 from app.models.retention import Alert
 from app.models.user import User
-from app.services import alert_service, floorplan_service, timeline_service
+from app.services import alert_service, timeline_service
 from app.services.analysis.settings_store import MATCHING_CALIBRATION_KEY, get_effective_review_policy
 from app.services.facility_service import build_location_path
 from app.services.processing_service import ACTIVE_PROCESSING_STATUSES
+from app.services.source_labels import build_source_info, derive_detection_source, format_camera_snapshot_label
 from app.services.timezone_utils import (
     format_local_display,
     format_local_iso,
@@ -33,6 +33,7 @@ from app.services.timezone_utils import (
     parse_date_or_iso_bound,
     validate_timezone_name,
 )
+from app.storage import build_media_store
 
 REPORT_POLICIES = {
     "confirmed_only": ("verified",),
@@ -45,8 +46,6 @@ COMMON_DISCLAIMER = (
     "Similarity scores are not probabilities. Candidates are not identity decisions. "
     "Absence of a sighting does not mean absence of the person; footage coverage is incomplete."
 )
-
-SIGHTING_MAP_LEGEND = "Numbers show the order of sightings, not a route. Gaps are unknown."
 
 _cache_lock = threading.Lock()
 _cache_epoch = 0
@@ -87,9 +86,14 @@ def _validate_policy(policy: str | None) -> str:
     return val
 
 
-def get_calibration_status_info(db: Session) -> dict[str, Any]:
+def get_calibration_status_info(db: Session, *, review_policy: str = "required") -> dict[str, Any]:
     row = db.get(SystemSetting, MATCHING_CALIBRATION_KEY)
     raw = dict(row.value_json) if row is not None and isinstance(row.value_json, dict) else None
+    suffix = (
+        "Detections are machine matches from enrolled faces."
+        if review_policy == "off"
+        else "Every candidate needs human review."
+    )
     if not raw:
         return {
             "calibrated": False,
@@ -97,7 +101,7 @@ def get_calibration_status_info(db: Session) -> dict[str, Any]:
             "recorded_at": None,
             "genuine_comparisons": 0,
             "impostor_comparisons": 0,
-            "notice": "Prototype - matching has not been validated on a real evaluation set. Every candidate needs human review.",
+            "notice": f"Prototype - matching has not been validated on a real evaluation set. {suffix}",
         }
     g = int(raw.get("genuine_comparisons") or len(raw.get("genuine_scores") or []))
     m = int(raw.get("impostor_comparisons") or len(raw.get("impostor_scores") or []))
@@ -109,7 +113,7 @@ def get_calibration_status_info(db: Session) -> dict[str, Any]:
         "recorded_at": rec_at,
         "genuine_comparisons": g,
         "impostor_comparisons": m,
-        "notice": f"Matching calibrated on {g} genuine / {m} impostor comparisons - provisional. Every candidate needs human review.",
+        "notice": f"Matching calibrated on {g} genuine / {m} impostor comparisons - provisional. {suffix}",
     }
 
 
@@ -211,19 +215,27 @@ def get_dashboard_detection_counts_sync(
     cutoff_15m = ref_now - timedelta(minutes=15)
 
     grp_stmt = select(Detection.review_status, func.count(Detection.id))
-    rec_stmt = select(func.count(Detection.id)).where(
-        func.coalesce(Detection.event_time, Detection.ingested_at) >= cutoff_15m
+    rec_event_stmt = select(func.count(Detection.id)).where(
+        Detection.event_time.is_not(None),
+        Detection.event_time >= cutoff_15m,
+    )
+    rec_null_stmt = select(func.count(Detection.id)).where(
+        and_(
+            Detection.event_time.is_(None),
+            Detection.ingested_at >= cutoff_15m,
+        )
     )
     if scope is not None and not scope.is_all:
         grp_stmt = scope.filter(grp_stmt, Detection.camera_id)
-        rec_stmt = scope.filter(rec_stmt, Detection.camera_id)
+        rec_event_stmt = scope.filter(rec_event_stmt, Detection.camera_id)
+        rec_null_stmt = scope.filter(rec_null_stmt, Detection.camera_id)
 
     grouped = dict(db.execute(grp_stmt.group_by(Detection.review_status)).all())
     pending = int(grouped.get("pending", 0))
     verified = int(grouped.get("verified", 0))
     rejected = int(grouped.get("rejected", 0))
     total_events = pending + verified + rejected
-    recent_15m = int(db.scalar(rec_stmt) or 0)
+    recent_15m = int(db.scalar(rec_event_stmt) or 0) + int(db.scalar(rec_null_stmt) or 0)
     return {
         "total_detections": total_events,
         "pending_reviews": pending,
@@ -233,35 +245,86 @@ def get_dashboard_detection_counts_sync(
     }
 
 
-def _serialize_candidate_brief(det: Detection, zi: ZoneInfo, tz_name: str) -> dict[str, Any]:
+def _serialize_candidate_brief(
+    det: Detection,
+    zi: ZoneInfo,
+    tz_name: str,
+    *,
+    media_store: Any = None,
+) -> dict[str, Any]:
     ev_dt = det.event_time
     disp_dt = det.event_time or det.ingested_at
+    sess = getattr(det, "processing_session", None)
+    cam = getattr(det, "camera", None)
+    src_type = (sess.source_type if sess is not None else None) or (cam.source_type if cam is not None else None)
+    src_mode = (sess.source_mode if sess is not None else None) or (cam.source_mode if cam is not None else None)
+    upload_media = None
+    if (src_mode or "").upper() == "RECORDED":
+        if sess is not None and getattr(sess, "upload_media", None) is not None:
+            upload_media = sess.upload_media
+        elif cam is not None and getattr(cam, "video_source", None) is not None:
+            upload_media = cam.video_source.upload_media
+    src_info = build_source_info(
+        source_type=src_type,
+        source_mode=src_mode,
+        upload_media=upload_media,
+        media_store=media_store,
+    )
+    has_ev = bool(
+        det.media_id is not None
+        and getattr(det, "evidence_state", "active") == "active"
+        and (
+            getattr(det, "media", None) is None
+            or (
+                det.media.is_active
+                and getattr(det.media, "delete_state", "active") == "active"
+            )
+        )
+    )
+    cam_code_disp, cam_name_disp, cam_deleted = format_camera_snapshot_label(
+        camera=cam,
+        code_snapshot=det.camera_code_snapshot,
+        name_snapshot=det.camera_name_snapshot,
+    )
     return {
         "id": det.id,
         "detection_ref": f"DET-{det.id:06d}",
         "person_id": det.person_id,
+        "person_display_name": det.person.display_name if getattr(det, "person", None) is not None else None,
         "case_ref": det.case_ref_snapshot,
         "camera_id": det.camera_id,
-        "camera_code": det.camera_code_snapshot,
-        "camera_name": det.camera_name_snapshot,
+        "camera_deleted": cam_deleted,
+        "camera_code": cam_code_disp,
+        "camera_name": cam_name_disp,
         "facility_name": det.facility_snapshot,
         "location_path": det.location_path_snapshot,
+        "processing_session_id": det.processing_session_id,
+        "source_type": src_info["source_type"],
+        "source_mode": src_info["source_mode"],
+        "source_label": src_info["label"],
+        "source": src_info,
         "event_time": to_utc_iso(ev_dt),
         "event_time_local": format_local_iso(ev_dt, zi) if ev_dt is not None else None,
         "event_time_display": format_local_display(ev_dt, zi, tz_name) if ev_dt is not None else "Time unknown",
         "ingested_at": to_utc_iso(det.ingested_at),
         "ingested_at_display": format_local_display(disp_dt, zi, tz_name),
         "timestamp_source": det.timestamp_source,
+        "time_meta_json": dict(getattr(det, "time_meta_json", None) or {}),
+        "bbox_json": dict(getattr(det, "bbox_json", None) or {}),
+        "face_px": round(float(det.face_px), 2),
+        "det_score": round(float(det.det_score), 4),
         "similarity_score": round(float(det.similarity_score), 4),
         "threshold_used": round(float(det.threshold_used), 4),
         "score_display": f"{float(det.similarity_score):.2f} (not a probability)",
         "review_status": det.review_status,
         "evidence_state": det.evidence_state,
-        "has_evidence": bool(det.media_id is not None and det.evidence_state == "active"),
+        "has_evidence": has_ev,
         "uncertain": bool(det.uncertain),
         "ambiguous": bool(det.ambiguous),
         "track_conflict": bool(det.track_conflict),
         "sighting_count": int(det.sighting_count),
+        "evidence_replacements": int(det.evidence_replacements),
+        "created_at": to_utc_iso(det.created_at),
     }
 
 
@@ -288,6 +351,7 @@ def _overlay_runtime_camera_and_processing(
         gallery_excluded = int(gm.get("gallery_excluded_incompatible") or 0)
 
     cam_status_by_id: dict[int, str] = {}
+    accounted_session_ids: set[str] = set()
     for item in base_payload["_raw_cameras"]:
         cam_id = int(item["id"])
         is_enabled = bool(item["is_enabled"])
@@ -308,6 +372,8 @@ def _overlay_runtime_camera_and_processing(
 
         if runtime is not None and getattr(runtime, "stream_manager", None) is not None:
             proc_summary = dict(runtime.stream_manager.get_camera_processing_summary(cam_id))
+            if proc_summary.get("session_id"):
+                accounted_session_ids.add(str(proc_summary["session_id"]))
             if getattr(runtime, "analysis_scheduler", None) is not None:
                 proc_summary["analysis"] = runtime.analysis_scheduler.get_camera_analysis_summary(cam_id)
             proc_state = str(proc_summary.get("state") or "idle")
@@ -337,6 +403,7 @@ def _overlay_runtime_camera_and_processing(
                     "camera_name": item["name"],
                     "source_type": item["source_type"],
                     "source_mode": item["source_mode"],
+                    "source_label": item["source_label"],
                     "location_path": item["location_path"],
                     "session_state": proc_state,
                     "analysis_state": str(anl.get("state") or "off"),
@@ -351,6 +418,8 @@ def _overlay_runtime_camera_and_processing(
                     ),
                     "last_frame_age_seconds": last_frame_age_s,
                     "analysis_fps": float(anl.get("analysis_fps") or 0.0),
+                    "session_id": proc_summary.get("session_id"),
+                    "session_mode": proc_summary.get("session_mode"),
                 }
             )
         else:
@@ -361,6 +430,7 @@ def _overlay_runtime_camera_and_processing(
                     "camera_name": item["name"],
                     "source_type": item["source_type"],
                     "source_mode": item["source_mode"],
+                    "source_label": item["source_label"],
                     "location_path": item["location_path"],
                     "session_state": "idle",
                     "analysis_state": "off",
@@ -387,6 +457,7 @@ def _overlay_runtime_camera_and_processing(
                 "name": item["name"],
                 "source_type": item["source_type"],
                 "source_mode": item["source_mode"],
+                "source_label": item["source_label"],
                 "is_enabled": is_enabled,
                 "status": eff_status,
                 "last_tested_at": item["last_tested_at"],
@@ -398,27 +469,78 @@ def _overlay_runtime_camera_and_processing(
                 "facility_name": item["facility_name"],
                 "stream": stream_summary,
                 "processing": proc_summary,
-                "placement": item["placement"],
             }
         )
 
-    compact_plans = []
-    for pl in base_payload["_compact_plans_base"]:
-        markers = [
-            {**mk, "status": cam_status_by_id.get(mk["camera_id"], mk["status"])}
-            for mk in pl["markers"]
-        ]
-        compact_plans.append({**pl, "markers": markers})
+    live_panel_sessions = 0
+    batch_video_sessions = 0
+    if runtime is not None and getattr(runtime, "stream_manager", None) is not None:
+        list_fn = getattr(runtime.stream_manager, "list_active_sessions", None)
+        raw_active = list_fn() if callable(list_fn) else []
+        active_list = list(raw_active) if isinstance(raw_active, (list, tuple)) else []
+        counts_fn = getattr(runtime.stream_manager, "active_counts_by_class", None)
+        if callable(counts_fn):
+            raw_counts = counts_fn()
+            counts = raw_counts if isinstance(raw_counts, dict) else {}
+            live_panel_sessions = int(counts.get("live_panel", 0))
+            batch_video_sessions = int(counts.get("batch_video", 0))
+        allowed_cam_ids = base_payload.get("_allowed_cam_ids")
+        allowed_set = set(int(x) for x in allowed_cam_ids) if allowed_cam_ids is not None else None
+        for s_item in active_list:
+            sid = str(s_item.get("session_id") or "")
+            s_cam_id = int(s_item.get("camera_id") or 0)
+            if not sid or sid in accounted_session_ids:
+                continue
+            if allowed_set is not None and s_cam_id not in allowed_set:
+                continue
+            accounted_session_ids.add(sid)
+            active_processing_sources += 1
+            s_anl = (
+                runtime.analysis_scheduler.get_session_analysis_summary(sid)
+                if getattr(runtime, "analysis_scheduler", None) is not None
+                and hasattr(runtime.analysis_scheduler, "get_session_analysis_summary")
+                else {}
+            ) or {}
+            s_cov = s_anl.get("coverage") or {}
+            s_code = str(s_item.get("camera_code") or f"CAM-{s_cam_id}")
+            s_mode = str(s_item.get("source_mode") or "RECORDED").upper()
+            processing_rows.append(
+                {
+                    "camera_id": s_cam_id,
+                    "camera_code": s_code,
+                    "camera_name": f"Offline Video ({s_code})" if s_code.startswith("OFFLINE-VIDEO-") else s_code,
+                    "source_type": "CCTV",
+                    "source_mode": s_mode,
+                    "source_label": "Offline video (uploaded file)" if s_mode == "RECORDED" else "Live CCTV",
+                    "location_path": "Offline videos" if s_code.startswith("OFFLINE-VIDEO-") else "",
+                    "session_state": str(s_item.get("state") or "running"),
+                    "analysis_state": str(s_anl.get("state") or "off"),
+                    "coverage_ratio": float(s_cov.get("ratio") or 0.0),
+                    "rolling_60s_ratio": float(s_cov.get("rolling_60s_ratio") or 0.0),
+                    "low_coverage_warning": bool(s_cov.get("low_coverage_warning", False)),
+                    "warn_threshold": float(s_cov.get("warn_threshold") or settings.COVERAGE_WARN),
+                    "engine_state": str(eng_status.get("state") or "not_loaded"),
+                    "gallery_size": int(s_anl.get("gallery_size") or gallery_size),
+                    "gallery_excluded_incompatible": int(
+                        s_anl.get("gallery_excluded_incompatible") or gallery_excluded
+                    ),
+                    "last_frame_age_seconds": None,
+                    "analysis_fps": float(s_anl.get("analysis_fps") or 0.0),
+                    "session_id": sid,
+                    "session_mode": s_item.get("session_mode"),
+                }
+            )
 
     out = {k: v for k, v in base_payload.items() if not k.startswith("_")}
     out["kpis"] = {
         **out["kpis"],
         "cameras_online": cameras_online,
         "active_processing_sources": active_processing_sources,
+        "live_panel_sessions": live_panel_sessions,
+        "batch_video_sessions": batch_video_sessions,
     }
     out["camera_strip"] = cameras_strip
     out["processing_rows"] = processing_rows
-    out["compact_floor_plans"] = compact_plans
     return out
 
 
@@ -461,7 +583,8 @@ def get_dashboard_summary_sync(
                     )
 
     day_label, day_start_utc, day_end_utc = local_day_bounds_utc(ref_now, zi)
-    calibration = get_calibration_status_info(db)
+    eff_review_policy = get_effective_review_policy(db, settings)
+    calibration = get_calibration_status_info(db, review_policy=eff_review_policy)
     alerts_summary = get_alerts_summary_sync(
         db,
         unacked_warn_seconds=int(settings.ALERT_UNACKED_WARN_SECONDS),
@@ -482,11 +605,18 @@ def get_dashboard_summary_sync(
         db.scalar(select(func.count(Person.id)).where(Person.status == "active")) or 0
     )
 
-    today_stmt = select(Detection.review_status, func.count(Detection.id)).where(
-        Detection.event_time.is_not(None),
-        Detection.event_time >= day_start_utc,
-        Detection.event_time < day_end_utc,
-    )
+    is_demo_mode = settings.deployment_mode_normalized == "demo"
+    if is_demo_mode:
+        today_stmt = select(Detection.review_status, func.count(Detection.id)).where(
+            Detection.created_at >= day_start_utc,
+            Detection.created_at < day_end_utc,
+        )
+    else:
+        today_stmt = select(Detection.review_status, func.count(Detection.id)).where(
+            Detection.event_time.is_not(None),
+            Detection.event_time >= day_start_utc,
+            Detection.event_time < day_end_utc,
+        )
     reviewed_stmt = select(func.count(Detection.id)).where(
         Detection.review_status.in_(("verified", "rejected")),
         Detection.reviewed_at.is_not(None),
@@ -494,20 +624,20 @@ def get_dashboard_summary_sync(
         Detection.reviewed_at < day_end_utc,
     )
     unk_stmt = select(func.count(Detection.id)).where(Detection.event_time.is_(None))
-    latest_stmt = select(Detection).order_by(
-        func.coalesce(Detection.event_time, Detection.ingested_at).desc(), Detection.id.desc()
-    )
-    pending_first_expr = case((Detection.review_status == "pending", 0), else_=1)
-    feed_stmt = select(Detection).order_by(
-        pending_first_expr.asc(),
-        func.coalesce(Detection.event_time, Detection.ingested_at).desc(),
-        Detection.id.desc(),
+    feed_stmt = (
+        select(Detection)
+        .options(
+            joinedload(Detection.person),
+            joinedload(Detection.media),
+            joinedload(Detection.processing_session).joinedload(ProcessingSession.upload_media),
+            joinedload(Detection.camera).joinedload(Camera.video_source).joinedload(VideoSource.upload_media),
+        )
+        .order_by(Detection.created_at.desc(), Detection.id.desc())
     )
     if eff_scope is not None and not eff_scope.is_all:
         today_stmt = eff_scope.filter(today_stmt, Detection.camera_id)
         reviewed_stmt = eff_scope.filter(reviewed_stmt, Detection.camera_id)
         unk_stmt = eff_scope.filter(unk_stmt, Detection.camera_id)
-        latest_stmt = eff_scope.filter(latest_stmt, Detection.camera_id)
         feed_stmt = eff_scope.filter(feed_stmt, Detection.camera_id)
 
     today_by_status = dict(db.execute(today_stmt.group_by(Detection.review_status)).all())
@@ -519,11 +649,10 @@ def get_dashboard_summary_sync(
     reviewed_today = int(db.scalar(reviewed_stmt) or 0)
     time_unknown_count = int(db.scalar(unk_stmt) or 0)
 
-    latest_det_row = db.scalar(latest_stmt.limit(1))
-    latest_candidate = _serialize_candidate_brief(latest_det_row, zi, tz_clean) if latest_det_row is not None else None
-
+    media_store = build_media_store(settings)
     feed_rows = list(db.scalars(feed_stmt.limit(10)).all())
-    live_candidate_feed = [_serialize_candidate_brief(d, zi, tz_clean) for d in feed_rows]
+    live_candidate_feed = [_serialize_candidate_brief(d, zi, tz_clean, media_store=media_store) for d in feed_rows]
+    latest_candidate = live_candidate_feed[0] if live_candidate_feed else None
 
     recent_alerts_page = alert_service.list_alerts_sync(
         db,
@@ -541,26 +670,16 @@ def get_dashboard_summary_sync(
 
     fac_map = {f.id: f for f in db.scalars(select(Facility)).all()}
     loc_map = {l.id: l for l in db.scalars(select(Location)).all()}
-    all_plans = list(
-        db.scalars(select(FloorPlan).where(FloorPlan.is_active.is_(True)).order_by(FloorPlan.sort_order.asc(), FloorPlan.id.asc())).all()
+    cam_stmt = (
+        select(Camera)
+        .where(Camera.is_system.is_(False), Camera.deleted_at.is_(None))
+        .order_by(Camera.id.asc())
     )
-    all_plans_map = {fp.id: fp for fp in db.scalars(select(FloorPlan)).all()}
-    placements_by_cam = {pl.camera_id: pl for pl in db.scalars(select(CameraPlacement)).all()}
-    cam_stmt = select(Camera).order_by(Camera.id.asc())
     if eff_scope is not None and not eff_scope.is_all:
         cam_stmt = eff_scope.filter(cam_stmt, Camera.id)
-        cams = list(db.scalars(cam_stmt).all())
-        allowed_fac_ids = {
-            loc_map[c.location_id].facility_id
-            for c in cams
-            if c.location_id in loc_map
-        }
-        all_plans = [fp for fp in all_plans if fp.facility_id in allowed_fac_ids]
-    else:
-        cams = list(db.scalars(cam_stmt).all())
+    cams = list(db.scalars(cam_stmt).all())
 
     raw_cameras: list[dict[str, Any]] = []
-    compact_markers_by_plan: dict[int, list[dict[str, Any]]] = {fp.id: [] for fp in all_plans}
     cameras_enabled = 0
     for cam in cams:
         if cam.is_enabled:
@@ -568,9 +687,7 @@ def get_dashboard_summary_sync(
         loc = loc_map.get(cam.location_id)
         fac = fac_map.get(loc.facility_id) if loc is not None else None
         loc_path = build_location_path(loc, loc_map, fac.name) if (loc and fac) else ""
-        pl = placements_by_cam.get(cam.id)
-        fp = all_plans_map.get(pl.floor_plan_id) if pl is not None else None
-        eval_pl = floorplan_service.evaluate_placement_status(cam, pl, fp, loc_map)
+        _, cam_src_label = derive_detection_source(cam.source_type, cam.source_mode)
         raw_cameras.append(
             {
                 "id": cam.id,
@@ -578,6 +695,7 @@ def get_dashboard_summary_sync(
                 "name": cam.name,
                 "source_type": cam.source_type,
                 "source_mode": cam.source_mode,
+                "source_label": cam_src_label,
                 "is_enabled": bool(cam.is_enabled),
                 "db_status": cam.status,
                 "last_tested_at": to_utc_iso(cam.last_tested_at),
@@ -587,36 +705,8 @@ def get_dashboard_summary_sync(
                 "location_path": loc_path,
                 "facility_id": fac.id if fac else None,
                 "facility_name": fac.name if fac else "",
-                "placement": eval_pl,
             }
         )
-        if eval_pl["status"] == "placed" and fp is not None and fp.id in compact_markers_by_plan:
-            compact_markers_by_plan[fp.id].append(
-                {
-                    "camera_id": cam.id,
-                    "camera_code": cam.camera_code,
-                    "name": cam.name,
-                    "location_path": loc_path,
-                    "x_norm": eval_pl["x_norm"],
-                    "y_norm": eval_pl["y_norm"],
-                    "status": "disabled" if not cam.is_enabled else cam.status,
-                }
-            )
-
-    compact_plans_base = [
-        {
-            "id": fp.id,
-            "name": fp.name,
-            "facility_id": fp.facility_id,
-            "facility_name": fac_map[fp.facility_id].name if fp.facility_id in fac_map else "",
-            "width_px": fp.width_px,
-            "height_px": fp.height_px,
-            "aspect_ratio": round(float(fp.width_px) / max(1.0, float(fp.height_px)), 6),
-            "image_url": f"/api/floor-plans/{fp.id}/image",
-            "markers": compact_markers_by_plan.get(fp.id, []),
-        }
-        for fp in all_plans
-    ]
 
     base_payload: dict[str, Any] = {
         "timezone": tz_clean,
@@ -631,7 +721,9 @@ def get_dashboard_summary_sync(
             "cameras_online": 0,
             "cameras_enabled": cameras_enabled,
             "cameras_total": len(cams),
-            "max_active_sources": int(settings.MAX_ACTIVE_SOURCES),
+            "max_active_sources": None,
+            "max_live_panel_sessions": int(settings.MAX_LIVE_PANEL_SESSIONS),
+            "max_batch_video_sessions": int(settings.MAX_BATCH_VIDEO_SESSIONS),
             "active_processing_sources": 0,
             "max_concurrent_processing": int(settings.MAX_CONCURRENT_PROCESSING),
             "candidate_events_today": candidate_events_today,
@@ -656,7 +748,7 @@ def get_dashboard_summary_sync(
             CAMERA_SCOPE_NOTICE if (eff_scope is not None and not eff_scope.is_all) else None
         ),
         "_raw_cameras": raw_cameras,
-        "_compact_plans_base": compact_plans_base,
+        "_allowed_cam_ids": None if (eff_scope is None or eff_scope.is_all) else sorted(int(c["id"]) for c in raw_cameras),
     }
 
     if use_cache and cache_ttl > 0.0 and now is None:
@@ -749,6 +841,7 @@ def get_dashboard_series_sync(
         unk_series_stmt = eff_scope.filter(unk_series_stmt, Detection.camera_id)
     rows = list(db.execute(series_stmt).all())
     time_unknown_count = int(db.scalar(unk_series_stmt) or 0)
+    cam_map_series = {c.id: c for c in db.scalars(select(Camera)).all()}
 
     bucket_map: dict[str, dict[str, Any]] = {
         k: {"bucket": k, "total": 0, "pending": 0, "verified": 0, "rejected": 0, "by_camera": {}}
@@ -771,15 +864,21 @@ def get_dashboard_series_sync(
         if r_status in {"pending", "verified", "rejected"}:
             b[r_status] += 1
             by_status[r_status] += 1
-        cam_key = str(cam_code or cam_id)
+        c_code_disp, c_name_disp, c_deleted = format_camera_snapshot_label(
+            camera=cam_map_series.get(int(cam_id)) if cam_id else None,
+            code_snapshot=cam_code,
+            name_snapshot=cam_name,
+        )
+        cam_key = str(c_code_disp or cam_id)
         b["by_camera"][cam_key] = int(b["by_camera"].get(cam_key, 0)) + 1
 
         cam_entry = by_camera.setdefault(
             int(cam_id),
             {
                 "camera_id": int(cam_id),
-                "camera_code": str(cam_code),
-                "camera_name": str(cam_name),
+                "camera_code": c_code_disp,
+                "camera_name": c_name_disp,
+                "camera_deleted": c_deleted,
                 "total": 0,
                 "pending": 0,
                 "verified": 0,
@@ -816,197 +915,6 @@ def get_dashboard_series_sync(
             "verified": by_status["verified"],
             "rejected": by_status["rejected"],
         },
-    }
-
-
-def get_tracking_map_sync(
-    db: Session,
-    *,
-    person_id: int,
-    actor: User,
-    settings: Settings,
-    status_filter: Literal["confirmed_only", "confirmed_and_pending", "all"] = "confirmed_and_pending",
-    from_ts: str | None = None,
-    to_ts: str | None = None,
-    camera_id: int | None = None,
-    tz_name: str | None = None,
-) -> dict[str, Any]:
-    tz_clean, zi = validate_timezone_name(tz_name, default_tz=settings.REPORT_DEFAULT_TZ)
-    timeline = timeline_service.get_person_timeline_sync(
-        db,
-        person_id=person_id,
-        actor=actor,
-        settings=settings,
-        status_filter=status_filter,
-        from_ts=from_ts,
-        to_ts=to_ts,
-        camera_id=camera_id,
-        record_audit=False,
-    )
-
-    fac_map = {f.id: f for f in db.scalars(select(Facility)).all()}
-    loc_map = {l.id: l for l in db.scalars(select(Location)).all()}
-    all_plans = list(
-        db.scalars(select(FloorPlan).order_by(FloorPlan.sort_order.asc(), FloorPlan.id.asc())).all()
-    )
-    all_plans_map = {fp.id: fp for fp in all_plans}
-    eff_scope = load_camera_scope(db, actor)
-    cam_stmt = select(Camera)
-    if not eff_scope.is_all:
-        cam_stmt = eff_scope.filter(cam_stmt, Camera.id)
-    cams_list = list(db.scalars(cam_stmt).all())
-    cams_map = {c.id: c for c in cams_list}
-    placements_by_cam = {pl.camera_id: pl for pl in db.scalars(select(CameraPlacement)).all()}
-
-    active_plans = [fp for fp in all_plans if fp.is_active]
-    if not eff_scope.is_all:
-        allowed_fac_ids = {
-            loc_map[c.location_id].facility_id
-            for c in cams_list
-            if c.location_id in loc_map
-        }
-        active_plans = [fp for fp in active_plans if fp.facility_id in allowed_fac_ids]
-    markers_by_plan_cam: dict[int, dict[int, dict[str, Any]]] = {fp.id: {} for fp in active_plans}
-    plan_sighting_counts: dict[int, int] = {fp.id: 0 for fp in active_plans}
-    plan_visit_counts: dict[int, int] = {fp.id: 0 for fp in active_plans}
-
-    unplaced_by_cam: dict[int, dict[str, Any]] = {}
-    stale_by_cam: dict[int, dict[str, Any]] = {}
-
-    for order_idx, visit in enumerate(timeline.visits, start=1):
-        cam_id = int(visit.camera_id)
-        cam_obj = cams_map.get(cam_id)
-        pl_obj = placements_by_cam.get(cam_id)
-        fp_obj = all_plans_map.get(pl_obj.floor_plan_id) if pl_obj is not None else None
-
-        if cam_obj is not None:
-            eval_info = floorplan_service.evaluate_placement_status(cam_obj, pl_obj, fp_obj, loc_map)
-        else:
-            eval_info = {"status": "unplaced", "reason": "camera_not_found"}
-
-        first_dt = ensure_utc(datetime.fromisoformat(visit.first_seen_at.replace("Z", "+00:00")))
-        last_dt = ensure_utc(datetime.fromisoformat(visit.last_seen_at.replace("Z", "+00:00")))
-        event_ids = [d.id for d in visit.detections]
-        thumb_det_id = next((d.id for d in visit.detections if d.has_evidence), event_ids[0] if event_ids else None)
-
-        visit_entry = {
-            "visit_id": visit.visit_id,
-            "order": order_idx,
-            "first_time": visit.first_seen_at,
-            "last_time": visit.last_seen_at,
-            "first_time_local": format_local_display(first_dt, zi, tz_clean),
-            "last_time_local": format_local_display(last_dt, zi, tz_clean),
-            "event_ids": event_ids,
-            "sighting_count": int(visit.sighting_count_sum),
-            "status_counts": {
-                "verified": int(visit.verified_count),
-                "pending": int(visit.pending_count),
-                "rejected": int(visit.rejected_count),
-            },
-            "best_similarity_score": float(visit.best_similarity_score),
-            "thumbnail_detection_id": thumb_det_id,
-            "is_first_sighting": bool(visit.is_first_sighting),
-            "is_last_confirmed_sighting": bool(visit.is_last_confirmed_sighting),
-            "camera_relocated": bool(visit.camera_relocated),
-        }
-
-        cam_summary = {
-            "camera_id": cam_id,
-            "camera_code": visit.camera_code,
-            "camera_name": visit.camera_name,
-            "facility_name": visit.facility_name,
-            "location_path": visit.location_path,
-            "status": cam_obj.status if cam_obj is not None else "unknown",
-        }
-
-        if eval_info["status"] == "placed" and fp_obj is not None and pl_obj is not None:
-            cam_markers = markers_by_plan_cam.setdefault(fp_obj.id, {})
-            if cam_id not in cam_markers:
-                cam_markers[cam_id] = {
-                    "camera": cam_summary,
-                    "x_norm": float(pl_obj.x_norm),
-                    "y_norm": float(pl_obj.y_norm),
-                    "status": "disabled" if (cam_obj and not cam_obj.is_enabled) else cam_summary["status"],
-                    "note": pl_obj.note,
-                    "has_first_sighting": False,
-                    "has_last_confirmed_sighting": False,
-                    "has_last_machine_matched_event": False,
-                    "visits": [],
-                }
-            mk = cam_markers[cam_id]
-            mk["visits"].append(visit_entry)
-            if visit_entry["is_first_sighting"]:
-                mk["has_first_sighting"] = True
-            if visit_entry["is_last_confirmed_sighting"]:
-                mk["has_last_confirmed_sighting"] = True
-            if (
-                timeline.last_machine_matched_event is not None
-                and timeline.last_machine_matched_event.id in visit_entry["event_ids"]
-            ):
-                mk["has_last_machine_matched_event"] = True
-            plan_visit_counts[fp_obj.id] = plan_visit_counts.get(fp_obj.id, 0) + 1
-            plan_sighting_counts[fp_obj.id] = plan_sighting_counts.get(fp_obj.id, 0) + int(visit.sighting_count_sum)
-        elif eval_info["status"] == "stale":
-            if cam_id not in stale_by_cam:
-                stale_by_cam[cam_id] = {
-                    "camera": cam_summary,
-                    "floor_plan_id": fp_obj.id if fp_obj else None,
-                    "floor_plan_name": fp_obj.name if fp_obj else "",
-                    "reason": eval_info.get("reason") or "camera location changed",
-                    "visits": [],
-                }
-            stale_by_cam[cam_id]["visits"].append(visit_entry)
-        else:
-            if cam_id not in unplaced_by_cam:
-                unplaced_by_cam[cam_id] = {
-                    "camera": cam_summary,
-                    "reason": eval_info.get("reason") or "unplaced",
-                    "visits": [],
-                }
-            unplaced_by_cam[cam_id]["visits"].append(visit_entry)
-
-    plans_out = []
-    for fp in active_plans:
-        plan_meta = floorplan_service._serialize_plan(fp, fac_map=fac_map, loc_map=loc_map)  # noqa: SLF001
-        plan_meta["visit_count"] = plan_visit_counts.get(fp.id, 0)
-        plan_meta["sighting_count"] = plan_sighting_counts.get(fp.id, 0)
-        marker_list = list(markers_by_plan_cam.get(fp.id, {}).values())
-        marker_list.sort(key=lambda m: min(v["order"] for v in m["visits"]))
-        plans_out.append({"plan": plan_meta, "markers": marker_list})
-
-    map_warnings: list[str] = []
-    if timeline.has_order_uncertainty:
-        map_warnings.append("Some sightings have ambiguous or unknown clock ordering; check timeline gap/overlap flags.")
-    if timeline.has_same_person_overlap:
-        map_warnings.append("Overlapping sightings detected across cameras at the same time.")
-    if timeline.track_conflict_count:
-        map_warnings.append(f"{timeline.track_conflict_count} detection(s) carry a within-camera track conflict flag.")
-
-    return {
-        "person": timeline.person.model_dump(),
-        "timezone": tz_clean,
-        "policy": status_filter,
-        "legend": SIGHTING_MAP_LEGEND,
-        "disclaimer": timeline.disclaimer,
-        "review_policy": timeline.review_policy,
-        "first_sighting": timeline.first_sighting.model_dump() if timeline.first_sighting else None,
-        "last_confirmed_sighting": (
-            timeline.last_confirmed_sighting.model_dump() if timeline.last_confirmed_sighting else None
-        ),
-        "last_machine_matched_event": (
-            timeline.last_machine_matched_event.model_dump() if timeline.last_machine_matched_event else None
-        ),
-        "last_confirmed_caption": timeline.last_confirmed_caption,
-        "plans": plans_out,
-        "unplaced_cameras": list(unplaced_by_cam.values()),
-        "stale_placements": list(stale_by_cam.values()),
-        "unplaced_events": [e.model_dump() for e in timeline.unplaced_events],
-        "warnings": map_warnings,
-        "has_order_uncertainty": timeline.has_order_uncertainty,
-        "has_same_person_overlap": timeline.has_same_person_overlap,
-        "truncated": timeline.truncated,
-        "truncation_message": timeline.truncation_message,
-        "camera_scope_notice": timeline.camera_scope_notice,
     }
 
 
@@ -1086,18 +994,23 @@ def build_report_header_block(
 ) -> dict[str, Any]:
     ref_now = ensure_utc(now) or utc_now()
     eff_scope = scope or load_camera_scope(db, actor)
-    cam_stmt = select(Camera).order_by(Camera.id.asc())
+    cam_stmt = (
+        select(Camera)
+        .where(Camera.is_system.is_(False), Camera.deleted_at.is_(None))
+        .order_by(Camera.id.asc())
+    )
     if not eff_scope.is_all:
         cam_stmt = eff_scope.filter(cam_stmt, Camera.id)
     cams = list(db.scalars(cam_stmt).all())
-    cal = get_calibration_status_info(db)
     mode = settings.deployment_mode_normalized if settings is not None else "demo"
     review_policy = get_effective_review_policy(db, settings) if settings is not None else "required"
-    review_policy_note = (
-        "Human review is optional in demo mode; unverified records are machine matches only."
-        if review_policy == "optional"
-        else "Human verification required."
-    )
+    cal = get_calibration_status_info(db, review_policy=review_policy)
+    if review_policy == "off":
+        review_policy_note = "Machine-match mode (off) in demo mode; no human confirmation queue."
+    elif review_policy == "optional":
+        review_policy_note = "Human review is optional in demo mode; unverified records are machine matches only."
+    else:
+        review_policy_note = "Human verification required."
     auth_refs: list[dict[str, Any]] = []
     from sqlalchemy import inspect as sa_inspect
 
@@ -1122,7 +1035,11 @@ def build_report_header_block(
         "camera_scope_notice": CAMERA_SCOPE_NOTICE if not eff_scope.is_all else None,
         "deployment_mode": mode,
         "mode_banner": (
-            "DEMONSTRATION MODE - use only with consenting participants. Review is optional here; names shown are machine matches."
+            (
+                "DEMONSTRATION MODE - use only with consenting participants. Names shown are machine matches."
+                if review_policy == "off"
+                else "DEMONSTRATION MODE - use only with consenting participants. Review is optional here; names shown are machine matches."
+            )
             if mode == "demo"
             else None
         ),
@@ -1216,6 +1133,9 @@ def build_person_report_sync(
                     "detection_ref": f"DET-{d.id:06d}",
                     "camera_code": d.camera_code_snapshot,
                     "location_path": d.location_path_snapshot,
+                    "source_type": getattr(d, "source_type", None),
+                    "source_mode": getattr(d, "source_mode", None),
+                    "source_label": getattr(d, "source_label", None) or "Unknown source",
                     "event_time_utc": to_utc_iso(d_dt),
                     "event_time_local": format_local_display(d_dt, zi, tz_clean),
                 }
@@ -1246,6 +1166,9 @@ def build_person_report_sync(
                     "camera_name": v.camera_name,
                     "facility_name": v.facility_name,
                     "location_path": v.location_path,
+                    "source_type": v.source_type,
+                    "source_mode": v.source_mode,
+                    "source_label": getattr(v, "source_label", None) or derive_detection_source(v.source_type, v.source_mode)[1],
                     "first_seen_utc": v.first_seen_at,
                     "first_seen_local": format_local_display(f_dt, zi, tz_clean),
                     "last_seen_utc": v.last_seen_at,
@@ -1285,6 +1208,9 @@ def build_person_report_sync(
                 "camera_code": tl.first_sighting.camera_code_snapshot,
                 "camera_name": tl.first_sighting.camera_name_snapshot,
                 "location_path": tl.first_sighting.location_path_snapshot,
+                "source_type": getattr(tl.first_sighting, "source_type", None),
+                "source_mode": getattr(tl.first_sighting, "source_mode", None),
+                "source_label": getattr(tl.first_sighting, "source_label", None) or "Unknown source",
                 "event_time_utc": to_utc_iso(f_dt),
                 "event_time_local": format_local_display(f_dt, zi, tz_clean),
             }
@@ -1298,6 +1224,9 @@ def build_person_report_sync(
                 "camera_code": tl.last_confirmed_sighting.camera_code_snapshot,
                 "camera_name": tl.last_confirmed_sighting.camera_name_snapshot,
                 "location_path": tl.last_confirmed_sighting.location_path_snapshot,
+                "source_type": getattr(tl.last_confirmed_sighting, "source_type", None),
+                "source_mode": getattr(tl.last_confirmed_sighting, "source_mode", None),
+                "source_label": getattr(tl.last_confirmed_sighting, "source_label", None) or "Unknown source",
                 "event_time_utc": to_utc_iso(lc_dt),
                 "event_time_local": format_local_display(lc_dt, zi, tz_clean),
             }
@@ -1322,6 +1251,9 @@ def build_person_report_sync(
                         "camera_code": tl.last_machine_matched_event.camera_code_snapshot,
                         "camera_name": tl.last_machine_matched_event.camera_name_snapshot,
                         "location_path": tl.last_machine_matched_event.location_path_snapshot,
+                        "source_type": getattr(tl.last_machine_matched_event, "source_type", None),
+                        "source_mode": getattr(tl.last_machine_matched_event, "source_mode", None),
+                        "source_label": getattr(tl.last_machine_matched_event, "source_label", None) or "Unknown source",
                         "event_time_utc": to_utc_iso(
                             ensure_utc(
                                 datetime.fromisoformat(
@@ -1362,6 +1294,9 @@ def build_person_report_sync(
                         "detection_ref": f"DET-{u.id:06d}",
                         "camera_code": u.camera_code_snapshot,
                         "location_path": u.location_path_snapshot,
+                        "source_type": getattr(u, "source_type", None),
+                        "source_mode": getattr(u, "source_mode", None),
+                        "source_label": getattr(u, "source_label", None) or "Unknown source",
                         "timestamp_source": u.timestamp_source,
                         "review_status": u.review_status,
                         "similarity_score": round(float(u.similarity_score), 4),
@@ -1429,7 +1364,11 @@ def build_camera_report_sync(
 
     fac_map = {f.id: f for f in db.scalars(select(Facility)).all()}
     loc_map = {l.id: l for l in db.scalars(select(Location)).all()}
-    cam_stmt = select(Camera).order_by(Camera.id.asc())
+    cam_stmt = (
+        select(Camera)
+        .where(Camera.is_system.is_(False), Camera.deleted_at.is_(None))
+        .order_by(Camera.id.asc())
+    )
     if not eff_scope.is_all:
         cam_stmt = eff_scope.filter(cam_stmt, Camera.id)
     if camera_ids:
@@ -1547,6 +1486,7 @@ def build_camera_report_sync(
                 "location_path": loc_path,
                 "source_type": cam.source_type,
                 "source_mode": cam.source_mode,
+                "source_label": derive_detection_source(cam.source_type, cam.source_mode)[1],
                 "total": len(cdets),
                 "verified": v_cnt,
                 "pending": p_cnt,
@@ -1829,6 +1769,9 @@ def build_first_last_report_sync(
                     "detection_ref": f"DET-{newest_pen.id:06d}",
                     "camera_code": newest_pen.camera_code_snapshot,
                     "location_path": newest_pen.location_path_snapshot,
+                    "source_type": getattr(newest_pen, "source_type", None),
+                    "source_mode": getattr(newest_pen, "source_mode", None),
+                    "source_label": getattr(newest_pen, "source_label", None) or "Unknown source",
                     "event_time_utc": to_utc_iso(np_dt),
                     "event_time_local": format_local_display(np_dt, zi, tz_clean) if np_dt else None,
                 }
@@ -1836,14 +1779,24 @@ def build_first_last_report_sync(
         def _fmt_milestone(d: Any) -> dict[str, Any] | None:
             if d is None:
                 return None
+            cam_obj = db.get(Camera, int(d.camera_id)) if d.camera_id else None
+            c_code, c_name, c_deleted = format_camera_snapshot_label(
+                camera=cam_obj,
+                code_snapshot=d.camera_code_snapshot,
+                name_snapshot=d.camera_name_snapshot,
+            )
             raw_t = d.adjusted_event_time or d.event_time
             dt_u = ensure_utc(datetime.fromisoformat(raw_t.replace("Z", "+00:00"))) if raw_t else None
             return {
                 "detection_ref": f"DET-{d.id:06d}",
                 "camera_id": d.camera_id,
-                "camera_code": d.camera_code_snapshot,
-                "camera_name": d.camera_name_snapshot,
+                "camera_code": c_code,
+                "camera_name": c_name,
+                "camera_deleted": c_deleted,
                 "location_path": d.location_path_snapshot,
+                "source_type": getattr(d, "source_type", None),
+                "source_mode": getattr(d, "source_mode", None),
+                "source_label": getattr(d, "source_label", None) or "Unknown source",
                 "event_time_utc": to_utc_iso(dt_u),
                 "event_time_local": format_local_display(dt_u, zi, tz_clean) if dt_u else None,
             }
@@ -1897,3 +1850,85 @@ def build_first_last_report_sync(
         },
     )
     return {"header": header, "rows": rows_out, "totals": totals}
+
+
+def build_system_health_payload(db: Session, rt: Any) -> dict[str, Any]:
+    """Build the `/api/system/health` payload shared by health and dashboard bootstrap."""
+    from sqlalchemy import text as _sa_text  # noqa: PLC0415
+
+    from app.api import admin_storage, auth  # noqa: PLC0415
+    from app.services.analysis.settings_store import LiveOverlaySettingsManager  # noqa: PLC0415
+
+    db.execute(_sa_text("SELECT 1"))
+    active_settings: Settings = rt.settings
+    eng_status = rt.face_engine.status()
+    storage_metrics = admin_storage.compute_sqlite_and_storage_metrics(
+        db, settings=active_settings, runtime=rt
+    )
+    analysis_block: dict[str, Any] = {
+        "engine_state": eng_status.get("state", "not_loaded"),
+        "gallery_size": 0,
+        "gallery_excluded_incompatible": 0,
+        "gallery_excluded_inactive": 0,
+        "active_analysis_sessions": 0,
+        "scheduler_queue_depths": {"sessions": {}, "writer_queue_depth": 0},
+        "coverage_warn": active_settings.COVERAGE_WARN,
+        "tracking_enabled": active_settings.TRACKING_ENABLED,
+        "ort_intra_op_threads": active_settings.FACE_ORT_INTRA_OP_THREADS,
+        "ort_inter_op_threads": active_settings.FACE_ORT_INTER_OP_THREADS,
+    }
+    if getattr(rt, "gallery_cache", None) is not None:
+        if eng_status.get("model_version"):
+            snap = rt.gallery_cache.get_snapshot(rt.session_factory, engine_meta=eng_status)
+            analysis_block["gallery_size"] = snap.size
+            analysis_block["gallery_excluded_incompatible"] = snap.excluded_incompatible
+            analysis_block["gallery_excluded_inactive"] = snap.excluded_inactive
+        else:
+            gm = rt.gallery_cache.current_metrics()
+            analysis_block["gallery_size"] = gm["gallery_size"]
+            analysis_block["gallery_excluded_incompatible"] = gm["gallery_excluded_incompatible"]
+            analysis_block["gallery_excluded_inactive"] = gm["gallery_excluded_inactive"]
+    if getattr(rt, "analysis_scheduler", None) is not None:
+        analysis_block["active_analysis_sessions"] = rt.analysis_scheduler.active_analysis_session_count()
+        analysis_block["scheduler_queue_depths"] = rt.analysis_scheduler.scheduler_queue_depths()
+
+    overlay_mgr = getattr(rt, "overlay_settings_manager", None) or LiveOverlaySettingsManager(active_settings)
+    overlay_cfg = overlay_mgr.load_from_db(db).as_dict()
+    review_policy = get_effective_review_policy(db, active_settings)
+
+    return {
+        "status": "ok",
+        "deployment_mode": active_settings.deployment_mode_normalized,
+        "demo_banner_text": auth.DEMO_BANNER_TEXT if not active_settings.is_operational else None,
+        "review_policy": review_policy,
+        "live_overlay": overlay_cfg,
+        "database": storage_metrics["database"],
+        "storage": storage_metrics["storage"],
+        "last_retention_run": storage_metrics["last_retention_run"],
+        "last_integrity_run": storage_metrics["last_integrity_run"],
+        "last_backup_at": storage_metrics["last_backup_at"],
+        "backup_stale": storage_metrics["backup_stale"],
+        "warnings": storage_metrics["warnings"],
+        "phase": "10B",
+        "workers": int(getattr(active_settings, "FACE_WORKERS", 1)),
+        "mobile_gateway": rt.gateway.health_snapshot(),
+        "processing": rt.stream_manager.health_snapshot(),
+        "notifications": {
+            "subscribers": rt.status_hub.total_notification_subscribers(),
+            "max_clients": active_settings.NOTIFY_MAX_CLIENTS,
+        },
+        "face_engine": {
+            **eng_status,
+            "configured_model_name": active_settings.FACE_MODEL_NAME,
+            "configured_device": active_settings.FACE_DEVICE,
+            "detector_profile": active_settings.DETECTOR_PROFILE,
+            "analysis_det_size": int(active_settings.ANALYSIS_DET_SIZE),
+            "frame_gate_enabled": bool(active_settings.FRAME_GATE_ENABLED),
+            "gate_max_idle_seconds": float(active_settings.GATE_MAX_IDLE_SECONDS),
+            "reid_cache_enabled": bool(active_settings.REID_CACHE_ENABLED),
+            "reid_interval_seconds": float(active_settings.REID_INTERVAL_SECONDS),
+            "license_note_url": "/docs/face-model-license.md",
+        },
+        "ocr_available": bool(eng_status.get("ocr_available", False)),
+        "analysis": analysis_block,
+    }

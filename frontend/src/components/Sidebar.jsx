@@ -5,10 +5,8 @@ import {
   Camera,
   FileBarChart2,
   History,
-  Layers,
   LayoutDashboard,
   MapPin,
-  MonitorPlay,
   Settings,
   ShieldCheck,
   Smartphone,
@@ -20,13 +18,11 @@ import { useAuth } from '../hooks/useAuth'
 
 const NAV_ITEMS = [
   { to: '/', label: 'Dashboard', icon: LayoutDashboard, roles: ['admin', 'operator'] },
-  { to: '/monitoring', label: 'Live Monitoring', icon: MonitorPlay, roles: ['admin', 'operator'] },
-  { to: '/processing', label: 'Video Processing', icon: Activity, roles: ['admin', 'operator'] },
+  { to: '/video-processing', label: 'Video Processing', icon: Activity, roles: ['admin', 'operator'] },
   { to: '/mobile-camera', label: 'Mobile Camera', icon: Smartphone, roles: ['admin', 'operator'] },
   { to: '/register', label: 'Face Registration', icon: UserPlus, roles: ['admin', 'operator'] },
   { to: '/faces', label: 'Registered Faces', icon: Users, roles: ['admin', 'operator'] },
   { to: '/cameras', label: 'Camera Management', icon: Camera, roles: ['admin'] },
-  { to: '/floor-plans', label: 'Floor Plans', icon: Layers, roles: ['admin'] },
   { to: '/history', label: 'Detection History', icon: History, roles: ['admin', 'operator'] },
   { to: '/tracking', label: 'Tracking', icon: MapPin, roles: ['admin', 'operator'] },
   { to: '/alerts', label: 'Alerts', icon: Bell, roles: ['admin', 'operator'] },
@@ -35,7 +31,7 @@ const NAV_ITEMS = [
 ]
 
 export function Sidebar({ mobileOpen = false, onClose }) {
-  const { role } = useAuth()
+  const { role, reviewPolicy } = useAuth()
   const allowedItems = NAV_ITEMS.filter((item) => item.roles.includes(role))
 
   const navContent = (
@@ -89,7 +85,9 @@ export function Sidebar({ mobileOpen = false, onClose }) {
       <div className="border-t border-slate-800 px-4 py-3 text-xs text-slate-400">
         <p className="font-semibold text-slate-300">Single-Machine Local Mode</p>
         <p className="mt-0.5 leading-relaxed">
-          Role &amp; camera scope access, encrypted biometrics, audit logging, and human verification workflow active.
+          {reviewPolicy === 'off'
+            ? 'Role & camera scope access, encrypted biometrics, and audit logging active.'
+            : 'Role & camera scope access, encrypted biometrics, audit logging, and human verification workflow active.'}
         </p>
       </div>
     </div>

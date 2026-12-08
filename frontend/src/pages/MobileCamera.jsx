@@ -3,6 +3,8 @@ import { useLocation } from 'react-router-dom'
 import {
   AlertTriangle,
   Camera,
+  CheckCircle2,
+  Clock,
   Loader2,
   RefreshCw,
   ShieldAlert,
@@ -11,17 +13,49 @@ import {
   SwitchCamera,
   Video,
   VideoOff,
+  XCircle,
 } from 'lucide-react'
 import { EmptyState } from '../components/EmptyState'
 import { ErrorState } from '../components/ErrorState'
 import { LoadingSpinner } from '../components/LoadingSpinner'
 import { StatusBadge } from '../components/StatusBadge'
 import { useAsyncData } from '../hooks/useAsyncData'
+import { useAuth } from '../hooks/useAuth'
 import { useToast } from '../hooks/useToast'
-import { getMyMobileCameras, getSystemHealth } from '../services/api'
-import { MobilePublisherController, stopMediaStreamTracks } from '../services/mobileStream'
+import { getMobileConfig, getMyMobileCameras, getSystemHealth } from '../services/api'
+import {
+  acquireMobileVideoStream,
+  MobilePublisherController,
+  stopMediaStreamTracks,
+} from '../services/mobileStream'
+
+function ChecklistBadge({ status }) {
+  if (status === 'pass') {
+    return (
+      <span className="inline-flex items-center gap-1 rounded-full bg-emerald-100 px-2 py-0.5 text-[11px] font-semibold text-emerald-800">
+        <CheckCircle2 className="h-3.5 w-3.5" />
+        Pass
+      </span>
+    )
+  }
+  if (status === 'warn' || status === 'pending') {
+    return (
+      <span className="inline-flex items-center gap-1 rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-semibold text-amber-900">
+        <Clock className="h-3.5 w-3.5" />
+        {status === 'warn' ? 'Warning' : 'Action needed'}
+      </span>
+    )
+  }
+  return (
+    <span className="inline-flex items-center gap-1 rounded-full bg-red-100 px-2 py-0.5 text-[11px] font-semibold text-red-800">
+      <XCircle className="h-3.5 w-3.5" />
+      Blocked
+    </span>
+  )
+}
 
 export function MobileCameraPage() {
+  const { user } = useAuth()
   const { addToast } = useToast()
   const fetcher = useCallback(() => getMyMobileCameras(), [])
   const { data: cameras, loading, error, reload } = useAsyncData(fetcher)
@@ -33,17 +67,42 @@ export function MobileCameraPage() {
   const [streamError, setStreamError] = useState('')
   const [telemetry, setTelemetry] = useState(null)
   const [sessionId, setSessionId] = useState(null)
+
+  const [mobileConfig, setMobileConfig] = useState(null)
+  const [configLoaded, setConfigLoaded] = useState(false)
   const [webrtcUnavailable, setWebrtcUnavailable] = useState(false)
   const [webrtcUnavailableDetail, setWebrtcUnavailableDetail] = useState('')
+
+  const [enablingCamera, setEnablingCamera] = useState(false)
+  const [cameraTrackActive, setCameraTrackActive] = useState(false)
+  const [cameraPermissionError, setCameraPermissionError] = useState('')
+  const [cameraTrackInfo, setCameraTrackInfo] = useState('')
 
   const videoRef = useRef(null)
   const controllerRef = useRef(null)
   const previewStreamRef = useRef(null)
 
+  const hostname = typeof window !== 'undefined' ? window.location?.hostname || '' : ''
+  const isLocalhost = ['localhost', '127.0.0.1', '::1'].includes(hostname)
+  const secureContextOk =
+    typeof window === 'undefined'
+      ? true
+      : typeof window.isSecureContext === 'boolean'
+        ? window.isSecureContext || isLocalhost
+        : typeof navigator !== 'undefined' &&
+          Boolean(navigator.mediaDevices) &&
+          typeof navigator.mediaDevices.getUserMedia === 'function'
+
   const secureMediaAvailable =
     typeof navigator !== 'undefined' &&
     Boolean(navigator.mediaDevices) &&
     typeof navigator.mediaDevices.getUserMedia === 'function'
+
+  const browserWebRtcSupported =
+    typeof window === 'undefined'
+      ? false
+      : typeof (window.RTCPeerConnection || window.webkitRTCPeerConnection || window.mozRTCPeerConnection) ===
+        'function'
 
   const location = useLocation()
   const assignedCameras = cameras || []
@@ -51,6 +110,8 @@ export function MobileCameraPage() {
   const matchedPreselect = preselectCode
     ? assignedCameras.find((c) => c.camera_id?.toUpperCase() === preselectCode.toUpperCase())
     : null
+  const cameraMismatch = Boolean(preselectCode && cameras && !matchedPreselect)
+
   const effectiveCameraId =
     selectedCameraId && assignedCameras.some((c) => String(c.id) === String(selectedCameraId))
       ? String(selectedCameraId)
@@ -64,6 +125,8 @@ export function MobileCameraPage() {
   const clearPreview = useCallback(() => {
     stopMediaStreamTracks(previewStreamRef.current)
     previewStreamRef.current = null
+    setCameraTrackActive(false)
+    setCameraTrackInfo('')
     if (videoRef.current) {
       videoRef.current.srcObject = null
     }
@@ -97,34 +160,124 @@ export function MobileCameraPage() {
     }
   }, [stopController])
 
-  useEffect(() => {
+  const loadServerConfig = useCallback(async () => {
     let cancelled = false
-    Promise.resolve()
-      .then(() => getSystemHealth())
-      .then((health) => {
-        if (cancelled) return
-        if (health?.mobile_gateway?.aiortc_importable === false) {
-          setWebrtcUnavailable(true)
-          setWebrtcUnavailableDetail(health.mobile_gateway.error || '')
-        } else if (health?.mobile_gateway?.aiortc_importable === true) {
-          setWebrtcUnavailable(false)
-          setWebrtcUnavailableDetail('')
-        }
-      })
-      .catch(() => {})
+    const [cfgRes, healthRes] = await Promise.allSettled([getMobileConfig(), getSystemHealth()])
+    if (cancelled) return
+    let unavail = false
+    let detail = ''
+    let loadedAny = false
+
+    if (cfgRes.status === 'fulfilled' && cfgRes.value) {
+      loadedAny = true
+      setMobileConfig(cfgRes.value)
+      if (cfgRes.value.webrtc_available === false) {
+        unavail = true
+        detail = cfgRes.value.webrtc_error || ''
+      }
+    }
+    if (healthRes.status === 'fulfilled' && healthRes.value) {
+      loadedAny = true
+      if (healthRes.value.mobile_gateway?.aiortc_importable === false) {
+        unavail = true
+        detail = healthRes.value.mobile_gateway.error || detail
+      }
+    }
+
+    setWebrtcUnavailable(unavail)
+    setWebrtcUnavailableDetail(detail)
+    setConfigLoaded(loadedAny)
     return () => {
       cancelled = true
     }
   }, [])
 
+  useEffect(() => {
+    let active = true
+    Promise.allSettled([getMobileConfig(), getSystemHealth()]).then(([cfgRes, healthRes]) => {
+      if (!active) return
+      let unavail = false
+      let detail = ''
+      let loadedAny = false
+
+      if (cfgRes.status === 'fulfilled' && cfgRes.value) {
+        loadedAny = true
+        setMobileConfig(cfgRes.value)
+        if (cfgRes.value.webrtc_available === false) {
+          unavail = true
+          detail = cfgRes.value.webrtc_error || ''
+        }
+      }
+      if (healthRes.status === 'fulfilled' && healthRes.value) {
+        loadedAny = true
+        if (healthRes.value.mobile_gateway?.aiortc_importable === false) {
+          unavail = true
+          detail = healthRes.value.mobile_gateway.error || detail
+        }
+      }
+
+      setWebrtcUnavailable(unavail)
+      setWebrtcUnavailableDetail(detail)
+      setConfigLoaded(loadedAny)
+    })
+    return () => {
+      active = false
+    }
+  }, [])
+
+  const handleEnableCamera = async (overrideFacing = facingMode) => {
+    setCameraPermissionError('')
+    setStreamError('')
+    setEnablingCamera(true)
+    try {
+      stopMediaStreamTracks(previewStreamRef.current)
+      const stream = await acquireMobileVideoStream({ facingMode: overrideFacing })
+      const videoTracks = typeof stream?.getVideoTracks === 'function' ? stream.getVideoTracks() : []
+      if (videoTracks.length === 0) {
+        stopMediaStreamTracks(stream)
+        throw new Error('No camera video track was returned by the browser.')
+      }
+      const primaryTrack = videoTracks[0]
+      if (primaryTrack.readyState && primaryTrack.readyState !== 'live') {
+        stopMediaStreamTracks(stream)
+        throw new Error(`Camera video track is not live (${primaryTrack.readyState}).`)
+      }
+
+      previewStreamRef.current = stream
+      if (videoRef.current) {
+        videoRef.current.srcObject = stream
+        const p = videoRef.current.play?.()
+        if (p && typeof p.catch === 'function') p.catch(() => {})
+      }
+
+      const trackSettings = typeof primaryTrack.getSettings === 'function' ? primaryTrack.getSettings() : {}
+      const dims =
+        trackSettings.width && trackSettings.height
+          ? `${trackSettings.width}x${trackSettings.height}`
+          : 'Live video track ready'
+      const labelText = primaryTrack.label ? `${primaryTrack.label} (${dims})` : dims
+      setCameraTrackActive(true)
+      setCameraTrackInfo(labelText)
+      setStatusReason('Camera preview active — ready to stream')
+    } catch (err) {
+      clearPreview()
+      const msg = err?.message || 'Camera access was blocked or failed.'
+      setCameraPermissionError(msg)
+      addToast(msg, 'error')
+    } finally {
+      setEnablingCamera(false)
+    }
+  }
+
   const handleStartStreaming = async () => {
-    if (!selectedCamera) return
+    if (!selectedCamera || !previewStreamRef.current) return
     setStreamError('')
     setStatusReason('')
 
     const ctrl = new MobilePublisherController({
       cameraId: selectedCamera.id,
       facingMode,
+      iceServers: mobileConfig?.ice_servers || [],
       onStateChange: (update) => {
         if (update.state) setStreamState(update.state)
         if (update.sessionId !== undefined) setSessionId(update.sessionId)
@@ -141,7 +294,7 @@ export function MobileCameraPage() {
     controllerRef.current = ctrl
 
     try {
-      const { stream } = await ctrl.start()
+      const { stream } = await ctrl.start(previewStreamRef.current)
       previewStreamRef.current = stream
       if (videoRef.current) {
         videoRef.current.srcObject = stream
@@ -180,19 +333,132 @@ export function MobileCameraPage() {
     const nextFacing = facingMode === 'environment' ? 'user' : 'environment'
     setFacingMode(nextFacing)
     if (streamState !== 'idle') {
-      addToast('Switching camera: stopping current stream and restarting with new lens...', 'info')
+      addToast('Switching camera: stopping current stream first...', 'info')
       await handleStopStreaming()
+      return
+    }
+    if (cameraTrackActive) {
+      await handleEnableCamera(nextFacing)
     }
   }
 
+  const handleRefreshAll = async () => {
+    await Promise.all([reload(), loadServerConfig()])
+  }
+
   if (loading && !cameras) return <LoadingSpinner label="Loading your assigned mobile cameras..." />
-  if (error) return <ErrorState message={error} onRetry={reload} />
+  if (error) return <ErrorState message={error} onRetry={handleRefreshAll} />
 
   const isBusy = streamState !== 'idle'
   const inUseByAnother =
     !isBusy &&
     selectedCamera?.stream &&
     ['connecting', 'connected', 'reconnecting'].includes(selectedCamera.stream.state)
+
+  const stunCount = (mobileConfig?.ice_servers || []).length
+  const maxW = mobileConfig?.max_width || 640
+  const maxH = mobileConfig?.max_height || 480
+  const maxFps = mobileConfig?.max_fps || 15
+
+  const readinessItems = [
+    {
+      id: 'auth',
+      label: '1. Staff Authentication',
+      status: user?.username ? 'pass' : 'fail',
+      detail: user?.username ? `Signed in as ${user.username} (${user.role})` : 'Sign in required.',
+    },
+    {
+      id: 'https',
+      label: '2. HTTPS / Secure Context',
+      status: secureContextOk ? 'pass' : 'fail',
+      detail: secureContextOk
+        ? 'Browser origin supports secure camera capture.'
+        : 'Plain HTTP LAN origin detected. Open https://<server-ip>:5173/mobile-camera.',
+    },
+    {
+      id: 'camera_api',
+      label: '3. Camera Capture API',
+      status: secureMediaAvailable ? 'pass' : 'fail',
+      detail: secureMediaAvailable
+        ? 'navigator.mediaDevices.getUserMedia is available.'
+        : 'Camera capture API unavailable in this browser context.',
+    },
+    {
+      id: 'browser_webrtc',
+      label: '4. Browser WebRTC Support',
+      status: browserWebRtcSupported ? 'pass' : 'fail',
+      detail: browserWebRtcSupported
+        ? 'RTCPeerConnection supported (video-only H.264/VP8).'
+        : 'WebRTC RTCPeerConnection missing in this browser.',
+    },
+    {
+      id: 'server_webrtc',
+      label: '5. Server WebRTC Gateway',
+      status: webrtcUnavailable ? 'fail' : configLoaded ? 'pass' : 'pending',
+      detail: webrtcUnavailable
+        ? webrtcUnavailableDetail || 'Server aiortc gateway unavailable.'
+        : configLoaded
+          ? `Ready (${maxW}x${maxH} @ ${maxFps} fps max, video-only).`
+          : 'Checking server WebRTC availability...',
+    },
+    {
+      id: 'assigned_camera',
+      label: '6. Assigned Mobile Camera',
+      status: !selectedCamera ? 'fail' : cameraMismatch ? 'warn' : 'pass',
+      detail: !selectedCamera
+        ? 'No enabled MOBILE+LIVE camera is assigned to this account.'
+        : cameraMismatch
+          ? `Requested '${preselectCode}' was not found; showing ${selectedCamera.camera_id}.`
+          : `${selectedCamera.camera_id} (${selectedCamera.location?.path || 'Assigned'})`,
+    },
+    {
+      id: 'channel_free',
+      label: '7. Channel Availability',
+      status: !selectedCamera ? 'pending' : inUseByAnother ? 'fail' : 'pass',
+      detail: inUseByAnother
+        ? `Currently held by @${selectedCamera.stream.operator_username}.`
+        : 'Single-publisher slot is available.',
+    },
+    {
+      id: 'video_track',
+      label: '8. Live Camera Video Track',
+      status: cameraTrackActive ? 'pass' : cameraPermissionError ? 'fail' : 'pending',
+      detail: cameraTrackActive
+        ? cameraTrackInfo || 'Camera video track active'
+        : cameraPermissionError || 'Click Enable Camera to preview and confirm a live video track.',
+    },
+    {
+      id: 'ice_config',
+      label: '9. ICE / LAN Candidates',
+      status: configLoaded ? 'pass' : 'pending',
+      detail:
+        stunCount > 0
+          ? `${stunCount} STUN server group(s) configured.`
+          : 'Host-only LAN mode active (phone and server must be on the same Wi-Fi/LAN).',
+    },
+  ]
+
+  const allRequiredChecksPass =
+    Boolean(user?.username) &&
+    secureContextOk &&
+    secureMediaAvailable &&
+    browserWebRtcSupported &&
+    !webrtcUnavailable &&
+    Boolean(selectedCamera) &&
+    !inUseByAnother &&
+    cameraTrackActive
+
+  const canEnableCamera =
+    !isBusy &&
+    !enablingCamera &&
+    secureContextOk &&
+    secureMediaAvailable &&
+    browserWebRtcSupported &&
+    !webrtcUnavailable &&
+    Boolean(selectedCamera) &&
+    !inUseByAnother
+
+  const showVideoElement = isBusy || cameraTrackActive
 
   return (
     <div className="mx-auto max-w-xl space-y-4">
@@ -213,7 +479,7 @@ export function MobileCameraPage() {
         </div>
       )}
 
-      {!secureMediaAvailable && (
+      {(!secureMediaAvailable || !secureContextOk) && (
         <div
           role="alert"
           className="rounded-xl border border-amber-300 bg-amber-50 p-4 text-xs sm:text-sm text-amber-950 flex items-start gap-3"
@@ -225,6 +491,24 @@ export function MobileCameraPage() {
               <code>navigator.mediaDevices.getUserMedia</code> is blocked on plain HTTP origins over LAN. Open this page
               over <code>https://&lt;server-ip&gt;:5173/mobile-camera</code> and accept the local development TLS
               certificate.
+            </p>
+          </div>
+        </div>
+      )}
+
+      {cameraMismatch && (
+        <div
+          role="alert"
+          data-testid="mobile-camera-mismatch-banner"
+          className="rounded-xl border border-amber-300 bg-amber-50 p-3.5 text-xs text-amber-950 flex items-start gap-2.5"
+        >
+          <AlertTriangle className="h-4 w-4 text-amber-700 shrink-0 mt-0.5" />
+          <div>
+            <p className="font-semibold">Requested camera &ldquo;{preselectCode}&rdquo; not available</p>
+            <p className="text-amber-900">
+              It may not be assigned to your account or is disabled. Showing{' '}
+              <span className="font-mono font-semibold">{selectedCamera?.camera_id || 'none'}</span> instead, or ask an
+              administrator to assign your operator account.
             </p>
           </div>
         </div>
@@ -242,13 +526,41 @@ export function MobileCameraPage() {
 
           <button
             type="button"
-            onClick={reload}
+            onClick={handleRefreshAll}
             disabled={isBusy}
             className="inline-flex min-h-[44px] items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
           >
             <RefreshCw className="h-4 w-4" />
             Refresh
           </button>
+        </div>
+
+        {/* 9-item Pre-Stream Readiness Checklist */}
+        <div
+          data-testid="mobile-readiness-checklist"
+          className="rounded-xl border border-slate-200 bg-slate-50 p-3 space-y-2"
+        >
+          <p className="text-xs font-semibold uppercase tracking-wide text-slate-600">
+            Stream Readiness Checklist (9 Checks)
+          </p>
+          <div className="grid grid-cols-1 gap-1.5">
+            {readinessItems.map((item) => (
+              <div
+                key={item.id}
+                data-testid={`readiness-item-${item.id}`}
+                data-status={item.status}
+                className="flex items-start justify-between gap-2 rounded-lg bg-white px-2.5 py-1.5 border border-slate-200/80 text-xs"
+              >
+                <div className="min-w-0">
+                  <p className="font-semibold text-slate-800">{item.label}</p>
+                  <p className="text-[11px] text-slate-500">{item.detail}</p>
+                </div>
+                <div className="shrink-0 pt-0.5">
+                  <ChecklistBadge status={item.status} />
+                </div>
+              </div>
+            ))}
+          </div>
         </div>
 
         {assignedCameras.length === 0 ? (
@@ -281,7 +593,9 @@ export function MobileCameraPage() {
               <div className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
                 <div className="space-y-0.5">
                   <p className="font-semibold text-slate-900">{selectedCamera.location?.path}</p>
-                  <p className="text-slate-500">Target cap: 640×480 @ 15 fps • Video only</p>
+                  <p className="text-slate-500">
+                    Target cap: {maxW}×{maxH} @ {maxFps} fps • Video only
+                  </p>
                 </div>
                 <StatusBadge
                   status={
@@ -310,13 +624,13 @@ export function MobileCameraPage() {
               </div>
             )}
 
-            {streamError && (
+            {(streamError || cameraPermissionError) && (
               <div role="alert" className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
-                {streamError}
+                {streamError || cameraPermissionError}
               </div>
             )}
 
-            {statusReason && !streamError && (
+            {statusReason && !streamError && !cameraPermissionError && (
               <p className="text-xs font-medium text-slate-600" role="status">
                 Status update: {statusReason}
               </p>
@@ -329,16 +643,24 @@ export function MobileCameraPage() {
                 autoPlay
                 muted
                 playsInline
-                className={`h-full w-full object-cover ${isBusy ? 'block' : 'hidden'}`}
+                data-testid="mobile-preview-video"
+                className={`h-full w-full object-cover ${showVideoElement ? 'block' : 'hidden'}`}
               />
-              {!isBusy && (
+              {!showVideoElement && (
                 <div className="flex flex-col items-center gap-2 px-4 text-center text-slate-400">
                   <VideoOff className="h-8 w-8 text-slate-500" />
                   <p className="text-sm font-medium text-slate-200">Camera stopped</p>
-                  <p className="text-xs">Press Start Streaming to grant camera access and begin WebRTC upload.</p>
+                  <p className="text-xs">
+                    Step 1: Press Enable Camera to grant permission and confirm preview. Step 2: Press Start Streaming.
+                  </p>
                 </div>
               )}
 
+              {!isBusy && cameraTrackActive && (
+                <span className="absolute top-3 left-3 inline-flex items-center gap-1.5 rounded-full bg-amber-500 px-2.5 py-1 text-xs font-bold text-slate-950 shadow">
+                  PREVIEW READY
+                </span>
+              )}
               {streamState === 'live' && (
                 <span className="absolute top-3 left-3 inline-flex items-center gap-1.5 rounded-full bg-emerald-600 px-2.5 py-1 text-xs font-bold text-white shadow">
                   <span className="h-2 w-2 rounded-full bg-white animate-pulse" />
@@ -378,34 +700,51 @@ export function MobileCameraPage() {
               </div>
             )}
 
-            {/* Touch-friendly Action Controls (>= 44px height) */}
-            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+            {/* Touch-friendly Action Controls (>= 48px height) */}
+            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
               <button
                 type="button"
                 onClick={handleToggleFacing}
-                className="inline-flex min-h-[48px] items-center justify-center gap-2 rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-sm font-semibold text-slate-800 hover:bg-slate-50"
+                className="inline-flex min-h-[48px] items-center justify-center gap-2 rounded-xl border border-slate-300 bg-white px-3 py-2.5 text-xs sm:text-sm font-semibold text-slate-800 hover:bg-slate-50"
               >
-                <SwitchCamera className="h-5 w-5 text-slate-600" />
+                <SwitchCamera className="h-4 w-4 text-slate-600" />
                 {facingMode === 'environment' ? 'Back Camera (Env)' : 'Front Camera (User)'}
               </button>
+
+              {!isBusy && (
+                <button
+                  type="button"
+                  onClick={() => handleEnableCamera(facingMode)}
+                  disabled={!canEnableCamera}
+                  data-testid="mobile-enable-camera-btn"
+                  className={`inline-flex min-h-[48px] items-center justify-center gap-2 rounded-xl px-3 py-2.5 text-xs sm:text-sm font-bold disabled:cursor-not-allowed disabled:opacity-50 ${
+                    cameraTrackActive
+                      ? 'border border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100'
+                      : 'bg-slate-900 text-white hover:bg-slate-800'
+                  }`}
+                >
+                  {enablingCamera ? <Loader2 className="h-4 w-4 animate-spin" /> : <Camera className="h-4 w-4" />}
+                  {cameraTrackActive ? 'Re-check Camera' : 'Enable Camera'}
+                </button>
+              )}
 
               {!isBusy ? (
                 <button
                   type="button"
                   onClick={handleStartStreaming}
-                  disabled={!selectedCamera || !secureMediaAvailable || webrtcUnavailable || Boolean(inUseByAnother)}
-                  className="inline-flex min-h-[48px] items-center justify-center gap-2 rounded-xl bg-sky-600 px-4 py-2.5 text-sm font-bold text-white hover:bg-sky-700 disabled:cursor-not-allowed disabled:opacity-50"
+                  disabled={!allRequiredChecksPass}
+                  className="inline-flex min-h-[48px] items-center justify-center gap-2 rounded-xl bg-sky-600 px-3 py-2.5 text-xs sm:text-sm font-bold text-white hover:bg-sky-700 disabled:cursor-not-allowed disabled:opacity-50"
                 >
-                  <Video className="h-5 w-5" />
+                  <Video className="h-4 w-4" />
                   Start Streaming
                 </button>
               ) : (
                 <button
                   type="button"
                   onClick={handleStopStreaming}
-                  className="inline-flex min-h-[48px] items-center justify-center gap-2 rounded-xl bg-red-600 px-4 py-2.5 text-sm font-bold text-white hover:bg-red-700"
+                  className="sm:col-span-2 inline-flex min-h-[48px] items-center justify-center gap-2 rounded-xl bg-red-600 px-4 py-2.5 text-sm font-bold text-white hover:bg-red-700"
                 >
-                  <Square className="h-5 w-5" />
+                  <Square className="h-4 w-4" />
                   Stop Streaming
                 </button>
               )}
@@ -420,7 +759,7 @@ export function MobileCameraPage() {
 
       <div className="rounded-xl border border-slate-200 bg-white p-3.5 text-xs text-slate-600 flex items-center gap-2">
         <Camera className="h-4 w-4 text-slate-400 shrink-0" />
-        <span>No video or frames are recorded on the server in Phase 3; streams are relayed live only.</span>
+        <span>Mobile camera video is streamed live over WebRTC to FastAPI (aiortc) for frame analysis only.</span>
       </div>
     </div>
   )

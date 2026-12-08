@@ -19,6 +19,8 @@ class EngineHealthOut(BaseModel):
     device: str | None = None
     providers_in_use: list[str] = Field(default_factory=list)
     preload: bool = False
+    ocr_available: bool = False
+    ocr_engine: str | None = None
     last_error: str | None = None
     license_note_url: str = "/docs/face-model-license.md"
 
@@ -114,6 +116,24 @@ class PersonModelSummaryOut(BaseModel):
     dimension: int
 
 
+class PersonEmbeddingOut(BaseModel):
+    id: int
+    person_id: int
+    model_name: str
+    model_version: str
+    dimension: int
+    detector_name: str
+    detector_version: str
+    det_score: float
+    face_px: float | None = None
+    bbox: dict[str, float] | None = None
+    checks: list[dict[str, Any]] = Field(default_factory=list)
+    warnings: list[dict[str, Any]] = Field(default_factory=list)
+    has_image: bool = False
+    is_active: bool = True
+    created_at: str
+
+
 class PersonListItemOut(BaseModel):
     id: int
     case_ref: str
@@ -124,6 +144,7 @@ class PersonListItemOut(BaseModel):
     created_at: str
     created_by: str
     has_reference_image: bool
+    active_photo_count: int = 0
     model: PersonModelSummaryOut | None = None
 
 
@@ -146,6 +167,9 @@ class PersonDetailOut(BaseModel):
     updated_at: str
     created_by: str
     has_reference_image: bool
+    active_photo_count: int = 0
+    max_reference_photos: int = 5
+    embeddings: list[PersonEmbeddingOut] = Field(default_factory=list)
     model: PersonModelSummaryOut | None = None
     detector: dict[str, str] | None = None
     alignment_spec: str | None = None
@@ -166,3 +190,30 @@ class PersonDetailOut(BaseModel):
 class PersonRegisterResponse(BaseModel):
     person: PersonDetailOut
     analysis: FaceAnalysisResponse
+
+
+class PersonDeletePreviewOut(BaseModel):
+    person_id: int
+    case_ref: str
+    display_name: str
+    embeddings_count: int
+    media_count: int
+    detections_count: int
+    samples_count: int = 0
+    reviews_count: int
+    track_links_count: int
+    can_delete_all: bool = True
+    can_remove_recognition: bool = True
+
+
+class PersonDeleteResponse(BaseModel):
+    person_id: int
+    mode: Literal["all", "recognition_only"]
+    person_deleted: bool
+    erasure_ref: str | None = None
+    embeddings_deleted: int = 0
+    media_purged: int = 0
+    detections_deleted: int = 0
+    samples_deleted: int = 0
+    enrollment_status: str | None = None
+    audit_action: str

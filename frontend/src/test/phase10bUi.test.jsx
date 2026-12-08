@@ -25,6 +25,7 @@ vi.mock('../services/api', () => ({
   getMe: vi.fn(),
   getSystemHealth: vi.fn(),
   getDashboardSummary: vi.fn(),
+  getDashboardLatestDetections: vi.fn(),
   getDashboardSeries: vi.fn(),
   getDemoStatus: vi.fn(),
   startDemoQuickVideo: vi.fn(),
@@ -36,6 +37,7 @@ vi.mock('../services/api', () => ({
   acknowledgeAllAlerts: vi.fn(),
   resolveOfflineAlert: vi.fn(),
   getCameras: vi.fn(),
+  getMobileConfig: vi.fn(),
   getMyMobileCameras: vi.fn(),
   getRealDetections: vi.fn(),
   getDetectionDetail: vi.fn(),
@@ -189,6 +191,15 @@ describe('Phase 10B Frontend UI & Demo Experience', () => {
       deployment_mode: 'demo',
     })
     api.getDashboardSeries.mockResolvedValue({ buckets: [], totals: { time_unknown_count: 0 } })
+    api.getMobileConfig.mockResolvedValue({
+      webrtc_available: true,
+      webrtc_error: null,
+      ice_servers: [],
+      max_width: 640,
+      max_height: 480,
+      max_fps: 15,
+      video_only: true,
+    })
     api.getDemoStatus.mockResolvedValue({
       deployment_mode: 'demo',
       demo_available: true,
@@ -219,6 +230,7 @@ describe('Phase 10B Frontend UI & Demo Experience', () => {
         showNames
         showScore
         showNoMatchLabel
+        showUnregisteredBoxes
         faces={[
           { kind: 'candidate', label: 'Alice', score: 0.62, bbox_norm: [0.1, 0.2, 0.3, 0.5] },
           { kind: 'no_match', bbox_norm: [0.4, 0.2, 0.6, 0.5] },
@@ -226,7 +238,7 @@ describe('Phase 10B Frontend UI & Demo Experience', () => {
         ]}
       />,
     )
-    expect(screen.getByTestId('face-label-candidate')).toHaveTextContent('Alice — machine match - sim 0.62 (not a probability)')
+    expect(screen.getByTestId('face-label-candidate')).toHaveTextContent('Alice (0.62)')
     expect(screen.getByTestId('face-label-candidate').textContent).not.toContain('%')
     expect(screen.getByTestId('face-label-no_match')).toHaveTextContent('No match')
     expect(screen.getByTestId('face-label-low_quality')).toHaveTextContent('low quality')
@@ -238,7 +250,7 @@ describe('Phase 10B Frontend UI & Demo Experience', () => {
     api.getDashboardSummary.mockResolvedValue({
       timezone: 'UTC',
       generated_at_local: '2026-12-03 06:00',
-      review_policy: 'optional',
+      review_policy: 'off',
       calibration: { calibrated: false },
       kpis: { registered_faces: 0, total_active_persons: 0, cameras_online: 0, cameras_enabled: 0, pending_reviews: 0, open_alerts: 0 },
       alerts_summary: { open_total: 0, elevated_open: 0 },
@@ -258,33 +270,30 @@ describe('Phase 10B Frontend UI & Demo Experience', () => {
     })
 
     renderApp('/')
-    expect(await screen.findByTestId('demo-mode-banner')).toHaveTextContent(
-      'DEMONSTRATION MODE - use only with consenting participants. Review is optional here; names shown are machine matches.',
-    )
+    expect(await screen.findByTestId('demo-mode-badge')).toHaveTextContent('Demo mode')
     expect(await screen.findByTestId('getting-started-card')).toBeInTheDocument()
     expect(screen.getByTestId('quick-start-no-enrolled-warning')).toBeInTheDocument()
 
-    // Switch to Connect Phone and generate QR
-    fireEvent.click(screen.getByRole('tab', { name: /Connect Phone/i }))
+    // Quick Start Phone QR generates mobile link directly
     fireEvent.click(screen.getByTestId('quick-phone-btn'))
     await waitFor(() => expect(api.startDemoQuickPhone).toHaveBeenCalled())
     expect(await screen.findByTestId('quick-phone-qr')).toHaveAttribute('src', 'data:image/png;base64,MOCKQR')
 
-    // Simulate "In view now" live chip appearance and 3s expiration
+    // Simulate "In view now" live chip appearance
     act(() => {
       window.dispatchEvent(
         new CustomEvent('publivex:live-candidates-seen', {
-          detail: { camera_code: 'DEMO-VIDEO', faces: [{ kind: 'candidate', label: 'Alice Demo', score: 0.72 }] },
+          detail: { camera_code: 'DEMO-PHONE', faces: [{ kind: 'candidate', label: 'Alice Demo', score: 0.72 }] },
         }),
       )
     })
-    expect(await screen.findByTestId('in-view-now-strip')).toHaveTextContent('Alice Demo (DEMO-VIDEO)')
+    expect(await screen.findByTestId('in-view-now-strip')).toHaveTextContent('Alice Demo (DEMO-PHONE)')
     expect(screen.getByRole('main').textContent).not.toMatch(FORBIDDEN_RE)
   })
 
   it('supports Mark all as seen on AlertsPage and honest Machine match / Optional review labels in History & Tracking/Reports', async () => {
     api.acknowledgeAllAlerts.mockResolvedValue({ acknowledged_count: 1, summary: { open_total: 0 } })
-    renderApp('/alerts')
+    renderApp('/alerts', { ...DEMO_ADMIN, review_policy: 'optional' })
     const ackAllBtn = await screen.findByTestId('alerts-ack-all-btn')
     fireEvent.click(ackAllBtn)
     await waitFor(() => expect(api.acknowledgeAllAlerts).toHaveBeenCalled())
@@ -316,7 +325,7 @@ describe('Phase 10B Frontend UI & Demo Experience', () => {
       page: 1,
       page_size: 25,
     })
-    renderApp('/history')
+    renderApp('/history', { ...DEMO_ADMIN, review_policy: 'optional' })
     expect(await screen.findByText(/Machine match • Optional review/i)).toBeInTheDocument()
     cleanup()
 

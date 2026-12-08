@@ -290,6 +290,7 @@ def test_timeline_ordering_last_confirmed_clock_offset_uncertainty_and_unplaced(
     assert tl_all.json()["total_matching_events"] == 4
 
     # Verify d2 only (while d1 stays pending) -> last_confirmed_sighting points ONLY to d2!
+    assert client.patch("/api/settings/review-policy", headers=admin_hdr, json={"review_policy": "required"}).status_code == 200
     rev = client.post(
         f"/api/detections/{d2_id}/review",
         headers=op_hdr,

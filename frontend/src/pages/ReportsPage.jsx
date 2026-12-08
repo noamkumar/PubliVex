@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import {
   AlertTriangle,
   BarChart3,
@@ -9,6 +9,7 @@ import {
   FileSpreadsheet,
   FileText,
   History,
+  RefreshCw,
   ShieldAlert,
   Users,
 } from 'lucide-react'
@@ -29,6 +30,7 @@ import { StatCard } from '../components/StatCard'
 import { StatusBadge } from '../components/StatusBadge'
 import { useAsyncData } from '../hooks/useAsyncData'
 import { useAuth } from '../hooks/useAuth'
+import { useNotifications } from '../hooks/useNotifications'
 import { useToast } from '../hooks/useToast'
 import {
   exportReport,
@@ -58,8 +60,10 @@ function defaultBrowserTz() {
 }
 
 export function ReportsPage() {
-  const { role } = useAuth()
+  const { role, reviewPolicy: authReviewPolicy } = useAuth()
   const { addToast } = useToast()
+  const { detectionEventSeq, lastPersonEvent } = useNotifications()
+  const [autoRefresh, setAutoRefresh] = useState(false)
   const isAdmin = role === 'admin'
 
   const [activeTab, setActiveTab] = useState('person')
@@ -123,6 +127,15 @@ export function ReportsPage() {
 
   const { data, loading, error, reload } = useAsyncData(fetcher)
 
+  useEffect(() => {
+    if (!autoRefresh) return undefined
+    if (!detectionEventSeq && !lastPersonEvent) return undefined
+    const timer = setTimeout(() => {
+      reload()
+    }, 300)
+    return () => clearTimeout(timer)
+  }, [autoRefresh, detectionEventSeq, lastPersonEvent, reload])
+
   const openExportModal = () => {
     setExportFormat('csv')
     setReasonCategory('')
@@ -180,8 +193,12 @@ export function ReportsPage() {
     }
   }
 
+  if (loading && !data) return <LoadingSpinner label="Loading reports..." />
+
   const report = data?.report?.header?.report_type === activeTab ? data.report : null
   const header = report?.header || null
+  const effReviewPolicy = header?.review_policy || authReviewPolicy || 'off'
+  const reviewOff = effReviewPolicy === 'off'
   const persons = data?.persons || []
   const cameras = data?.cameras || []
   const exportHistory = data?.exportHistory || []
@@ -193,14 +210,38 @@ export function ReportsPage() {
         <div className="flex items-start gap-2.5">
           <FileBarChart2 className="h-5 w-5 text-sky-600 mt-0.5 shrink-0" />
           <div>
-            <h2 className="text-base font-semibold text-slate-900">Operational Sighting &amp; Audit Reports</h2>
+            <h2 className="text-base font-semibold text-slate-900">
+              {reviewOff ? 'Sighting & Audit Reports' : 'Operational Sighting & Audit Reports'}
+            </h2>
             <p className="text-xs text-slate-500">
-              All counts and milestones reflect stored SQLite records and configured verification policies. Scores are similarity values, not identity probabilities.
+              {reviewOff
+                ? 'All counts and milestones reflect stored SQLite records. Scores are similarity values, not identity probabilities.'
+                : 'All counts and milestones reflect stored SQLite records and configured verification policies. Scores are similarity values, not identity probabilities.'}
             </p>
           </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <label className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 cursor-pointer hover:bg-slate-50">
+            <input
+              type="checkbox"
+              checked={autoRefresh}
+              onChange={(e) => setAutoRefresh(e.target.checked)}
+              data-testid="reports-auto-refresh-toggle"
+              className="rounded border-slate-300 text-sky-600 focus:ring-sky-500"
+            />
+            Auto-refresh
+          </label>
+          <button
+            type="button"
+            onClick={reload}
+            disabled={loading}
+            data-testid="reports-refresh-btn"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin motion-reduce:animate-none' : ''}`} />
+            Refresh
+          </button>
           <button
             type="button"
             disabled={!isAdmin}
@@ -307,21 +348,23 @@ export function ReportsPage() {
           />
         </div>
 
-        <div>
-          <label htmlFor="rep-policy" className="block text-[11px] font-medium text-slate-600 mb-1">
-            Verification Policy
-          </label>
-          <select
-            id="rep-policy"
-            value={policy}
-            onChange={(e) => setPolicy(e.target.value)}
-            className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
-          >
-            <option value="confirmed_and_pending">Confirmed + Pending</option>
-            <option value="confirmed_only">Confirmed Only (Verified)</option>
-            <option value="include_rejected">All (Include Rejected)</option>
-          </select>
-        </div>
+        {!reviewOff && (
+          <div>
+            <label htmlFor="rep-policy" className="block text-[11px] font-medium text-slate-600 mb-1">
+              Verification Policy
+            </label>
+            <select
+              id="rep-policy"
+              value={policy}
+              onChange={(e) => setPolicy(e.target.value)}
+              className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
+            >
+              <option value="confirmed_and_pending">Confirmed + Pending</option>
+              <option value="confirmed_only">Confirmed Only (Verified)</option>
+              <option value="include_rejected">All (Include Rejected)</option>
+            </select>
+          </div>
+        )}
 
         <div>
           <label htmlFor="rep-tz" className="block text-[11px] font-medium text-slate-600 mb-1">
@@ -393,16 +436,19 @@ export function ReportsPage() {
           {/* PERSON-WISE TAB */}
           {activeTab === 'person' && (
             <div data-testid="report-person-view" className="space-y-4">
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5">
+              <div className={`grid grid-cols-1 gap-3 sm:grid-cols-2 ${reviewOff ? 'lg:grid-cols-3' : 'lg:grid-cols-5'}`}>
                 <StatCard title="Persons Included" value={report.totals?.persons ?? 0} icon={Users} accent="sky" />
-                <StatCard title="Total Candidate Events" value={report.totals?.total_events ?? 0} accent="slate" />
-                <StatCard title="Verified" value={report.totals?.verified ?? 0} accent="emerald" />
-                <StatCard title="Pending" value={report.totals?.pending ?? 0} accent="amber" />
+                <StatCard title={reviewOff ? 'Total Detected Events' : 'Total Candidate Events'} value={report.totals?.total_events ?? 0} accent="slate" />
+                {!reviewOff && <StatCard title="Verified" value={report.totals?.verified ?? 0} accent="emerald" />}
+                {!reviewOff && <StatCard title="Pending" value={report.totals?.pending ?? 0} accent="amber" />}
                 <StatCard title="Time Unknown Events" value={report.totals?.unplaced_events ?? 0} accent="slate" />
               </div>
 
               {(report.sections || []).length === 0 ? (
-                <EmptyState title="No person sightings match current filters" description="Try broadening filters or verification policy." />
+                <EmptyState
+                  title="No person sightings match current filters"
+                  description={reviewOff ? 'Try broadening filters.' : 'Try broadening filters or verification policy.'}
+                />
               ) : (
                 <div className="space-y-4">
                   {report.sections.map((sec) => (
@@ -416,7 +462,13 @@ export function ReportsPage() {
                           <span className="ml-2 text-xs text-slate-500">({sec.person.case_type})</span>
                         </div>
                         <div className="text-xs text-slate-600">
-                          Total: <strong>{sec.counts.total}</strong> • V: <strong className="text-emerald-700">{sec.counts.verified}</strong> • P: <strong className="text-amber-700">{sec.counts.pending}</strong> • R: {sec.counts.rejected}
+                          {reviewOff ? (
+                            <span>Detected: <strong>{sec.counts.total}</strong></span>
+                          ) : (
+                            <>
+                              Total: <strong>{sec.counts.total}</strong> • V: <strong className="text-emerald-700">{sec.counts.verified}</strong> • P: <strong className="text-amber-700">{sec.counts.pending}</strong> • R: {sec.counts.rejected}
+                            </>
+                          )}
                         </div>
                       </div>
 
@@ -425,23 +477,40 @@ export function ReportsPage() {
                           <p className="font-semibold text-slate-600">First Sighting</p>
                           {sec.first_sighting ? (
                             <p className="text-slate-900 mt-0.5">
-                              {sec.first_sighting.camera_code} — {sec.first_sighting.event_time_local} ({sec.first_sighting.location_path})
+                              {sec.first_sighting.camera_code}
+                              {sec.first_sighting.source_label ? ` (${sec.first_sighting.source_label})` : ''} —{' '}
+                              {sec.first_sighting.event_time_local} ({sec.first_sighting.location_path})
                             </p>
                           ) : (
                             <p className="text-slate-500 mt-0.5">None in range</p>
                           )}
                         </div>
                         <div className="rounded-lg bg-slate-50 p-2.5">
-                          <p className="font-semibold text-slate-600">Last Confirmed Sighting</p>
-                          {sec.last_confirmed_sighting ? (
+                          <p className="font-semibold text-slate-600">
+                            {reviewOff ? 'Last Detected Sighting' : 'Last Confirmed Sighting'}
+                          </p>
+                          {reviewOff ? (
+                            sec.last_machine_matched_event ? (
+                              <p className="text-slate-900 mt-0.5">
+                                {sec.last_machine_matched_event.camera_code}
+                                {sec.last_machine_matched_event.source_label
+                                  ? ` (${sec.last_machine_matched_event.source_label})`
+                                  : ''}{' '}
+                                — {sec.last_machine_matched_event.event_time_local}
+                              </p>
+                            ) : (
+                              <p className="text-slate-500 mt-0.5">None in range</p>
+                            )
+                          ) : sec.last_confirmed_sighting ? (
                             <p className="text-emerald-900 mt-0.5">
-                              {sec.last_confirmed_sighting.camera_code} — {sec.last_confirmed_sighting.event_time_local}
+                              {sec.last_confirmed_sighting.camera_code}
+                              {sec.last_confirmed_sighting.source_label ? ` (${sec.last_confirmed_sighting.source_label})` : ''} —{' '}
+                              {sec.last_confirmed_sighting.event_time_local}
                             </p>
                           ) : header?.review_policy === 'optional' && sec.counts?.total > 0 ? (
                             <div className="mt-0.5 space-y-0.5">
                               <p className="text-slate-700 font-medium">
-                                {sec.last_confirmed_caption ||
-                                  'No human-verified sighting (review is optional in demo mode)'}
+                                {sec.last_confirmed_caption || 'No human-verified sighting (review is optional in demo mode)'}
                               </p>
                               {sec.last_machine_matched_event && (
                                 <p className="text-[11px] text-sky-900">
@@ -467,7 +536,7 @@ export function ReportsPage() {
                                 <th className="px-2.5 py-1.5">Start ({header?.timezone})</th>
                                 <th className="px-2.5 py-1.5">End ({header?.timezone})</th>
                                 <th className="px-2.5 py-1.5">Basis</th>
-                                <th className="px-2.5 py-1.5">Events (V/P/R)</th>
+                                <th className="px-2.5 py-1.5">{reviewOff ? 'Detected' : 'Events (V/P/R)'}</th>
                                 <th className="px-2.5 py-1.5">Best Score</th>
                               </tr>
                             </thead>
@@ -477,12 +546,17 @@ export function ReportsPage() {
                                   <td className="px-2.5 py-1.5 font-mono font-semibold">{v.order}</td>
                                   <td className="px-2.5 py-1.5">
                                     <span className="font-mono font-semibold">{v.camera_code}</span> • {v.location_path}
+                                    {v.source_label && (
+                                      <p className="text-[10px] text-slate-500">{v.source_label}</p>
+                                    )}
                                   </td>
                                   <td className="px-2.5 py-1.5">{v.first_seen_local}</td>
                                   <td className="px-2.5 py-1.5">{v.last_seen_local}</td>
                                   <td className="px-2.5 py-1.5 font-mono text-[11px]">{v.time_basis}</td>
                                   <td className="px-2.5 py-1.5 font-mono">
-                                    {v.event_count} ({v.verified_count}/{v.pending_count}/{v.rejected_count})
+                                    {reviewOff
+                                      ? v.event_count
+                                      : `${v.event_count} (${v.verified_count}/${v.pending_count}/${v.rejected_count})`}
                                   </td>
                                   <td className="px-2.5 py-1.5 font-mono">{Number(v.best_similarity_score).toFixed(4)}</td>
                                 </tr>
@@ -501,10 +575,10 @@ export function ReportsPage() {
           {/* CAMERA-WISE TAB */}
           {activeTab === 'camera' && (
             <div data-testid="report-camera-view" className="space-y-4">
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+              <div className={`grid grid-cols-1 gap-3 sm:grid-cols-2 ${reviewOff ? 'lg:grid-cols-3' : 'lg:grid-cols-4'}`}>
                 <StatCard title="Registered Cameras" value={report.totals?.cameras ?? 0} icon={Camera} accent="sky" />
-                <StatCard title="Total Events" value={report.totals?.total ?? 0} accent="slate" />
-                <StatCard title="Verified Events" value={report.totals?.verified ?? 0} accent="emerald" />
+                <StatCard title={reviewOff ? 'Total Detected Events' : 'Total Events'} value={report.totals?.total ?? 0} accent="slate" />
+                {!reviewOff && <StatCard title="Verified Events" value={report.totals?.verified ?? 0} accent="emerald" />}
                 <StatCard title="Distinct Profiles" value={report.totals?.distinct_persons ?? 0} accent="sky" />
               </div>
 
@@ -514,7 +588,7 @@ export function ReportsPage() {
                     <tr>
                       <th className="px-3 py-2 font-semibold">Camera</th>
                       <th className="px-3 py-2 font-semibold">Location</th>
-                      <th className="px-3 py-2 font-semibold">Events (V / P / R)</th>
+                      <th className="px-3 py-2 font-semibold">{reviewOff ? 'Detected' : 'Events (V / P / R)'}</th>
                       <th className="px-3 py-2 font-semibold">Distinct Persons</th>
                       <th className="px-3 py-2 font-semibold">Coverage Caveat Metrics</th>
                       <th className="px-3 py-2 font-semibold">Flags</th>
@@ -526,10 +600,16 @@ export function ReportsPage() {
                         <td className="px-3 py-2">
                           <p className="font-mono font-bold text-slate-900">{r.camera_code}</p>
                           <p className="text-[11px] text-slate-500">{r.camera_name}</p>
+                          {r.source_label && (
+                            <span className="mt-0.5 inline-block rounded bg-slate-100 border border-slate-200 px-1.5 py-0.5 text-[10px] font-medium text-slate-700">
+                              {r.source_label}
+                            </span>
+                          )}
                         </td>
                         <td className="px-3 py-2">{r.location_path}</td>
                         <td className="px-3 py-2 font-mono">
-                          <strong>{r.total}</strong> ({r.verified} / {r.pending} / {r.rejected})
+                          <strong>{r.total}</strong>
+                          {!reviewOff ? ` (${r.verified} / ${r.pending} / ${r.rejected})` : ''}
                         </td>
                         <td className="px-3 py-2 font-mono">{r.distinct_persons}</td>
                         <td className="px-3 py-2 text-[11px] text-slate-700 space-y-0.5">
@@ -553,11 +633,11 @@ export function ReportsPage() {
           {/* DATE-WISE TAB */}
           {activeTab === 'date' && (
             <div data-testid="report-date-view" className="space-y-4">
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+              <div className={`grid grid-cols-1 gap-3 sm:grid-cols-2 ${reviewOff ? 'lg:grid-cols-2' : 'lg:grid-cols-4'}`}>
                 <StatCard title="Timestamped Total" value={report.totals?.placed_total ?? 0} icon={BarChart3} accent="sky" />
                 <StatCard title="Time Unknown Total" value={report.totals?.time_unknown_count ?? 0} icon={Clock} accent="amber" />
-                <StatCard title="Verified" value={report.totals?.verified ?? 0} accent="emerald" />
-                <StatCard title="Pending" value={report.totals?.pending ?? 0} accent="amber" />
+                {!reviewOff && <StatCard title="Verified" value={report.totals?.verified ?? 0} accent="emerald" />}
+                {!reviewOff && <StatCard title="Pending" value={report.totals?.pending ?? 0} accent="amber" />}
               </div>
 
               <div
@@ -569,7 +649,9 @@ export function ReportsPage() {
 
               {(report.rows || []).length > 0 && (
                 <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
-                  <h3 className="text-sm font-semibold text-slate-900 mb-3">Daily Candidate Breakdown</h3>
+                  <h3 className="text-sm font-semibold text-slate-900 mb-3">
+                    {reviewOff ? 'Daily Detected Breakdown' : 'Daily Candidate Breakdown'}
+                  </h3>
                   <div className="h-64 w-full">
                     <ResponsiveContainer width="100%" height={240}>
                       <BarChart data={report.rows}>
@@ -578,9 +660,15 @@ export function ReportsPage() {
                         <YAxis allowDecimals={false} tick={{ fontSize: 11 }} />
                         <Tooltip />
                         <Legend />
-                        <Bar dataKey="verified" name="Verified" stackId="d" fill="#10b981" />
-                        <Bar dataKey="pending" name="Pending" stackId="d" fill="#f59e0b" />
-                        <Bar dataKey="rejected" name="Rejected" stackId="d" fill="#ef4444" />
+                        {reviewOff ? (
+                          <Bar dataKey="total" name="Detected" fill="#0284c7" />
+                        ) : (
+                          <>
+                            <Bar dataKey="verified" name="Verified" stackId="d" fill="#10b981" />
+                            <Bar dataKey="pending" name="Pending" stackId="d" fill="#f59e0b" />
+                            <Bar dataKey="rejected" name="Rejected" stackId="d" fill="#ef4444" />
+                          </>
+                        )}
                       </BarChart>
                     </ResponsiveContainer>
                   </div>
@@ -592,10 +680,10 @@ export function ReportsPage() {
                   <thead className="bg-slate-50 text-left text-slate-600">
                     <tr>
                       <th className="px-3 py-2 font-semibold">Local Date</th>
-                      <th className="px-3 py-2 font-semibold">Total</th>
-                      <th className="px-3 py-2 font-semibold">Verified</th>
-                      <th className="px-3 py-2 font-semibold">Pending</th>
-                      <th className="px-3 py-2 font-semibold">Rejected</th>
+                      <th className="px-3 py-2 font-semibold">{reviewOff ? 'Detected' : 'Total'}</th>
+                      {!reviewOff && <th className="px-3 py-2 font-semibold">Verified</th>}
+                      {!reviewOff && <th className="px-3 py-2 font-semibold">Pending</th>}
+                      {!reviewOff && <th className="px-3 py-2 font-semibold">Rejected</th>}
                       <th className="px-3 py-2 font-semibold">Distinct Persons</th>
                       <th className="px-3 py-2 font-semibold">Active Cameras</th>
                     </tr>
@@ -605,9 +693,9 @@ export function ReportsPage() {
                       <tr key={r.date}>
                         <td className="px-3 py-2 font-mono font-semibold">{r.date}</td>
                         <td className="px-3 py-2 font-mono font-bold">{r.total}</td>
-                        <td className="px-3 py-2 font-mono text-emerald-700">{r.verified}</td>
-                        <td className="px-3 py-2 font-mono text-amber-700">{r.pending}</td>
-                        <td className="px-3 py-2 font-mono text-slate-600">{r.rejected}</td>
+                        {!reviewOff && <td className="px-3 py-2 font-mono text-emerald-700">{r.verified}</td>}
+                        {!reviewOff && <td className="px-3 py-2 font-mono text-amber-700">{r.pending}</td>}
+                        {!reviewOff && <td className="px-3 py-2 font-mono text-slate-600">{r.rejected}</td>}
                         <td className="px-3 py-2 font-mono">{r.distinct_persons}</td>
                         <td className="px-3 py-2 font-mono">{r.active_cameras}</td>
                       </tr>
@@ -615,7 +703,7 @@ export function ReportsPage() {
                     <tr key="time-unknown-summary-row" className="bg-amber-50/50 font-medium text-amber-950">
                       <td className="px-3 py-2 font-mono">time unknown</td>
                       <td className="px-3 py-2 font-mono font-bold">{report.time_unknown_row?.count ?? 0}</td>
-                      <td colSpan={5} className="px-3 py-2 text-[11px]">
+                      <td colSpan={reviewOff ? 2 : 5} className="px-3 py-2 text-[11px]">
                         {report.time_unknown_row?.label || `time unknown: 0 events`}
                       </td>
                     </tr>
@@ -628,11 +716,11 @@ export function ReportsPage() {
           {/* FIRST & LAST DETECTION TAB */}
           {activeTab === 'first_last' && (
             <div data-testid="report-first-last-view" className="space-y-4">
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+              <div className={`grid grid-cols-1 gap-3 sm:grid-cols-2 ${reviewOff ? 'lg:grid-cols-2' : 'lg:grid-cols-4'}`}>
                 <StatCard title="Profiles Evaluated" value={report.totals?.persons ?? 0} icon={Users} accent="sky" />
-                <StatCard title="With Confirmed Sighting" value={report.totals?.with_confirmed ?? 0} accent="emerald" />
-                <StatCard title="Total Events" value={report.totals?.total_events ?? 0} accent="slate" />
-                <StatCard title="Pending Events" value={report.totals?.pending ?? 0} accent="amber" />
+                {!reviewOff && <StatCard title="With Confirmed Sighting" value={report.totals?.with_confirmed ?? 0} accent="emerald" />}
+                <StatCard title={reviewOff ? 'Total Detected Events' : 'Total Events'} value={report.totals?.total_events ?? 0} accent="slate" />
+                {!reviewOff && <StatCard title="Pending Events" value={report.totals?.pending ?? 0} accent="amber" />}
               </div>
 
               <div className="rounded-xl border border-slate-200 bg-white shadow-sm overflow-x-auto">
@@ -642,9 +730,11 @@ export function ReportsPage() {
                       <th className="px-3 py-2 font-semibold">Case Ref</th>
                       {isAdmin && includeNames && <th className="px-3 py-2 font-semibold">Name</th>}
                       <th className="px-3 py-2 font-semibold">First Sighting</th>
-                      <th className="px-3 py-2 font-semibold">Last Confirmed Sighting</th>
-                      <th className="px-3 py-2 font-semibold">Events (V/P/R)</th>
-                      <th className="px-3 py-2 font-semibold">Newer Unreviewed</th>
+                      <th className="px-3 py-2 font-semibold">
+                        {reviewOff ? 'Last Detected Sighting' : 'Last Confirmed Sighting'}
+                      </th>
+                      <th className="px-3 py-2 font-semibold">{reviewOff ? 'Detected' : 'Events (V/P/R)'}</th>
+                      {!reviewOff && <th className="px-3 py-2 font-semibold">Newer Unreviewed</th>}
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
@@ -660,6 +750,9 @@ export function ReportsPage() {
                             <div>
                               <span className="font-mono font-semibold">{row.first_sighting.camera_code}</span>{' '}
                               <span>{row.first_sighting.event_time_local}</span>
+                              {row.first_sighting.source_label && (
+                                <p className="text-[10px] font-medium text-slate-600">{row.first_sighting.source_label}</p>
+                              )}
                               <p className="text-[11px] text-slate-500">{row.first_sighting.location_path}</p>
                             </div>
                           ) : (
@@ -667,17 +760,40 @@ export function ReportsPage() {
                           )}
                         </td>
                         <td className="px-3 py-2">
-                          {row.last_confirmed_sighting ? (
+                          {reviewOff ? (
+                            row.last_machine_matched_event ? (
+                              <div className="text-slate-900">
+                                <span className="font-mono font-semibold">
+                                  {row.last_machine_matched_event.camera_code}
+                                </span>{' '}
+                                <span>{row.last_machine_matched_event.event_time_local}</span>
+                                {row.last_machine_matched_event.source_label && (
+                                  <p className="text-[10px] font-medium text-slate-600">
+                                    {row.last_machine_matched_event.source_label}
+                                  </p>
+                                )}
+                                <p className="text-[11px] text-slate-500">
+                                  {row.last_machine_matched_event.location_path}
+                                </p>
+                              </div>
+                            ) : (
+                              <span className="text-slate-400">None</span>
+                            )
+                          ) : row.last_confirmed_sighting ? (
                             <div className="text-emerald-900">
                               <span className="font-mono font-semibold">{row.last_confirmed_sighting.camera_code}</span>{' '}
                               <span>{row.last_confirmed_sighting.event_time_local}</span>
+                              {row.last_confirmed_sighting.source_label && (
+                                <p className="text-[10px] font-medium text-emerald-700">
+                                  {row.last_confirmed_sighting.source_label}
+                                </p>
+                              )}
                               <p className="text-[11px] text-slate-500">{row.last_confirmed_sighting.location_path}</p>
                             </div>
                           ) : header?.review_policy === 'optional' && row.total > 0 ? (
                             <div className="space-y-0.5">
                               <span className="font-medium text-slate-700">
-                                {row.last_confirmed_caption ||
-                                  'No human-verified sighting (review is optional in demo mode)'}
+                                {row.last_confirmed_caption || 'No human-verified sighting (review is optional in demo mode)'}
                               </span>
                               {row.last_machine_matched_event && (
                                 <p className="text-[11px] text-sky-900">
@@ -694,17 +810,20 @@ export function ReportsPage() {
                           )}
                         </td>
                         <td className="px-3 py-2 font-mono">
-                          <strong>{row.total}</strong> ({row.verified}/{row.pending}/{row.rejected})
+                          <strong>{row.total}</strong>
+                          {!reviewOff ? ` (${row.verified}/${row.pending}/${row.rejected})` : ''}
                         </td>
-                        <td className="px-3 py-2">
-                          {row.newer_unreviewed_candidate ? (
-                            <span className="rounded bg-amber-100 px-2 py-0.5 text-[11px] font-semibold text-amber-900">
-                              {row.newer_unreviewed_candidate.camera_code} @ {row.newer_unreviewed_candidate.event_time_local}
-                            </span>
-                          ) : (
-                            <span className="text-slate-400">No</span>
-                          )}
-                        </td>
+                        {!reviewOff && (
+                          <td className="px-3 py-2">
+                            {row.newer_unreviewed_candidate ? (
+                              <span className="rounded bg-amber-100 px-2 py-0.5 text-[11px] font-semibold text-amber-900">
+                                {row.newer_unreviewed_candidate.camera_code} @ {row.newer_unreviewed_candidate.event_time_local}
+                              </span>
+                            ) : (
+                              <span className="text-slate-400">No</span>
+                            )}
+                          </td>
+                        )}
                       </tr>
                     ))}
                   </tbody>

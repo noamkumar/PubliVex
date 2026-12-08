@@ -221,7 +221,8 @@ def test_real_browser_playwright_tls_csp_auth_scope_and_revocation(tmp_path: Pat
                 page.locator("#cp-confirm").fill("SupervisorVault#2026")
                 page.get_by_role("button", name="Save New Password").click()
                 page.wait_for_url(f"{base_url}/", wait_until="commit", timeout=15000)
-                page.locator("main").wait_for(state="visible", timeout=15000)
+                page.locator("[data-testid='dashboard-live-panels-grid']").wait_for(state="visible", timeout=15000)
+                page.wait_for_load_state("networkidle", timeout=10000)
 
                 # 3. Navigate every key Admin SPA route cleanly without console errors or CSP violations
                 for route_path in (
@@ -235,12 +236,11 @@ def test_real_browser_playwright_tls_csp_auth_scope_and_revocation(tmp_path: Pat
                     "/alerts",
                     "/reports",
                     "/cameras",
-                    "/floor-plans",
                     "/settings",
                 ):
-                    page.goto(f"{base_url}{route_path}", wait_until="domcontentloaded", timeout=10000)
-                    page.locator("main").wait_for(state="visible", timeout=10000)
-                    page.wait_for_timeout(250)
+                    page.goto(f"{base_url}{route_path}", wait_until="domcontentloaded", timeout=15000)
+                    page.locator("main").wait_for(state="visible", timeout=15000)
+                    page.wait_for_load_state("networkidle", timeout=10000)
                     assert page.locator("body").inner_text().strip() != ""
 
                 # Verify blob: and data: images allowed by CSP in the built page
@@ -267,9 +267,11 @@ def test_real_browser_playwright_tls_csp_auth_scope_and_revocation(tmp_path: Pat
                 page.get_by_label("Password").fill("ScopedVault#2026")
                 page.get_by_role("button", name="Sign In").click()
                 page.wait_for_url(f"{base_url}/", wait_until="commit", timeout=15000)
+                page.locator("[data-testid='dashboard-live-panels-grid']").wait_for(state="visible", timeout=15000)
+                page.wait_for_load_state("networkidle", timeout=10000)
                 page.goto(f"{base_url}/monitoring", wait_until="domcontentloaded")
                 page.locator("main").wait_for(state="visible", timeout=15000)
-                page.wait_for_timeout(400)
+                page.wait_for_load_state("networkidle", timeout=10000)
                 body_text = page.locator("body").inner_text()
                 assert "PW Allowed Cam" in body_text or "CAM-PW-ALLOW" in body_text
                 assert "PW Hidden Cam" not in body_text

@@ -445,22 +445,46 @@ def test_event_writer_dedup_50_frames_replacement_caps_multi_cam_and_rejection_n
         assert dets[0].sighting_count == 50
         assert dets[0].evidence_replacements == 0
 
-    # 2) Evidence replacement: gain >= 0.03 triggers replacement up to MAX_EVIDENCE_REPLACEMENTS (5)
+    # 2) Evidence replacement (U4): score gain >= 0.03 AND larger face_px required, capped at MAX_EVIDENCE_REPLACEMENTS (5)
+    # Score gain WITHOUT larger face_px must NOT replace snapshot
+    from dataclasses import replace as _dc_replace
+
+    def _make_face_task(
+        *, cam_id: int, person_id: int, case_ref: str, ts: datetime, score: float, face_px: float = 100.0
+    ) -> CandidateWriteTask:
+        t_obj = _task(cam_id=cam_id, person_id=person_id, case_ref=case_ref, ts=ts, score=score)
+        return _dc_replace(t_obj, face_px=face_px)
+
+    writer._write_one_sync(  # noqa: SLF001
+        _make_face_task(
+            cam_id=cam1_id,
+            person_id=p1_id,
+            case_ref="CASE-D1",
+            ts=t0 + timedelta(seconds=20),
+            score=0.68,
+            face_px=100.0,
+        )
+    )
+    with SessionLocal() as db:
+        det_no_replace = db.scalar(select(Detection).where(Detection.camera_id == cam1_id))
+        assert det_no_replace is not None and det_no_replace.evidence_replacements == 0
+
     for k in range(1, 8):
         writer._write_one_sync(  # noqa: SLF001
-            _task(
+            _make_face_task(
                 cam_id=cam1_id,
                 person_id=p1_id,
                 case_ref="CASE-D1",
                 ts=t0 + timedelta(seconds=20 + k),
                 score=0.60 + k * 0.04,
+                face_px=100.0 + k * 10.0,
             )
         )
     with SessionLocal() as db:
         det = db.scalar(select(Detection).where(Detection.camera_id == cam1_id))
         assert det is not None
         assert det.evidence_replacements == 5
-        assert det.sighting_count == 57
+        assert det.sighting_count == 58
         assert det.similarity_score == pytest.approx(0.80, abs=1e-4)
 
     # 3) Different person on same frame/timestamp -> separate row

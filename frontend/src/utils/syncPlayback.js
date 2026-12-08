@@ -2,10 +2,147 @@
  * Synchronized local video playback + overlay time alignment and mobile live overlay age fade.
  */
 
+import { normalizeBboxNorm, normalizePointNorm } from './faceOverlayGeometry'
+
 export const HOLD_SECONDS = 1.2
+export const MAX_EXTRAPOLATE_SECONDS = 0.4
 export const RESUME_BUFFER_SECONDS = 0.1
 export const PHONE_OVERLAY_FADE_START_SECONDS = 0.5
 export const PHONE_OVERLAY_MAX_AGE_SECONDS = 1.5
+
+function faceTrackKey(face) {
+  if (!face) return null
+  if (face.local_track_id !== null && face.local_track_id !== undefined) {
+    return `tr:${face.local_track_id}`
+  }
+  if (face.person_ref) {
+    return `ref:${face.person_ref}`
+  }
+  return null
+}
+
+function clamp01(n) {
+  return Math.max(0, Math.min(1, Number(n) || 0))
+}
+
+function matchFaceCounterpart(face, candidateFaces, usedIndices) {
+  const key = faceTrackKey(face)
+  if (key) {
+    for (let i = 0; i < candidateFaces.length; i += 1) {
+      if (usedIndices.has(i)) continue
+      if (faceTrackKey(candidateFaces[i]) === key) return i
+    }
+  }
+  const boxA = normalizeBboxNorm(face?.bbox_norm)
+  if (!boxA) return -1
+  const cxA = (boxA[0] + boxA[2]) / 2
+  const cyA = (boxA[1] + boxA[3]) / 2
+  let bestIdx = -1
+  let bestDist = 0.16
+  for (let i = 0; i < candidateFaces.length; i += 1) {
+    if (usedIndices.has(i)) continue
+    const cand = candidateFaces[i]
+    if (!cand) continue
+    const boxB = normalizeBboxNorm(cand.bbox_norm)
+    if (!boxB) continue
+    const dist = Math.hypot((boxB[0] + boxB[2]) / 2 - cxA, (boxB[1] + boxB[3]) / 2 - cyA)
+    if (dist <= bestDist) {
+      bestDist = dist
+      bestIdx = i
+    }
+  }
+  return bestIdx
+}
+
+export function interpolateFaceLists(facesA = [], facesB = [], alpha = 0) {
+  const a = Array.isArray(facesA) ? facesA : []
+  const b = Array.isArray(facesB) ? facesB : []
+  const t = clamp01(alpha)
+  if (t <= 0 || b.length === 0) return a
+  if (t >= 1 || a.length === 0) return b
+
+  const usedB = new Set()
+  const out = []
+  for (const fa of a) {
+    const idxB = matchFaceCounterpart(fa, b, usedB)
+    const boxA = normalizeBboxNorm(fa?.bbox_norm)
+    if (idxB >= 0 && boxA) {
+      usedB.add(idxB)
+      const fb = b[idxB]
+      const boxB = normalizeBboxNorm(fb?.bbox_norm)
+      if (boxB) {
+        const interpBox = [
+          clamp01(boxA[0] + (boxB[0] - boxA[0]) * t),
+          clamp01(boxA[1] + (boxB[1] - boxA[1]) * t),
+          clamp01(boxA[2] + (boxB[2] - boxA[2]) * t),
+          clamp01(boxA[3] + (boxB[3] - boxA[3]) * t),
+        ]
+        const base = t >= 0.5 ? fb : fa
+        let landmarks = base.landmarks_norm || base.landmarks
+        if (
+          Array.isArray(fa.landmarks_norm) &&
+          Array.isArray(fb.landmarks_norm) &&
+          fa.landmarks_norm.length === fb.landmarks_norm.length
+        ) {
+          landmarks = fa.landmarks_norm.map((ptA, lIdx) => {
+            const na = normalizePointNorm(ptA)
+            const nb = normalizePointNorm(fb.landmarks_norm[lIdx])
+            if (!na || !nb) return ptA
+            return [clamp01(na[0] + (nb[0] - na[0]) * t), clamp01(na[1] + (nb[1] - na[1]) * t)]
+          })
+        }
+        out.push({
+          ...base,
+          bbox_norm: interpBox,
+          landmarks_norm: landmarks,
+          landmarks,
+        })
+        continue
+      }
+    }
+    if (t < 0.5) out.push(fa)
+  }
+  for (let i = 0; i < b.length; i += 1) {
+    if (!usedB.has(i) && t >= 0.5) {
+      out.push(b[i])
+    }
+  }
+  return out
+}
+
+export function extrapolateFaceLists(prevFaces = [], currFaces = [], prevTimeMs, currTimeMs, targetTimeMs, maxExtrapMs = MAX_EXTRAPOLATE_SECONDS * 1000) {
+  const curr = Array.isArray(currFaces) ? currFaces : []
+  const prev = Array.isArray(prevFaces) ? prevFaces : []
+  if (curr.length === 0 || prev.length === 0) return curr
+  const spanMs = Number(currTimeMs) - Number(prevTimeMs)
+  const deltaMs = Number(targetTimeMs) - Number(currTimeMs)
+  if (!(spanMs > 10) || deltaMs <= 0) return curr
+  const effectiveDeltaMs = Math.min(deltaMs, Math.max(0, Number(maxExtrapMs) || 400))
+  const scale = effectiveDeltaMs / spanMs
+  const usedPrev = new Set()
+  return curr.map((fc) => {
+    const idxPrev = matchFaceCounterpart(fc, prev, usedPrev)
+    const boxC = normalizeBboxNorm(fc?.bbox_norm)
+    if (idxPrev < 0 || !boxC) return fc
+    usedPrev.add(idxPrev)
+    const boxP = normalizeBboxNorm(prev[idxPrev]?.bbox_norm)
+    if (!boxP) return fc
+    const w = boxC[2] - boxC[0]
+    const h = boxC[3] - boxC[1]
+    const cxC = (boxC[0] + boxC[2]) / 2
+    const cyC = (boxC[1] + boxC[3]) / 2
+    const cxP = (boxP[0] + boxP[2]) / 2
+    const cyP = (boxP[1] + boxP[3]) / 2
+    const dx = Math.max(-0.18, Math.min(0.18, (cxC - cxP) * scale))
+    const dy = Math.max(-0.18, Math.min(0.18, (cyC - cyP) * scale))
+    const nx1 = Math.max(0, Math.min(1 - w, boxC[0] + dx))
+    const ny1 = Math.max(0, Math.min(1 - h, boxC[1] + dy))
+    return {
+      ...fc,
+      bbox_norm: [nx1, ny1, Math.min(1, nx1 + w), Math.min(1, ny1 + h)],
+    }
+  })
+}
 
 export function computeLiveOverlayOpacity(
   receivedAtMs,
@@ -102,9 +239,27 @@ export function createSyncPlaybackController({
     }
     if (bestIdx < 0) return null
     const chosen = frames[bestIdx]
+    const nextFrame = bestIdx + 1 < frames.length ? frames[bestIdx + 1] : null
+    if (nextFrame && targetMs >= chosen.video_time_ms && nextFrame.video_time_ms - chosen.video_time_ms <= holdMs && targetMs <= nextFrame.video_time_ms) {
+      const span = Math.max(1, nextFrame.video_time_ms - chosen.video_time_ms)
+      const alpha = (targetMs - chosen.video_time_ms) / span
+      return {
+        ...chosen,
+        faces: interpolateFaceLists(chosen.faces, nextFrame.faces, alpha),
+      }
+    }
     const ageMs = targetMs - chosen.video_time_ms
     if (ageMs > holdMs) {
       return null
+    }
+    if (bestIdx > 0 && ageMs > 0) {
+      const prevFrame = frames[bestIdx - 1]
+      if (chosen.video_time_ms - prevFrame.video_time_ms <= holdMs) {
+        return {
+          ...chosen,
+          faces: extrapolateFaceLists(prevFrame.faces, chosen.faces, prevFrame.video_time_ms, chosen.video_time_ms, targetMs),
+        }
+      }
     }
     return chosen
   }

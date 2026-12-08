@@ -1,12 +1,16 @@
 import { ShieldAlert } from 'lucide-react'
 
-export function PrototypeNotice({ calibration = null, compact = false }) {
+export function PrototypeNotice({ calibration = null, compact = false, reviewPolicy = 'required' }) {
   const isCalibrated = Boolean(calibration?.calibrated)
   const genuineCount = Number(calibration?.genuine_comparisons ?? 0)
   const impostorCount = Number(calibration?.impostor_comparisons ?? 0)
+  const suffix =
+    reviewPolicy === 'off'
+      ? 'Detections are machine matches from enrolled faces.'
+      : 'Every candidate needs human review.'
   const noticeText = isCalibrated
-    ? `Matching calibrated on ${genuineCount} genuine / ${impostorCount} impostor comparisons - provisional. Every candidate needs human review.`
-    : 'Prototype - matching has not been validated on a real evaluation set. Every candidate needs human review.'
+    ? `Matching calibrated on ${genuineCount} genuine / ${impostorCount} impostor comparisons - provisional. ${suffix}`
+    : `Prototype - matching has not been validated on a real evaluation set. ${suffix}`
 
   return (
     <div

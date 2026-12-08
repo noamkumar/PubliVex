@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime, timezone
+import logging
 import os
 from pathlib import Path
 import random
@@ -20,6 +21,8 @@ from app.config import BACKEND_DIR, Settings, get_settings
 from app.errors import AppError
 
 _T = TypeVar("_T")
+logger = logging.getLogger(__name__)
+_SLOW_SQL_THRESHOLD_MS = 300.0
 
 _begin_mode_tls = threading.local()
 _stats_lock = threading.Lock()
@@ -31,6 +34,35 @@ _sqlite_stats: dict[str, int] = {
 
 class SqliteMaintenanceBlockedError(RuntimeError):
     """Raised when an exclusive SQLite operation cannot safely run."""
+
+
+@contextmanager
+def short_sqlite_busy_timeout(
+    db: Session,
+    timeout_ms: int = 500,
+    *,
+    restore_ms: int | None = None,
+) -> Iterator[None]:
+    """Temporarily lower SQLite busy_timeout on the raw DBAPI connection without starting an ORM transaction."""
+    bind = getattr(db, "bind", None)
+    if bind is None or bind.dialect.name != "sqlite":
+        yield
+        return
+
+    restore_val = int(get_settings().SQLITE_BUSY_TIMEOUT_MS if restore_ms is None else restore_ms)
+    was_in_tx = db.in_transaction()
+    sa_conn = db.connection()
+    raw_conn = getattr(sa_conn.connection, "dbapi_connection", sa_conn.connection)
+    raw_conn.execute(f"PRAGMA busy_timeout = {max(50, int(timeout_ms))}")
+    if not was_in_tx and db.in_transaction():
+        db.commit()
+    try:
+        yield
+    finally:
+        try:
+            raw_conn.execute(f"PRAGMA busy_timeout = {max(100, restore_val)}")
+        except Exception:
+            pass
 
 
 def is_sqlite_url(database_url: str | None) -> bool:
@@ -133,6 +165,35 @@ def register_sqlite_listeners(engine: Engine, settings: Settings) -> None:
             mode = "DEFERRED"
         conn.exec_driver_sql(f"BEGIN {mode}")
 
+    @event.listens_for(engine, "before_cursor_execute")
+    def _before_cursor_execute(
+        conn: Any,
+        _cursor: Any,
+        _statement: str,
+        _parameters: Any,
+        _context: Any,
+        _executemany: bool,
+    ) -> None:
+        conn.info.setdefault("_sql_start_times", []).append(time.perf_counter())
+
+    @event.listens_for(engine, "after_cursor_execute")
+    def _after_cursor_execute(
+        conn: Any,
+        _cursor: Any,
+        statement: str,
+        _parameters: Any,
+        _context: Any,
+        _executemany: bool,
+    ) -> None:
+        stack = conn.info.get("_sql_start_times")
+        if not stack:
+            return
+        t_start = stack.pop()
+        elapsed_ms = (time.perf_counter() - t_start) * 1000.0
+        if elapsed_ms > _SLOW_SQL_THRESHOLD_MS:
+            sql_preview = " ".join((statement or "").split())[:140]
+            logger.warning("slow_sql_query_ms=%.1f stmt=%s", elapsed_ms, sql_preview)
+
 
 @contextmanager
 def sqlite_begin_immediate(db: Session, *, auto_commit: bool = True) -> Iterator[Session]:
@@ -172,12 +233,17 @@ def sqlite_write_with_retry(
     *,
     max_retries: int | None = None,
     immediate: bool = True,
+    stop_event: threading.Event | None = None,
 ) -> _T:
     """Execute a short SQLite write unit under BEGIN IMMEDIATE with jittered retry on SQLITE_BUSY."""
+    from app.services.background_worker import WorkerStoppedError
+
     retries = int(get_settings().SQLITE_WRITE_RETRIES if max_retries is None else max_retries)
     attempts = max(1, retries + 1)
 
     for attempt in range(attempts):
+        if stop_event is not None and stop_event.is_set():
+            raise WorkerStoppedError("SQLite write interrupted by worker stop_event.")
         try:
             if immediate:
                 with sqlite_begin_immediate(db, auto_commit=True):
@@ -200,7 +266,11 @@ def sqlite_write_with_retry(
             with _stats_lock:
                 _sqlite_stats["write_retries_total"] += 1
             backoff = min(0.25, 0.015 * (2**attempt)) + random.uniform(0.0, 0.015)
-            time.sleep(backoff)
+            if stop_event is not None:
+                if stop_event.wait(timeout=backoff):
+                    raise WorkerStoppedError("SQLite write retry interrupted by worker stop_event.") from exc
+            else:
+                time.sleep(backoff)
 
     raise AppError(503, "DB_BUSY", "Database is temporarily busy.")
 

@@ -18,7 +18,6 @@ _DEFAULT_GET_SESSION_FACTORY = get_session_factory
 from app.errors import AppError
 from app.models.camera import Camera, MediaObject, VideoSource
 from app.models.facility import Facility, Location
-from app.models.floor_plan import FloorPlan
 from app.models.user import ALL_USER_PERMISSIONS, User, UserPermission
 from app.services.audit_service import record_audit_log
 from app.ops.backup import (
@@ -29,10 +28,10 @@ from app.ops.backup import (
     restore_backup,
     verify_backup,
 )
-from app.services import floorplan_service, person_service, report_service
+from app.services import person_service, report_service
 from app.services.analysis.evaluator import run_face_evaluation
 from app.services.analysis.settings_store import MatchingSettingsManager
-from app.services.image_intake import normalize_and_reencode_floorplan_bytes, normalize_and_reencode_image
+from app.services.image_intake import normalize_and_reencode_image
 from app.services.integrity_service import check_integrity_sync
 from app.services.maintenance_service import MaintenanceBlockedError, db_upgrade, run_sqlite_maintenance
 from app.storage import LocalMediaStore, build_media_store
@@ -543,56 +542,6 @@ def _open_cli_session_factory(database_url: str | None) -> tuple[Any, sessionmak
     return engine, sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
 
 
-def cmd_sample_floorplans_create(args: argparse.Namespace) -> int:
-    settings = get_settings()
-    engine, sf = _open_cli_session_factory(getattr(args, "database_url", None))
-    try:
-        if args.create_locations:
-            if settings.is_operational:
-                with sf() as db:
-                    from app.services.audit_service import record_audit_log
-                    from app.database.backend import write_with_retry
-
-                    write_with_retry(
-                        db,
-                        lambda s: record_audit_log(
-                            s,
-                            user_id=None,
-                            action="OPERATIONAL_MODE_GATE_REFUSED",
-                            entity_type="cli",
-                            entity_id="sample-floorplans",
-                            details={"gate": "sample_floorplans_create_locations"},
-                        ),
-                        immediate=True,
-                    )
-                print(
-                    "Refused: sample-floorplans --create-locations cannot run when DEPLOYMENT_MODE=operational.",
-                    file=sys.stderr,
-                )
-                return 1
-            with sf() as db:
-                res = floorplan_service.create_sample_floorplans(
-                    out_dir=Path(args.out),
-                    db=db,
-                    create_locations=True,
-                )
-        else:
-            res = floorplan_service.create_sample_floorplans(
-                out_dir=Path(args.out),
-                db=None,
-                create_locations=False,
-            )
-    finally:
-        if engine is not None:
-            engine.dispose()
-
-    print(
-        f"sample-floorplans ok files={len(res['files_written'])} "
-        f"out={res['output_dir']} locations_created={len(res['locations_created'])}"
-    )
-    return 0
-
-
 def cmd_pdf_font_test(args: argparse.Namespace) -> int:
     settings = get_settings()
     out_path = Path(args.out).resolve()
@@ -613,7 +562,6 @@ def cmd_demo_prepare(args: argparse.Namespace) -> int:
         engine, sf = _open_cli_session_factory(getattr(args, "database_url", None))
         try:
             with sf() as db:
-                from app.services.audit_service import record_audit_log
                 from app.database.backend import write_with_retry
 
                 write_with_retry(
@@ -636,19 +584,35 @@ def cmd_demo_prepare(args: argparse.Namespace) -> int:
     if args.storage_root:
         settings = settings.model_copy(update={"STORAGE_ROOT": str(Path(args.storage_root).resolve())})
 
-    spec = (
-        floorplan_service.SAMPLE_STATION_SPEC
-        if args.facility == "station"
-        else floorplan_service.SAMPLE_MALL_SPEC
-    )
-    out_plans_dir = (
-        Path(__file__).resolve().parents[1] / "assets" / "sample_floorplans"
-    )
+    if args.facility == "station":
+        fac_name = "Central Demo Station"
+        fac_type = "station"
+        location_names = ["Entrance", "Ticket Counter", "Platform 1", "Platform 2"]
+        cam_specs = [
+            ("DEMO-CAM-1", "DEMO Station Entrance", "Entrance"),
+            ("DEMO-CAM-2", "DEMO Ticket Counter", "Ticket Counter"),
+            ("DEMO-CAM-3", "DEMO Platform 1 (Gap)", "Platform 1"),
+            ("DEMO-CAM-4", "DEMO Platform 2", "Platform 2"),
+        ]
+    else:
+        fac_name = "Metro Mall Demo"
+        fac_type = "mall"
+        location_names = ["Ground Floor", "First Floor", "Second Floor", "Parking Area"]
+        cam_specs = [
+            ("DEMO-CAM-1", "DEMO Mall Ground Atrium", "Ground Floor"),
+            ("DEMO-CAM-2", "DEMO Mall First Floor", "First Floor"),
+            ("DEMO-CAM-3", "DEMO Mall Second Floor (Gap)", "Second Floor"),
+            ("DEMO-CAM-4", "DEMO Mall Parking Bay", "Parking Area"),
+        ]
+
     demo_media_dir = Path(__file__).resolve().parents[1] / "demo_media"
     store = build_media_store(settings)
     store.ensure_dirs()
 
     engine, sf = _open_cli_session_factory(getattr(args, "database_url", None))
+    locations_created = 0
+    cams_ready = 0
+    clips_attached = 0
     try:
         with sf() as db:
             admin = db.scalar(
@@ -666,68 +630,37 @@ def cmd_demo_prepare(args: argparse.Namespace) -> int:
                 )
                 return 2
 
-            sample_res = floorplan_service.create_sample_floorplans(
-                out_dir=out_plans_dir,
-                db=db,
-                create_locations=True,
-                actor_user_id=admin.id,
-            )
-
-            fac = db.scalar(select(Facility).where(Facility.name == spec["facility_name"]))
-            assert fac is not None
-            locs_by_name = {
-                loc.name: loc
-                for loc in db.scalars(
-                    select(Location).where(Location.facility_id == fac.id)
-                ).all()
-            }
-
-            plans_by_loc_id: dict[int, FloorPlan] = {}
-            plans_ready = 0
-            for idx, floor in enumerate(spec["floors"]):
-                loc = locs_by_name[floor["location_name"]]
-                existing_plan = db.scalar(
-                    select(FloorPlan).where(
-                        FloorPlan.facility_id == fac.id,
-                        FloorPlan.location_id == loc.id,
-                        FloorPlan.name == floor["plan_name"],
-                        FloorPlan.is_active.is_(True),
-                    )
+            fac = db.scalar(select(Facility).where(Facility.name == fac_name))
+            if fac is None:
+                fac = Facility(name=fac_name, facility_type=fac_type)
+                db.add(fac)
+                db.flush()
+                record_audit_log(
+                    db,
+                    user_id=admin.id,
+                    action="FACILITY_CREATED",
+                    entity_type="facility",
+                    entity_id=fac.id,
+                    details={"name": fac.name, "facility_type": fac.facility_type},
                 )
-                if existing_plan is None:
-                    png_bytes = Path(out_plans_dir / floor["filename"]).read_bytes()
-                    processed = normalize_and_reencode_floorplan_bytes(png_bytes, settings=settings)
-                    created_plan = floorplan_service.upload_floor_plan_sync(
-                        db,
+            existing_locs = {
+                loc.name: loc
+                for loc in db.scalars(select(Location).where(Location.facility_id == fac.id)).all()
+            }
+            for loc_name in location_names:
+                if loc_name not in existing_locs:
+                    new_loc = Location(
                         facility_id=fac.id,
-                        location_id=loc.id,
-                        name=floor["plan_name"],
-                        image=processed,
-                        sort_order=idx,
-                        replace_active=True,
-                        actor=admin,
-                        settings=settings,
-                        store=store,
+                        parent_id=None,
+                        name=loc_name,
+                        location_type="platform" if "Platform" in loc_name else ("floor" if "Floor" in loc_name else "zone"),
+                        is_active=True,
                     )
-                    existing_plan = db.get(FloorPlan, created_plan["id"])
-                assert existing_plan is not None
-                plans_by_loc_id[loc.id] = existing_plan
-                plans_ready += 1
-
-            if args.facility == "station":
-                cam_specs = [
-                    ("DEMO-CAM-1", "DEMO Station Entrance", "Entrance", 0.30, 0.55),
-                    ("DEMO-CAM-2", "DEMO Ticket Counter", "Ticket Counter", 0.35, 0.52),
-                    ("DEMO-CAM-3", "DEMO Platform 1 (Gap)", "Platform 1", 0.52, 0.50),
-                    ("DEMO-CAM-4", "DEMO Platform 2", "Platform 2", 0.68, 0.50),
-                ]
-            else:
-                cam_specs = [
-                    ("DEMO-CAM-1", "DEMO Mall Ground Atrium", "Ground Floor", 0.30, 0.55),
-                    ("DEMO-CAM-2", "DEMO Mall First Floor", "First Floor", 0.36, 0.52),
-                    ("DEMO-CAM-3", "DEMO Mall Second Floor (Gap)", "Second Floor", 0.55, 0.50),
-                    ("DEMO-CAM-4", "DEMO Mall Parking Bay", "Parking Area", 0.68, 0.50),
-                ]
+                    db.add(new_loc)
+                    db.flush()
+                    existing_locs[loc_name] = new_loc
+                    locations_created += 1
+            db.commit()
 
             patch_face = None
             if args.clips_from:
@@ -737,11 +670,9 @@ def cmd_demo_prepare(args: argparse.Namespace) -> int:
                     return 2
                 patch_face = _load_face_patch(src_photo, size=(160, 190))
 
-            cams_ready = 0
-            clips_attached = 0
-            for idx, (cam_code, cam_name, loc_name, x_n, y_n) in enumerate(cam_specs, start=1):
-                loc = locs_by_name[loc_name]
-                cam = db.scalar(select(Camera).where(Camera.camera_code == cam_code))
+            for idx, (cam_code, cam_name, loc_name) in enumerate(cam_specs, start=1):
+                loc = existing_locs[loc_name]
+                cam = db.scalar(select(Camera).where(Camera.camera_code == cam_code, Camera.deleted_at.is_(None)))
                 now = utc_now()
                 if cam is None:
                     cam = Camera(
@@ -757,13 +688,14 @@ def cmd_demo_prepare(args: argparse.Namespace) -> int:
                     )
                     db.add(cam)
                     db.flush()
-                    vs = VideoSource(
-                        camera_id=cam.id,
-                        protocol="UPLOAD",
-                        has_credentials=False,
-                        enabled=True,
+                    db.add(
+                        VideoSource(
+                            camera_id=cam.id,
+                            protocol="UPLOAD",
+                            has_credentials=False,
+                            enabled=True,
+                        )
                     )
-                    db.add(vs)
                     db.commit()
                 else:
                     cam.name = cam_name
@@ -773,24 +705,12 @@ def cmd_demo_prepare(args: argparse.Namespace) -> int:
                     cam.is_enabled = True
                     cam.updated_at = now
                     db.commit()
-
-                plan = plans_by_loc_id[loc.id]
-                floorplan_service.place_camera_sync(
-                    db,
-                    camera_id=cam.id,
-                    floor_plan_id=plan.id,
-                    x_norm=x_n,
-                    y_norm=y_n,
-                    note="DEMO camera placement",
-                    actor=admin,
-                )
                 cams_ready += 1
 
                 if patch_face is not None:
                     clip_path = demo_media_dir / f"demo_cam_{idx}.mp4"
                     frames = []
-                    total_frames = 16
-                    for f_i in range(total_frames):
+                    for f_i in range(16):
                         bg = _blank_background(640, 480, cam_code, seed=idx * 100 + f_i)
                         if idx != 3 and 3 <= f_i <= 13:
                             frames.append(_paste_patch(bg, patch_face, 220 + (f_i - 3) * 8, 135))
@@ -826,9 +746,9 @@ def cmd_demo_prepare(args: argparse.Namespace) -> int:
             engine.dispose()
 
     print(
-        f"demo-prepare ok facility={args.facility} plans={plans_ready} "
+        f"demo-prepare ok facility={args.facility} "
         f"cameras={cams_ready} clips_attached={clips_attached} "
-        f"locations_created={len(sample_res['locations_created'])}"
+        f"locations_created={locations_created}"
     )
     return 0
 
@@ -890,6 +810,54 @@ def cmd_security_check(args: argparse.Namespace) -> int:
                 print(f"       remediation: {chk['remediation']}")
 
     return 1 if report["summary"]["fail"] > 0 else 0
+
+
+def cmd_reextract_embeddings(args: argparse.Namespace) -> int:
+    import json
+
+    from ai_engine.worker import FaceEngineClient, FaceEngineConfig
+    from app.services import person_service
+
+    settings = get_settings()
+    engine, sf = _open_cli_session_factory(getattr(args, "database_url", None))
+    face_engine = FaceEngineClient(
+        FaceEngineConfig(
+            model_name=settings.FACE_MODEL_NAME,
+            model_dir=settings.FACE_MODEL_DIR,
+            device=settings.FACE_DEVICE,
+            det_size=int(settings.ANALYSIS_DET_SIZE),
+            min_det_score=float(settings.FACE_MIN_DET_SCORE),
+            workers=1,
+        )
+    )
+    face_engine.start(preload=False)
+
+    def _on_progress(done: int, total: int) -> None:
+        if not args.json and total > 0:
+            print(f"Re-extracting reference embeddings: {done}/{total}")
+
+    try:
+        with sf() as db:
+            res = person_service.reextract_reference_embeddings_sync(
+                db,
+                settings=settings,
+                face_engine=face_engine,
+                dry_run=bool(args.dry_run),
+                progress_cb=_on_progress,
+            )
+    finally:
+        face_engine.close()
+        if engine is not None:
+            engine.dispose()
+
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        print(
+            f"reextract-embeddings complete: total={res['total']} updated={res['updated']} "
+            f"skipped={res['skipped']} failed={res['failed']} model={res.get('model_version')}"
+        )
+    return 0 if int(res.get("failed") or 0) == 0 else 1
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -983,19 +951,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_int.add_argument("--storage-root", required=False, help="Override STORAGE_ROOT")
     p_int.set_defaults(func=cmd_check_integrity)
 
-    p_sfp = sub.add_parser("sample-floorplans", help="Generate clean sample floor-plan PNG assets and optional DB locations")
-    sfp_sub = p_sfp.add_subparsers(dest="sample_floorplans_cmd", required=True)
-    p_sfp_create = sfp_sub.add_parser("create", help="Create sample floor-plan PNG files in --out directory")
-    p_sfp_create.add_argument("--out", required=True, help="Destination directory for sample PNG assets")
-    p_sfp_create.add_argument("--create-locations", action="store_true", help="Create sample facilities and floor locations in DB")
-    p_sfp_create.add_argument("--database-url", required=False, help="Override SQLite DATABASE_URL")
-    p_sfp_create.set_defaults(func=cmd_sample_floorplans_create)
-
     p_font = sub.add_parser("pdf-font-test", help="Generate a 1-page PDF testing Latin, Devanagari, Telugu & replacement fallback")
     p_font.add_argument("--out", required=True, help="Output PDF path")
     p_font.set_defaults(func=cmd_pdf_font_test)
 
-    p_demo = sub.add_parser("demo-prepare", help="Idempotently prepare sample floor plans, DEMO cameras, placements, and optional synthetic clips")
+    p_demo = sub.add_parser("demo-prepare", help="Idempotently prepare sample facility locations, DEMO cameras, and optional synthetic clips")
     p_demo.add_argument("--facility", choices=("station", "mall"), default="station", help="Sample facility preset")
     p_demo.add_argument("--clips-from", required=False, help="Optional volunteer face photo path to render 4 local synthetic MP4s")
     p_demo.add_argument("--database-url", required=False, help="Override SQLite DATABASE_URL")
@@ -1011,6 +971,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_sec.add_argument("--json", action="store_true", help="Print JSON output")
     p_sec.add_argument("--database-url", required=False, help="Override SQLite DATABASE_URL")
     p_sec.set_defaults(func=cmd_security_check)
+
+    p_reext = sub.add_parser(
+        "reextract-embeddings",
+        help="Re-extract active reference face embeddings from encrypted reference photos with current model",
+    )
+    p_reext.add_argument("--database-url", required=False, help="Override SQLite DATABASE_URL")
+    p_reext.add_argument("--dry-run", action="store_true", help="Report active embeddings count without running inference")
+    p_reext.add_argument("--json", action="store_true", help="Print JSON summary")
+    p_reext.set_defaults(func=cmd_reextract_embeddings)
 
     return parser
 

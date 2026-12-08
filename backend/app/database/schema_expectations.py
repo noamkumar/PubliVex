@@ -37,32 +37,29 @@ EXPECTED_INDEXES_BY_TABLE: dict[str, set[str]] = {
     "system_settings": set(),
     "cameras": {
         "ix_cameras_camera_code",
+        "ix_cameras_deleted_at",
+        "ix_cameras_is_system",
         "ix_cameras_location_id",
     },
     "face_embeddings": {
         "ix_face_embeddings_person_active",
         "ix_face_embeddings_person_id",
         "ix_face_embeddings_source_media_id",
-        "uq_face_embeddings_one_active_per_person",
-    },
-    "floor_plans": {
-        "ix_floor_plans_facility_id",
-        "ix_floor_plans_facility_sort",
-        "ix_floor_plans_location_id",
-        "uq_floor_plans_one_active_per_location",
+        "uq_face_embeddings_person_source_media",
     },
     "camera_assignments": {
         "ix_camera_assignments_camera_id",
         "ix_camera_assignments_user_id",
     },
-    "camera_placements": {"ix_camera_placements_floor_plan_id"},
     "processing_sessions": {
         "ix_processing_sessions_camera_id",
         "ix_processing_sessions_camera_status",
         "ix_processing_sessions_started_at",
         "ix_processing_sessions_started_by",
         "ix_processing_sessions_status",
-        "uq_processing_sessions_one_active_per_camera",
+        "ix_processing_sessions_upload_media_id",
+        "uq_processing_sessions_one_active_live_per_camera",
+        "uq_processing_sessions_one_active_video_per_pair",
     },
     "stream_sessions": {
         "ix_stream_sessions_camera_id",
@@ -75,7 +72,9 @@ EXPECTED_INDEXES_BY_TABLE: dict[str, set[str]] = {
     "detections": {
         "ix_detections_cam_status_score",
         "ix_detections_camera_id",
+        "ix_detections_created_id",
         "ix_detections_dedup",
+        "ix_detections_event_created_id",
         "ix_detections_event_time",
         "ix_detections_person_event_time",
         "ix_detections_person_id",
@@ -94,6 +93,7 @@ EXPECTED_INDEXES_BY_TABLE: dict[str, set[str]] = {
     "alerts": {
         "ix_alerts_cam_type_status",
         "ix_alerts_camera_id",
+        "ix_alerts_created_id",
         "ix_alerts_dedup_status",
         "ix_alerts_detection_id",
         "ix_alerts_person_id",
@@ -127,6 +127,12 @@ EXPECTED_INDEXES_BY_TABLE: dict[str, set[str]] = {
         "ix_authorization_records_facility_id",
         "ix_authorization_records_fac_status_until",
     },
+    "detection_samples": {
+        "ix_detection_samples_camera_id",
+        "ix_detection_samples_detection_id",
+        "ix_detection_samples_person_id",
+        "ix_detection_samples_session_time",
+    },
 }
 
 # Every unique enforcement expected per table (as sorted column names, or expression/partial index name)
@@ -134,15 +140,17 @@ EXPECTED_UNIQUE_SIGNATURES_BY_TABLE: dict[str, set[str]] = {
     "alerts": {"idx:uq_alerts_one_potential_match_per_detection"},
     "auth_sessions": {"cols:id"},
     "camera_assignments": {"cols:camera_id,user_id"},
-    "camera_placements": {"cols:camera_id"},
     "cameras": {"cols:camera_code"},
     "erasure_records": {"cols:erasure_ref"},
-    "face_embeddings": {"idx:uq_face_embeddings_one_active_per_person"},
+    "face_embeddings": {"cols:person_id,source_media_id"},
     "facilities": {"cols:name"},
-    "floor_plans": {"idx:uq_floor_plans_one_active_per_location"},
     "media_objects": {"cols:storage_key"},
     "persons": {"idx:uq_persons_case_ref_lower"},
-    "processing_sessions": {"cols:id", "idx:uq_processing_sessions_one_active_per_camera"},
+    "processing_sessions": {
+        "cols:id",
+        "idx:uq_processing_sessions_one_active_live_per_camera",
+        "idx:uq_processing_sessions_one_active_video_per_pair",
+    },
     "stream_sessions": {"cols:id"},
     "system_settings": {"cols:key"},
     "track_events": {"cols:track_id,detection_id"},

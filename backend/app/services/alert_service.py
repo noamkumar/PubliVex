@@ -4,6 +4,7 @@ import asyncio
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 import logging
+import threading
 import time
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -14,7 +15,11 @@ from sqlalchemy.orm import Session, joinedload
 
 from app.auth.access import HUMAN_VERIFICATION_NOTICE
 from app.config import Settings
-from app.database.backend import begin_write as immediate_transaction, write_with_retry as run_with_sqlite_retry
+from app.database.backend import (
+    begin_write as immediate_transaction,
+    short_sqlite_busy_timeout,
+    write_with_retry as run_with_sqlite_retry,
+)
 from app.database.base import ensure_utc, to_utc_iso, utc_now
 from app.errors import AppError
 from app.models.camera import Camera
@@ -25,7 +30,14 @@ from app.models.processing import ProcessingSession
 from app.models.retention import Alert
 from app.models.user import User
 from app.services.audit_service import record_audit_log
+from app.services.background_worker import (
+    OwnedDaemonExecutor,
+    WorkerStoppedError,
+    sleep_with_stop_event,
+    stop_cooperative_worker,
+)
 from app.services.facility_service import build_location_path
+from app.services.source_labels import derive_detection_source, format_camera_snapshot_label, normalize_source_filter
 from app.services.timezone_utils import format_local_display, format_local_iso
 
 logger = logging.getLogger(__name__)
@@ -39,6 +51,7 @@ INTENTIONAL_STOP_REASONS = frozenset(
         "server_shutdown",
         "session_replaced",
         "authorization_ended",
+        "camera_deleted",
     }
 )
 
@@ -62,39 +75,61 @@ def _camera_context(
     facs: dict[int, Facility],
     locs: dict[int, Location],
     detection: Detection | None = None,
-) -> dict[str, str]:
+) -> dict[str, Any]:
     cam = cams.get(camera_id)
-    if cam is not None:
+    det_sess = getattr(detection, "processing_session", None) if detection is not None else None
+    src_type = (det_sess.source_type if det_sess is not None else None) or (cam.source_type if cam is not None else None)
+    src_mode = (det_sess.source_mode if det_sess is not None else None) or (cam.source_mode if cam is not None else None)
+    _, src_label = derive_detection_source(src_type, src_mode)
+    if cam is not None and getattr(cam, "deleted_at", None) is None:
         loc = locs.get(cam.location_id)
         fac = facs.get(loc.facility_id) if loc is not None else None
         loc_path = build_location_path(loc, locs, fac.name) if (loc is not None and fac is not None) else ""
         return {
             "camera_code": cam.camera_code,
             "camera_name": cam.name,
+            "camera_deleted": False,
             "facility_name": fac.name if fac else "",
             "location_path": loc_path or (loc.name if loc else ""),
+            "source_type": src_type,
+            "source_mode": src_mode,
+            "source_label": src_label,
         }
-    if detection is not None:
+    if detection is not None or cam is not None:
+        cam_code_disp, cam_name_disp, cam_deleted = format_camera_snapshot_label(
+            camera=cam,
+            code_snapshot=detection.camera_code_snapshot if detection is not None else None,
+            name_snapshot=detection.camera_name_snapshot if detection is not None else None,
+        )
         return {
-            "camera_code": detection.camera_code_snapshot,
-            "camera_name": detection.camera_name_snapshot,
-            "facility_name": detection.facility_snapshot,
-            "location_path": detection.location_path_snapshot,
+            "camera_code": cam_code_disp,
+            "camera_name": cam_name_disp,
+            "camera_deleted": cam_deleted,
+            "facility_name": detection.facility_snapshot if detection is not None else "",
+            "location_path": detection.location_path_snapshot if detection is not None else "",
+            "source_type": src_type,
+            "source_mode": src_mode,
+            "source_label": src_label,
         }
     return {
         "camera_code": f"CAM-{camera_id}",
-        "camera_name": f"Camera {camera_id}",
+        "camera_name": f"Camera {camera_id} (deleted camera)",
+        "camera_deleted": True,
         "facility_name": "",
         "location_path": "",
+        "source_type": src_type,
+        "source_mode": src_mode,
+        "source_label": src_label,
     }
 
 
 def build_ws_notification_alert_payload(
     alert: Alert,
     *,
-    camera_ctx: dict[str, str],
+    camera_ctx: dict[str, Any],
 ) -> dict[str, Any]:
     """Generic privacy-safe alert payload for WebSocket notifications (NO name, case_ref, score, photo)."""
+    src_mode = camera_ctx.get("source_mode")
     return {
         "id": alert.id,
         "alert_type": alert.alert_type,
@@ -105,7 +140,12 @@ def build_ws_notification_alert_payload(
         "camera_id": alert.camera_id,
         "camera_code": camera_ctx.get("camera_code", ""),
         "camera_name": camera_ctx.get("camera_name", ""),
+        "camera_deleted": bool(camera_ctx.get("camera_deleted", False)),
         "location_path": camera_ctx.get("location_path", ""),
+        "source_type": camera_ctx.get("source_type"),
+        "source_mode": src_mode,
+        "source_label": camera_ctx.get("source_label") or "Unknown source",
+        "suppress_live_toast": bool(str(src_mode or "").upper() == "RECORDED"),
         "detection_id": alert.detection_id,
         "detection_ref": _format_detection_ref(alert.detection_id),
         "created_at": to_utc_iso(alert.created_at),
@@ -123,8 +163,13 @@ def build_ws_detection_created_payload(
     location_path: str,
     event_time: datetime | None,
     priority: str,
+    source_type: str | None = None,
+    source_mode: str | None = None,
+    source_label: str | None = None,
 ) -> dict[str, Any]:
     """Privacy-safe detection_created message for /ws/notifications (NO name, case_ref, score, photo)."""
+    if source_label is None:
+        _, source_label = derive_detection_source(source_type, source_mode)
     return {
         "type": "detection_created",
         "detection_id": int(detection_id),
@@ -133,6 +178,10 @@ def build_ws_detection_created_payload(
         "camera_code": camera_code,
         "camera_name": camera_name,
         "location_path": location_path,
+        "source_type": source_type,
+        "source_mode": source_mode,
+        "source_label": source_label,
+        "suppress_live_toast": bool(str(source_mode or "").upper() == "RECORDED"),
         "event_time": to_utc_iso(event_time),
         "priority": priority,
     }
@@ -173,8 +222,13 @@ def serialize_alert(
         "camera_id": alert.camera_id,
         "camera_code": ctx["camera_code"],
         "camera_name": ctx["camera_name"],
+        "camera_deleted": bool(ctx.get("camera_deleted", False)),
         "facility_name": ctx["facility_name"],
         "location_path": ctx["location_path"],
+        "source_type": ctx.get("source_type"),
+        "source_mode": ctx.get("source_mode"),
+        "source_label": ctx.get("source_label") or "Unknown source",
+        "suppress_live_toast": bool(str(ctx.get("source_mode") or "").upper() == "RECORDED"),
         "person_id": alert.person_id,
         "dedup_key": alert.dedup_key,
         "occurrence_count": int(alert.occurrence_count or 1),
@@ -218,7 +272,7 @@ def list_alerts_sync(
     stmt = (
         select(Alert)
         .options(
-            joinedload(Alert.detection),
+            joinedload(Alert.detection).joinedload(Detection.processing_session),
             joinedload(Alert.acknowledger),
             joinedload(Alert.resolver),
         )
@@ -291,7 +345,7 @@ def get_alert_detail_sync(
     row = db.scalar(
         select(Alert)
         .options(
-            joinedload(Alert.detection),
+            joinedload(Alert.detection).joinedload(Detection.processing_session),
             joinedload(Alert.acknowledger),
             joinedload(Alert.resolver),
         )
@@ -863,14 +917,23 @@ def reconcile_potential_match_alerts_sync(
     *,
     settings: Settings,
     now: datetime | None = None,
+    stop_event: threading.Event | None = None,
 ) -> tuple[int, list[dict[str, Any]]]:
     """Create/group missing potential_match alerts for pending detections newer than 24h."""
+    if stop_event is not None and stop_event.is_set():
+        return 0, []
+    from app.services.analysis.settings_store import get_effective_review_policy  # noqa: PLC0415
+
+    if get_effective_review_policy(db, settings) == "off":
+        return 0, []
     ref_now = ensure_utc(now) or utc_now()
     cutoff_24h = ref_now - timedelta(hours=24)
 
     existing_alerts = list(db.scalars(select(Alert).where(Alert.alert_type == "potential_match")).all())
     covered_det_ids: set[int] = set()
     for al in existing_alerts:
+        if stop_event is not None and stop_event.is_set():
+            return 0, []
         if al.detection_id is not None:
             covered_det_ids.add(int(al.detection_id))
         if isinstance(al.payload_json, dict):
@@ -891,6 +954,8 @@ def reconcile_potential_match_alerts_sync(
     reconciled = 0
     ws_messages: list[dict[str, Any]] = []
     for det_id in pending_recent:
+        if stop_event is not None and stop_event.is_set():
+            break
         if int(det_id) in covered_det_ids:
             continue
         res = create_or_group_potential_match_alert_sync(
@@ -1169,36 +1234,64 @@ class CameraHealthMonitor:
         self._last_reconcile_mono: float | None = None
         self._task: asyncio.Task[Any] | None = None
         self._running = False
+        self._stop_event = threading.Event()
+        self._async_stop_event = asyncio.Event()
+        self._executor: OwnedDaemonExecutor | None = None
+
+    @property
+    def stop_event(self) -> threading.Event:
+        return self._stop_event
+
+    def _ensure_executor(self) -> OwnedDaemonExecutor:
+        if self._executor is None or self._executor.is_shutdown:
+            self._executor = OwnedDaemonExecutor(
+                max_workers=1,
+                thread_name_prefix="publivex-health-monitor",
+            )
+        return self._executor
 
     def attach_runtime(self, runtime: Any) -> None:
         self._runtime = runtime
 
     def start(self) -> None:
-        if self._running:
+        if self._running and self._task is not None and not self._task.done():
             return
         self._running = True
-        self._task = asyncio.create_task(self._loop())
+        self._stop_event.clear()
+        self._async_stop_event.clear()
+        self._ensure_executor()
+        self._task = asyncio.create_task(self._loop(), name="publivex-health-monitor")
 
     async def stop(self) -> None:
         self._running = False
-        if self._task is not None:
-            self._task.cancel()
-            try:
-                await self._task
-            except asyncio.CancelledError:
-                pass
-            self._task = None
+        await stop_cooperative_worker(
+            stop_event=self._stop_event,
+            async_stop_event=self._async_stop_event,
+            task=self._task,
+            executor=self._executor,
+            grace_seconds=0.5,
+            cancel_timeout=0.5,
+        )
+        self._task = None
+        self._executor = None
 
     async def _loop(self) -> None:
         try:
-            while self._running:
+            while self._running and not self._stop_event.is_set():
                 try:
                     await self.step_once()
+                except WorkerStoppedError:
+                    break
                 except asyncio.CancelledError:
                     raise
                 except Exception:
                     logger.exception("CameraHealthMonitor tick failed")
-                await asyncio.sleep(float(self._settings.HEALTH_MONITOR_INTERVAL_SECONDS))
+                if await sleep_with_stop_event(
+                    self._async_stop_event,
+                    self._stop_event,
+                    float(self._settings.HEALTH_MONITOR_INTERVAL_SECONDS),
+                ):
+                    break
         except asyncio.CancelledError:
             raise
 
@@ -1249,12 +1342,16 @@ class CameraHealthMonitor:
         return False, True, None
 
     async def step_once(self) -> list[dict[str, Any]]:
+        if self._stop_event.is_set():
+            return []
         now_mono = self._clock()
         now_utc = self._utc_clock()
-        ws_events = await asyncio.to_thread(self._evaluate_sync, now_mono, now_utc)
+        ws_events = await self._ensure_executor().run(self._evaluate_sync, now_mono, now_utc)
         hub = getattr(self._runtime, "status_hub", None)
-        if hub is not None:
+        if hub is not None and not self._stop_event.is_set():
             for msg in ws_events:
+                if self._stop_event.is_set():
+                    break
                 try:
                     await hub.broadcast_notification(msg)
                 except Exception:
@@ -1262,85 +1359,97 @@ class CameraHealthMonitor:
         return ws_events
 
     def _evaluate_sync(self, now_mono: float, now_utc: datetime) -> list[dict[str, Any]]:
+        if self._stop_event.is_set():
+            return []
         ws_messages: list[dict[str, Any]] = []
         grace_s = float(self._settings.OFFLINE_ALERT_GRACE_SECONDS)
         rt = self._runtime
 
         with self._session_factory() as db:
-            cams = list(db.scalars(select(Camera).order_by(Camera.id.asc())).all())
-            for cam in cams:
-                gw_sum = rt.gateway.get_camera_summary(cam.id) if (rt and cam.source_type == "MOBILE") else None
-                proc_sum = rt.stream_manager.get_camera_processing_summary(cam.id) if rt else None
-                latest_proc = db.scalar(
-                    select(ProcessingSession)
-                    .where(ProcessingSession.camera_id == cam.id)
-                    .order_by(ProcessingSession.started_at.desc())
-                    .limit(1)
-                )
-                latest_stream = (
-                    db.scalar(
-                        select(StreamSession)
-                        .where(StreamSession.camera_id == cam.id)
-                        .order_by(StreamSession.started_at.desc())
+            with short_sqlite_busy_timeout(db, 500):
+                cams = list(db.scalars(select(Camera).order_by(Camera.id.asc())).all())
+                for cam in cams:
+                    if self._stop_event.is_set():
+                        return ws_messages
+                    gw_sum = rt.gateway.get_camera_summary(cam.id) if (rt and cam.source_type == "MOBILE") else None
+                    proc_sum = rt.stream_manager.get_camera_processing_summary(cam.id) if rt else None
+                    latest_proc = db.scalar(
+                        select(ProcessingSession)
+                        .where(ProcessingSession.camera_id == cam.id)
+                        .order_by(ProcessingSession.started_at.desc())
                         .limit(1)
                     )
-                    if cam.source_type == "MOBILE"
-                    else None
-                )
+                    latest_stream = (
+                        db.scalar(
+                            select(StreamSession)
+                            .where(StreamSession.camera_id == cam.id)
+                            .order_by(StreamSession.started_at.desc())
+                            .limit(1)
+                        )
+                        if cam.source_type == "MOBILE"
+                        else None
+                    )
 
-                is_offline, is_healthy, reason = self._is_camera_offline_fault(
-                    cam,
-                    gw_summary=gw_sum,
-                    proc_summary=proc_sum,
-                    latest_proc=latest_proc,
-                    latest_stream=latest_stream,
-                )
+                    is_offline, is_healthy, reason = self._is_camera_offline_fault(
+                        cam,
+                        gw_summary=gw_sum,
+                        proc_summary=proc_sum,
+                        latest_proc=latest_proc,
+                        latest_stream=latest_stream,
+                    )
 
-                if not is_offline:
-                    self._offline_since_mono.pop(cam.id, None)
-                    self._outage_alerted.pop(cam.id, None)
-                    if is_healthy:
-                        recovered = auto_resolve_camera_offline_alerts_sync(
+                    if not is_offline:
+                        self._offline_since_mono.pop(cam.id, None)
+                        self._outage_alerted.pop(cam.id, None)
+                        if is_healthy:
+                            recovered = auto_resolve_camera_offline_alerts_sync(
+                                db,
+                                camera_id=cam.id,
+                                now=now_utc,
+                            )
+                            for al_obj, ctx in recovered:
+                                ws_messages.append(
+                                    {
+                                        "type": "alert_updated",
+                                        "alert": build_ws_notification_alert_payload(al_obj, camera_ctx=ctx),
+                                    }
+                                )
+                        continue
+
+                    since = self._offline_since_mono.get(cam.id)
+                    if since is None:
+                        self._offline_since_mono[cam.id] = now_mono
+                        since = now_mono
+
+                    if (now_mono - since) >= grace_s and not self._outage_alerted.get(cam.id, False):
+                        res = record_camera_offline_alert_sync(
                             db,
                             camera_id=cam.id,
+                            reason=reason or "connection_lost",
+                            settings=self._settings,
                             now=now_utc,
                         )
-                        for al_obj, ctx in recovered:
+                        self._outage_alerted[cam.id] = True
+                        if res is not None:
+                            action, al_obj, ctx = res
                             ws_messages.append(
                                 {
-                                    "type": "alert_updated",
+                                    "type": "alert_created" if action == "created" else "alert_updated",
                                     "alert": build_ws_notification_alert_payload(al_obj, camera_ctx=ctx),
                                 }
                             )
-                    continue
 
-                since = self._offline_since_mono.get(cam.id)
-                if since is None:
-                    self._offline_since_mono[cam.id] = now_mono
-                    since = now_mono
-
-                if (now_mono - since) >= grace_s and not self._outage_alerted.get(cam.id, False):
-                    res = record_camera_offline_alert_sync(
+                if self._stop_event.is_set():
+                    return ws_messages
+                reconcile_interval = float(self._settings.ALERT_RECONCILE_INTERVAL_SECONDS)
+                if self._last_reconcile_mono is None or (now_mono - self._last_reconcile_mono) >= reconcile_interval:
+                    self._last_reconcile_mono = now_mono
+                    _, rec_msgs = reconcile_potential_match_alerts_sync(
                         db,
-                        camera_id=cam.id,
-                        reason=reason or "connection_lost",
                         settings=self._settings,
                         now=now_utc,
+                        stop_event=self._stop_event,
                     )
-                    self._outage_alerted[cam.id] = True
-                    if res is not None:
-                        action, al_obj, ctx = res
-                        ws_messages.append(
-                            {
-                                "type": "alert_created" if action == "created" else "alert_updated",
-                                "alert": build_ws_notification_alert_payload(al_obj, camera_ctx=ctx),
-                            }
-                        )
-
-            reconcile_interval = float(self._settings.ALERT_RECONCILE_INTERVAL_SECONDS)
-            if self._last_reconcile_mono is None or (now_mono - self._last_reconcile_mono) >= reconcile_interval:
-                self._last_reconcile_mono = now_mono
-                _, rec_msgs = reconcile_potential_match_alerts_sync(db, settings=self._settings, now=now_utc)
-                ws_messages.extend(rec_msgs)
+                    ws_messages.extend(rec_msgs)
 
         return ws_messages

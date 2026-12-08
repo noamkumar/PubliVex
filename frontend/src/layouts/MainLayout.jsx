@@ -6,15 +6,14 @@ import { Sidebar } from '../components/Sidebar'
 import { useAuth } from '../hooks/useAuth'
 import { NotificationsProvider } from '../hooks/useNotifications'
 import { getDashboardSummary } from '../services/api'
+import { applyTheme, getStoredTheme } from '../utils/theme'
 
 const ROUTE_TITLES = {
   '/': 'Dashboard',
-  '/monitoring': 'Live Monitoring',
   '/mobile-camera': 'Mobile Camera',
   '/register': 'Face Registration',
   '/faces': 'Registered Faces',
   '/cameras': 'Camera Management',
-  '/floor-plans': 'Floor Plans',
   '/processing': 'Video Processing',
   '/history': 'Detection History',
   '/tracking': 'Tracking',
@@ -24,11 +23,17 @@ const ROUTE_TITLES = {
 }
 
 export function MainLayout({ titleOverride = '' }) {
-  const { user, deploymentMode, idleWarningSeconds, continueSession, logout } = useAuth()
+  const { user, deploymentMode, reviewPolicy, idleWarningSeconds, continueSession, logout } = useAuth()
   const [mobileOpen, setMobileOpen] = useState(false)
   const [calibration, setCalibration] = useState(null)
   const { pathname } = useLocation()
   const pageTitle = titleOverride || ROUTE_TITLES[pathname] || 'PubliVex'
+
+  useEffect(() => {
+    applyTheme(getStoredTheme())
+  }, [])
+
+  const shouldLoadCalibration = (deploymentMode === 'operational' || reviewPolicy !== 'off') && pathname !== '/'
 
   useEffect(() => {
     let cancelled = false
@@ -43,13 +48,13 @@ export function MainLayout({ titleOverride = '' }) {
         // Fallback to default uncalibrated prototype notice
       }
     }
-    if (user) {
+    if (user && shouldLoadCalibration) {
       loadCalibration()
     }
     const handler = (ev) => {
       if (ev?.detail) {
         setCalibration(ev.detail)
-      } else {
+      } else if (shouldLoadCalibration) {
         loadCalibration()
       }
     }
@@ -58,7 +63,7 @@ export function MainLayout({ titleOverride = '' }) {
       cancelled = true
       window.removeEventListener('publivex:calibration-updated', handler)
     }
-  }, [user])
+  }, [user, shouldLoadCalibration])
 
   return (
     <NotificationsProvider enabled={Boolean(user)}>
@@ -66,17 +71,9 @@ export function MainLayout({ titleOverride = '' }) {
         <Sidebar mobileOpen={mobileOpen} onClose={() => setMobileOpen(false)} />
 
         <div className="flex flex-1 flex-col min-w-0">
-          {deploymentMode !== 'operational' && (
-            <div
-              role="region"
-              aria-label="Demonstration mode consent notice"
-              data-testid="demo-mode-banner"
-              className="border-b border-amber-300 bg-amber-100 px-4 py-1.5 text-center text-xs font-semibold text-amber-950"
-            >
-              DEMONSTRATION MODE - use only with consenting participants. Review is optional here; names shown are machine matches.
-            </div>
+          {(deploymentMode === 'operational' || reviewPolicy !== 'off') && (
+            <PrototypeNotice calibration={calibration} reviewPolicy={reviewPolicy} />
           )}
-          <PrototypeNotice calibration={calibration} />
           <Navbar pageTitle={pageTitle} onOpenMobileMenu={() => setMobileOpen(true)} />
           {idleWarningSeconds !== null && (
             <div

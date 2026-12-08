@@ -14,7 +14,6 @@ from sqlalchemy import func, select
 from ai_engine.worker import FaceEngineClient, FaceEngineConfig
 from app.config import get_settings
 from app.models.retention import Alert
-from app.services.floorplan_service import draw_sample_floorplan_png, SAMPLE_STATION_SPEC
 from app.services.timeline_service import reset_timeline_audit_throttle
 from tests.conftest import auth_header
 from tools.make_synthetic_multicam import generate_synthetic_multicam
@@ -60,6 +59,7 @@ def test_phase9_real_model_synthetic_multicam_dashboard_alerts_map_and_reports(a
 
     try:
         real_engine.warmup()
+        assert client.patch("/api/settings/review-policy", headers=admin_hdr, json={"review_policy": "required"}).status_code == 200
 
         with Path(manifest["person_a_enroll"]).open("rb") as fh_a:
             reg_a = client.post(
@@ -85,28 +85,18 @@ def test_phase9_real_model_synthetic_multicam_dashboard_alerts_map_and_reports(a
             "CAM-M4": "2026-06-01T10:48:00Z",
         }
         cam_ids: dict[str, int] = {}
-        plan_ids: dict[str, int] = {}
+        loc_specs = [
+            ("Zone 1", "zone"),
+            ("Platform 1", "platform"),
+            ("Concourse", "area"),
+            ("Exit Gate", "zone"),
+        ]
         for idx, cam_spec in enumerate(manifest["cameras"]):
             code = cam_spec["camera_code"]
-            floor_spec = SAMPLE_STATION_SPEC["floors"][idx]
-            loc_type = floor_spec["location_type"] if floor_spec["location_type"] in {"building", "floor", "zone", "platform", "room", "area"} else "zone"
-            loc = client.post(f"/api/facilities/{fac['id']}/locations", headers=admin_hdr, json={"name": floor_spec["location_name"], "location_type": loc_type}).json()
+            loc_name, loc_type = loc_specs[idx % len(loc_specs)]
+            loc = client.post(f"/api/facilities/{fac['id']}/locations", headers=admin_hdr, json={"name": loc_name, "location_type": loc_type}).json()
             cam = client.post("/api/cameras", headers=admin_hdr, json={"camera_code": code, "name": f"SYNTH {code}", "source_type": "CCTV", "source_mode": "RECORDED", "facility_id": fac["id"], "location_id": loc["id"], "is_enabled": True, "protocol": "UPLOAD"}).json()
             cam_ids[code] = cam["id"]
-
-            png_bytes = draw_sample_floorplan_png(floor_spec["plan_name"], floor_spec["boxes"])
-            fp = client.post(
-                "/api/floor-plans",
-                headers=admin_hdr,
-                data={"facility_id": str(fac["id"]), "location_id": str(loc["id"]), "name": floor_spec["plan_name"]},
-                files={"file": (floor_spec["filename"], png_bytes, "image/png")},
-            ).json()
-            plan_ids[code] = fp["id"]
-            assert client.put(
-                f"/api/cameras/{cam['id']}/placement",
-                headers=admin_hdr,
-                json={"floor_plan_id": fp["id"], "x_norm": 0.3 + idx * 0.15, "y_norm": 0.5},
-            ).status_code == 200
 
             clip_path = Path(cam_spec["file"])
             with clip_path.open("rb") as c_fh:
@@ -156,16 +146,10 @@ def test_phase9_real_model_synthetic_multicam_dashboard_alerts_map_and_reports(a
         ).status_code == 200
         assert client.get(f"/api/alerts/{first_al['id']}", headers=op_hdr).json()["status"] == "resolved"
 
-        # Timeline map shows numbered markers in visit order matching timeline
+        # Timeline matches detections across cameras; /timeline/map is removed in U3 (returns 404)
         tl = client.get(f"/api/persons/{person_a_id}/timeline", headers=op_hdr).json()
-        tl_map = client.get(f"/api/persons/{person_a_id}/timeline/map", headers=op_hdr).json()
-        placed_visit_nums = sorted(
-            v["order"]
-            for fp in tl_map["plans"]
-            for mk in fp["markers"]
-            for v in mk["visits"]
-        )
-        assert placed_visit_nums == list(range(1, len(tl["visits"]) + 1))
+        assert len(tl["visits"]) >= 3
+        assert client.get(f"/api/persons/{person_a_id}/timeline/map", headers=op_hdr).status_code == 404
 
         # Reports match timeline
         rep_p = client.get(f"/api/reports/person?person_id={person_a_id}", headers=op_hdr).json()
@@ -188,7 +172,7 @@ def test_phase9_real_model_synthetic_multicam_dashboard_alerts_map_and_reports(a
                     "detections": len(dets),
                     "alerts_created": alerts_resp["total"],
                     "visits": [v["camera_code"] for v in tl["visits"]],
-                    "placed_visit_nums": placed_visit_nums,
+                    "visit_count": len(tl["visits"]),
                     "first_sighting": tl["first_sighting"]["camera_code_snapshot"],
                     "last_confirmed": tl["last_confirmed_sighting"]["camera_code_snapshot"],
                     "csv_bytes": len(r_csv.content),

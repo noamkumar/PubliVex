@@ -4,6 +4,7 @@ import asyncio
 import json
 from urllib.parse import urlsplit
 
+import anyio
 from fastapi import APIRouter, Depends, WebSocket, WebSocketDisconnect
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -20,6 +21,11 @@ from app.models.camera import Camera
 from app.models.user import AuthSession, User
 from app.schemas.mobile import WsTicketRequest, WsTicketResponse
 from app.services import mobile_service
+from app.services.network_info import (
+    get_lan_ipv4_set,
+    is_loopback_host,
+    is_private_or_loopback_ip,
+)
 from app.services.runtime import MobileRuntime, get_mobile_runtime
 
 router = APIRouter(tags=["websockets"])
@@ -27,18 +33,103 @@ router = APIRouter(tags=["websockets"])
 MAX_WS_MESSAGE_BYTES = 4096
 
 
+async def _receive_text_or_shutdown(websocket: WebSocket, runtime: MobileRuntime) -> str | None:
+    shutting_down: asyncio.Event | None = getattr(websocket.app.state, "shutting_down", None) or getattr(
+        runtime, "shutting_down", None
+    )
+    if shutting_down is None:
+        return await websocket.receive_text()
+    if shutting_down.is_set() or runtime.is_shutting_down():
+        try:
+            await websocket.close(code=1001)
+        except Exception:
+            pass
+        return None
+    stopped = False
+    has_result = False
+    result: str | None = None
+    recv_exc: Exception | None = None
+    async with anyio.create_task_group() as tg:
+        async def _watch_shutdown() -> None:
+            nonlocal stopped
+            await shutting_down.wait()
+            stopped = True
+            tg.cancel_scope.cancel()
+
+        tg.start_soon(_watch_shutdown)
+        try:
+            result = await websocket.receive_text()
+            has_result = True
+        except Exception as exc:
+            recv_exc = exc
+        finally:
+            tg.cancel_scope.cancel()
+    if stopped or (not has_result and (shutting_down.is_set() or runtime.is_shutting_down())):
+        try:
+            await websocket.close(code=1001)
+        except Exception:
+            pass
+        return None
+    if recv_exc is not None:
+        raise recv_exc
+    return result
+
+
+def _allowed_origin_ports(runtime: MobileRuntime) -> set[int]:
+    ports: set[int] = {int(runtime.settings.PORT or 8443)}
+    for raw in runtime.settings.cors_origins_list:
+        parsed = urlsplit(raw)
+        if parsed.port:
+            ports.add(int(parsed.port))
+        elif parsed.scheme == "https":
+            ports.add(443)
+        elif parsed.scheme == "http":
+            ports.add(80)
+    return ports
+
+
 def _ws_origin_allowed(websocket: WebSocket, runtime: MobileRuntime) -> bool:
     origin = websocket.headers.get("origin")
     if origin is None:
         return True
-    if origin in runtime.settings.cors_origins_list:
+    origin_norm = origin.strip().rstrip("/")
+    allowed_exact = {item.strip().rstrip("/") for item in runtime.settings.cors_origins_list if item.strip()}
+    if origin_norm in allowed_exact:
         return True
+
+    parsed = urlsplit(origin_norm)
+    origin_scheme = parsed.scheme.lower()
+    if origin_scheme not in {"http", "https"} or not parsed.hostname:
+        return False
+
     host_hdr = (websocket.headers.get("host") or "").strip().lower()
     if not host_hdr:
         return False
-    parsed = urlsplit(origin.strip())
     expected_scheme = "https" if websocket.url.scheme in {"wss", "https"} else "http"
-    return parsed.scheme.lower() == expected_scheme and parsed.netloc.lower() == host_hdr
+    if origin_scheme == expected_scheme and parsed.netloc.lower() == host_hdr:
+        return True
+
+    # Support Vite / local reverse proxy on loopback forwarding LAN HTTP/HTTPS origins to local uvicorn.
+    host_only = urlsplit(f"//{host_hdr}").hostname or ""
+    lan_hosts = get_lan_ipv4_set(use_cache=True)
+    if not (is_loopback_host(host_only) or host_only in lan_hosts):
+        return False
+
+    origin_host = parsed.hostname.lower()
+    origin_port = parsed.port or (443 if origin_scheme == "https" else 80)
+    if origin_port not in _allowed_origin_ports(runtime):
+        return False
+
+    if is_loopback_host(origin_host) or origin_host in lan_hosts:
+        return True
+
+    fwd_host = (websocket.headers.get("x-forwarded-host") or "").split(",", 1)[0].strip().lower()
+    fwd_proto = (websocket.headers.get("x-forwarded-proto") or "").split(",", 1)[0].strip().lower()
+    if fwd_host and fwd_host == parsed.netloc.lower() and is_private_or_loopback_ip(origin_host):
+        if not fwd_proto or fwd_proto == origin_scheme:
+            return True
+
+    return False
 
 
 def _user_and_scope_sync(
@@ -69,7 +160,7 @@ def _mobile_snapshot_sync(
     allowed_camera_ids: frozenset[int] | None = None,
 ) -> list[dict]:
     with runtime.session_factory() as db:
-        q = select(Camera).order_by(Camera.id.asc())
+        q = select(Camera).where(Camera.deleted_at.is_(None)).order_by(Camera.id.asc())
         if allowed_camera_ids is not None:
             if not allowed_camera_ids:
                 return []
@@ -236,7 +327,9 @@ async def websocket_status(websocket: WebSocket) -> None:
         await websocket.send_json({"type": "snapshot", "cameras": cameras_snapshot})
 
         while True:
-            raw_text = await websocket.receive_text()
+            raw_text = await _receive_text_or_shutdown(websocket, runtime)
+            if raw_text is None:
+                break
             if len(raw_text.encode("utf-8")) > MAX_WS_MESSAGE_BYTES:
                 await websocket.close(code=1009)
                 break
@@ -269,7 +362,7 @@ async def websocket_frames(websocket: WebSocket, camera_id: int) -> None:
         await websocket.close(code=1008)
         return
 
-    ok, allowed_ids, can_view_biometric = await asyncio.to_thread(
+    ok, allowed_ids, can_view_biometric = await runtime.run_blocking(
         _user_and_scope_sync,
         runtime,
         user_id=record.user_id,
@@ -304,7 +397,9 @@ async def websocket_frames(websocket: WebSocket, camera_id: int) -> None:
             }
         )
         while True:
-            raw_text = await websocket.receive_text()
+            raw_text = await _receive_text_or_shutdown(websocket, runtime)
+            if raw_text is None:
+                break
             if len(raw_text.encode("utf-8")) > MAX_WS_MESSAGE_BYTES:
                 await websocket.close(code=1009)
                 break
@@ -380,7 +475,9 @@ async def websocket_mobile_control(websocket: WebSocket, session_id: str) -> Non
             }
         )
         while True:
-            raw_text = await websocket.receive_text()
+            raw_text = await _receive_text_or_shutdown(websocket, runtime)
+            if raw_text is None:
+                break
             if len(raw_text.encode("utf-8")) > MAX_WS_MESSAGE_BYTES:
                 await websocket.close(code=1009)
                 break
@@ -417,7 +514,10 @@ def _notifications_snapshot_sync(
             unacked_warn_seconds=int(runtime.settings.ALERT_UNACKED_WARN_SECONDS),
             allowed_camera_ids=allowed_camera_ids,
         )
-        q = select(Alert)
+        from app.models.detection import Detection
+        from sqlalchemy.orm import joinedload
+
+        q = select(Alert).options(joinedload(Alert.detection).joinedload(Detection.processing_session))
         if allowed_camera_ids is not None:
             q = q.where(Alert.camera_id.in_(sorted(allowed_camera_ids))) if allowed_camera_ids else q.where(False)
         latest_rows = list(db.scalars(q.order_by(Alert.created_at.desc(), Alert.id.desc()).limit(10)).all())
@@ -459,7 +559,7 @@ async def websocket_notifications(websocket: WebSocket) -> None:
         await websocket.close(code=1008)
         return
 
-    ok, allowed_ids, _ = await asyncio.to_thread(
+    ok, allowed_ids, _ = await runtime.run_blocking(
         _user_and_scope_sync,
         runtime,
         user_id=record.user_id,
@@ -477,7 +577,7 @@ async def websocket_notifications(websocket: WebSocket) -> None:
         allowed_camera_ids=allowed_ids,
     )
     try:
-        snapshot = await asyncio.to_thread(
+        snapshot = await runtime.run_blocking(
             _notifications_snapshot_sync,
             runtime,
             allowed_camera_ids=allowed_ids,
@@ -485,7 +585,9 @@ async def websocket_notifications(websocket: WebSocket) -> None:
         await websocket.send_json(snapshot)
 
         while True:
-            raw_text = await websocket.receive_text()
+            raw_text = await _receive_text_or_shutdown(websocket, runtime)
+            if raw_text is None:
+                break
             if len(raw_text.encode("utf-8")) > MAX_WS_MESSAGE_BYTES:
                 await websocket.close(code=1009)
                 break

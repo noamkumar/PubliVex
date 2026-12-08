@@ -5,8 +5,9 @@ import asyncio
 import logging
 import os
 import sys
+import threading
 import time
-from typing import Any
+from typing import Any, Callable
 
 from fastapi import Depends, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
@@ -14,7 +15,9 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from sqlalchemy import inspect, text
 from sqlalchemy.orm import Session, sessionmaker
+from starlette.datastructures import MutableHeaders
 from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.api import (
     admin_storage,
@@ -27,7 +30,6 @@ from app.api import (
     demo,
     detections,
     facilities,
-    floor_plans,
     mobile,
     monitor,
     persons,
@@ -37,6 +39,7 @@ from app.api import (
     settings as settings_api,
     timeline,
     users,
+    videos,
     ws,
 )
 from app.config import Settings, get_settings, validate_security_settings
@@ -44,7 +47,14 @@ from app.database import backend as db_backend
 from app.database.session import build_engine, get_db, get_engine, get_session_factory
 from app.errors import AppError
 from app.logging_config import configure_logging
-from app.services import alert_service, authorization_service, mobile_service, processing_service, security_check_service
+from app.services import (
+    alert_service,
+    analytics_service,
+    authorization_service,
+    mobile_service,
+    processing_service,
+    security_check_service,
+)
 from app.services.runtime import build_mobile_runtime
 from app.services.seed_service import seed_initial_data
 
@@ -81,6 +91,169 @@ def warn_if_multiple_workers() -> int | None:
     return workers
 
 
+async def _shutdown_step(label: str, coro: Any, *, timeout: float = 12.0) -> None:
+    try:
+        await asyncio.wait_for(coro, timeout=timeout)
+    except asyncio.TimeoutError:
+        logger.warning("Graceful shutdown step %s timed out after %.1fs; continuing cleanup.", label, timeout)
+    except Exception:
+        logger.exception("Graceful shutdown step %s failed.", label)
+
+
+class GracefulShutdownMiddleware:
+    """Pure ASGI wrapper suppressing asyncio.CancelledError only when app shutdown is signaled."""
+
+    def __init__(self, app: ASGIApp, *, is_shutting_down: Callable[[], bool]) -> None:
+        self.app = app
+        self.is_shutting_down = is_shutting_down
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        scope_type = scope.get("type")
+        if scope_type not in {"http", "websocket"}:
+            await self.app(scope, receive, send)
+            return
+
+        response_started = False
+        response_complete = False
+
+        async def _tracked_send(message: Message) -> None:
+            nonlocal response_started, response_complete
+            msg_type = message.get("type")
+            if msg_type == "http.response.start":
+                response_started = True
+            elif msg_type == "http.response.body" and not message.get("more_body", False):
+                response_complete = True
+            await send(message)
+
+        target_send = _tracked_send if scope_type == "http" else send
+        try:
+            await self.app(scope, receive, target_send)
+        except asyncio.CancelledError:
+            if not self.is_shutting_down():
+                raise
+            if scope_type == "http":
+                try:
+                    if not response_started:
+                        await asyncio.wait_for(
+                            send({"type": "http.response.start", "status": 503, "headers": []}),
+                            timeout=0.05,
+                        )
+                        await asyncio.wait_for(
+                            send({"type": "http.response.body", "body": b"", "more_body": False}),
+                            timeout=0.05,
+                        )
+                    elif not response_complete:
+                        await asyncio.wait_for(
+                            send({"type": "http.response.body", "body": b"", "more_body": False}),
+                            timeout=0.05,
+                        )
+                except Exception:
+                    pass
+            return
+
+
+def trigger_app_shutdown(app: FastAPI) -> None:
+    """Mark app-level and runtime shutting_down flags safely from signal handlers or lifespan."""
+    flag: threading.Event | None = getattr(app.state, "shutting_down_flag", None)
+    if flag is not None:
+        flag.set()
+    rt = getattr(app.state, "mobile_runtime", None)
+    if rt is not None and hasattr(rt, "signal_shutdown"):
+        rt.signal_shutdown()
+    ev: asyncio.Event | None = getattr(app.state, "shutting_down", None)
+    if ev is not None:
+        loop: asyncio.AbstractEventLoop | None = getattr(app.state, "_shutting_down_loop", None)
+        if loop is not None and loop.is_running():
+            try:
+                if loop is asyncio.get_running_loop():
+                    ev.set()
+                else:
+                    loop.call_soon_threadsafe(ev.set)
+            except RuntimeError:
+                loop.call_soon_threadsafe(ev.set)
+        else:
+            ev.set()
+
+
+class SecurityHeadersAndAccessLogMiddleware:
+    """Pure ASGI middleware applying security headers and access logging without BaseHTTPMiddleware buffering."""
+
+    _CSP = (
+        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' blob: data:; media-src 'self' blob:; connect-src 'self' ws: wss:; "
+        "frame-ancestors 'none'; object-src 'none'; base-uri 'self'"
+    )
+
+    def __init__(self, app: ASGIApp, *, settings: Settings) -> None:
+        self.app = app
+        self.settings = settings
+        self.access_logger = logging.getLogger("publivex.access")
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        t0 = time.perf_counter()
+        method = str(scope.get("method") or "")
+        path = str(scope.get("path") or "")
+        scheme = str(scope.get("scheme") or "http").lower()
+        status_code: int | None = None
+        logged = False
+
+        def _emit_access_log(code: int) -> None:
+            nonlocal logged
+            if not logged:
+                logged = True
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                if elapsed_ms > 300.0:
+                    self.access_logger.warning(
+                        "slow_request method=%s path=%s status=%s elapsed_ms=%.1f",
+                        method,
+                        path,
+                        code,
+                        elapsed_ms,
+                    )
+                else:
+                    self.access_logger.info(
+                        "%s %s -> %s (%.1fms)",
+                        method,
+                        path,
+                        code,
+                        elapsed_ms,
+                    )
+
+        async def send_with_security_headers(message: Message) -> None:
+            nonlocal status_code
+            if message.get("type") == "http.response.start":
+                status_code = int(message.get("status", 200))
+                headers = MutableHeaders(scope=message)
+                headers.setdefault("Content-Security-Policy", self._CSP)
+                headers.setdefault("X-Content-Type-Options", "nosniff")
+                headers.setdefault("Referrer-Policy", "no-referrer")
+                headers.setdefault(
+                    "Permissions-Policy",
+                    "camera=(self), microphone=(), geolocation=()",
+                )
+                headers.setdefault("Cross-Origin-Opener-Policy", "same-origin")
+                headers.setdefault("X-Frame-Options", "DENY")
+                if path.startswith("/api/"):
+                    headers.setdefault("Cache-Control", "no-store")
+                if self.settings.HSTS_ENABLED and (
+                    scheme == "https" or bool(self.settings.TLS_CERT_FILE.strip())
+                ):
+                    headers.setdefault(
+                        "Strict-Transport-Security",
+                        "max-age=31536000; includeSubDomains",
+                    )
+            await send(message)
+
+        try:
+            await self.app(scope, receive, send_with_security_headers)
+        finally:
+            _emit_access_log(status_code if status_code is not None else 500)
+
+
 def create_app(
     custom_settings: Settings | None = None,
     *,
@@ -108,6 +281,12 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        try:
+            runtime.set_event_loop(asyncio.get_running_loop())
+            _app.state._shutting_down_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            pass
+
         configure_logging(active_settings)
         warn_if_multiple_workers()
         validate_security_settings(active_settings)
@@ -156,11 +335,11 @@ def create_app(
                 and any(c["name"] == "delete_state" for c in inspector.get_columns("media_objects"))
                 and getattr(runtime, "retention_worker", None) is not None
             ):
-                await asyncio.to_thread(runtime.retention_worker.reconcile_on_startup)
+                await runtime.retention_worker.reconcile_on_startup_async()
 
         if active_settings.FACE_PRELOAD:
             try:
-                await asyncio.to_thread(runtime.face_engine.start, preload=True)
+                await runtime.run_blocking(runtime.face_engine.start, preload=True)
             except Exception as exc:
                 logger.warning("Face engine preload failed: %s", exc)
 
@@ -175,18 +354,33 @@ def create_app(
         try:
             yield
         finally:
+            trigger_app_shutdown(_app)
+            step_grace = max(1.5, min(float(active_settings.SHUTDOWN_GRACE_SECONDS), 5.0))
             if getattr(runtime, "health_monitor", None) is not None:
-                await runtime.health_monitor.stop()
-            await runtime.session_guard.stop()
+                await _shutdown_step("health_monitor.stop", runtime.health_monitor.stop(), timeout=step_grace)
+            await _shutdown_step("session_guard.stop", runtime.session_guard.stop(), timeout=step_grace)
             if getattr(runtime, "retention_worker", None) is not None:
-                await runtime.retention_worker.stop()
-            await runtime.stream_manager.stop_all(reason="server_shutdown")
+                await _shutdown_step("retention_worker.stop", runtime.retention_worker.stop(), timeout=step_grace)
+            await _shutdown_step(
+                "stream_manager.stop_all",
+                runtime.stream_manager.stop_all(reason="server_shutdown"),
+                timeout=step_grace,
+            )
             if getattr(runtime, "analysis_scheduler", None) is not None:
-                await runtime.analysis_scheduler.stop()
-            await runtime.frame_hub.close_all()
-            await runtime.gateway.stop(reason="server_shutdown")
-            await runtime.status_hub.close_all()
-            await asyncio.to_thread(runtime.face_engine.close)
+                await _shutdown_step("analysis_scheduler.stop", runtime.analysis_scheduler.stop(), timeout=step_grace)
+            await _shutdown_step("frame_hub.close_all", runtime.frame_hub.close_all(), timeout=step_grace)
+            await _shutdown_step(
+                "gateway.stop",
+                runtime.gateway.stop(reason="server_shutdown"),
+                timeout=step_grace,
+            )
+            await _shutdown_step("status_hub.close_all", runtime.status_hub.close_all(), timeout=step_grace)
+            await _shutdown_step(
+                "face_engine.close",
+                runtime.run_blocking(runtime.face_engine.close),
+                timeout=min(4.0, step_grace),
+            )
+            runtime.shutdown_executor()
             if inspect(runtime_engine).has_table("stream_sessions"):
                 with runtime_session_factory() as session:
                     mobile_service.reconcile_stale_streams_sync(session, reason="server_shutdown")
@@ -206,6 +400,8 @@ def create_app(
         openapi_url="/openapi.json" if docs_enabled else None,
     )
     app.state.mobile_runtime = runtime
+    app.state.shutting_down = runtime.shutting_down
+    app.state.shutting_down_flag = runtime.shutting_down_flag
 
     if custom_settings is not None:
         app.dependency_overrides[get_settings] = lambda: custom_settings
@@ -217,45 +413,16 @@ def create_app(
         allow_methods=["*"],
         allow_headers=["*"],
     )
-
-    access_logger = logging.getLogger("publivex.access")
-
-    @app.middleware("http")
-    async def security_headers_and_access_log_middleware(request: Request, call_next: Any):
-        t0 = time.perf_counter()
-        response = await call_next(request)
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        access_logger.info(
-            "%s %s -> %s (%.1fms)",
-            request.method,
-            request.url.path,
-            response.status_code,
-            elapsed_ms,
-        )
-        response.headers.setdefault(
-            "Content-Security-Policy",
-            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
-            "img-src 'self' blob: data:; media-src 'self' blob:; connect-src 'self' ws: wss:; "
-            "frame-ancestors 'none'; object-src 'none'; base-uri 'self'",
-        )
-        response.headers.setdefault("X-Content-Type-Options", "nosniff")
-        response.headers.setdefault("Referrer-Policy", "no-referrer")
-        response.headers.setdefault(
-            "Permissions-Policy",
-            "camera=(self), microphone=(), geolocation=()",
-        )
-        response.headers.setdefault("Cross-Origin-Opener-Policy", "same-origin")
-        response.headers.setdefault("X-Frame-Options", "DENY")
-        if request.url.path.startswith("/api/"):
-            response.headers.setdefault("Cache-Control", "no-store")
-        if active_settings.HSTS_ENABLED and (
-            request.url.scheme == "https" or bool(active_settings.TLS_CERT_FILE.strip())
-        ):
-            response.headers.setdefault(
-                "Strict-Transport-Security",
-                "max-age=31536000; includeSubDomains",
-            )
-        return response
+    app.add_middleware(
+        SecurityHeadersAndAccessLogMiddleware,
+        settings=active_settings,
+    )
+    app.add_middleware(
+        GracefulShutdownMiddleware,
+        is_shutting_down=lambda: bool(
+            app.state.shutting_down.is_set() or app.state.shutting_down_flag.is_set()
+        ),
+    )
 
     @app.exception_handler(AppError)
     async def handle_app_error(_request: Request, exc: AppError) -> JSONResponse:
@@ -297,6 +464,7 @@ def create_app(
     app.include_router(users.router)
     app.include_router(facilities.router)
     app.include_router(cameras.router)
+    app.include_router(videos.router)
     app.include_router(mobile.router)
     app.include_router(monitor.router)
     app.include_router(ws.router)
@@ -307,7 +475,6 @@ def create_app(
     app.include_router(settings_api.router)
     app.include_router(admin_storage.router)
     app.include_router(alerts.router)
-    app.include_router(floor_plans.router)
     app.include_router(dashboard.router)
     app.include_router(reports.router)
     app.include_router(authorization_api.router)
@@ -327,75 +494,8 @@ def create_app(
 
     @app.get("/api/system/health")
     def system_health(request: Request, db: Session = Depends(get_db)) -> dict[str, Any]:
-        db.execute(text("SELECT 1"))
         rt = request.app.state.mobile_runtime
-        eng_status = rt.face_engine.status()
-        storage_metrics = admin_storage.compute_sqlite_and_storage_metrics(
-            db, settings=rt.settings, runtime=rt
-        )
-        analysis_block: dict[str, Any] = {
-            "engine_state": eng_status.get("state", "not_loaded"),
-            "gallery_size": 0,
-            "gallery_excluded_incompatible": 0,
-            "gallery_excluded_inactive": 0,
-            "active_analysis_sessions": 0,
-            "scheduler_queue_depths": {"sessions": {}, "writer_queue_depth": 0},
-            "coverage_warn": rt.settings.COVERAGE_WARN,
-            "tracking_enabled": active_settings.TRACKING_ENABLED,
-            "ort_intra_op_threads": active_settings.FACE_ORT_INTRA_OP_THREADS,
-            "ort_inter_op_threads": active_settings.FACE_ORT_INTER_OP_THREADS,
-        }
-        if getattr(rt, "gallery_cache", None) is not None:
-            if eng_status.get("model_version"):
-                snap = rt.gallery_cache.get_snapshot(rt.session_factory, engine_meta=eng_status)
-                analysis_block["gallery_size"] = snap.size
-                analysis_block["gallery_excluded_incompatible"] = snap.excluded_incompatible
-                analysis_block["gallery_excluded_inactive"] = snap.excluded_inactive
-            else:
-                gm = rt.gallery_cache.current_metrics()
-                analysis_block["gallery_size"] = gm["gallery_size"]
-                analysis_block["gallery_excluded_incompatible"] = gm["gallery_excluded_incompatible"]
-                analysis_block["gallery_excluded_inactive"] = gm["gallery_excluded_inactive"]
-        if getattr(rt, "analysis_scheduler", None) is not None:
-            analysis_block["active_analysis_sessions"] = rt.analysis_scheduler.active_analysis_session_count()
-            analysis_block["scheduler_queue_depths"] = rt.analysis_scheduler.scheduler_queue_depths()
-
-        from app.services.analysis.settings_store import (  # noqa: PLC0415
-            LiveOverlaySettingsManager,
-            get_effective_review_policy,
-        )
-
-        overlay_mgr = getattr(rt, "overlay_settings_manager", None) or LiveOverlaySettingsManager(rt.settings)
-        overlay_cfg = overlay_mgr.load_from_db(db).as_dict()
-        review_policy = get_effective_review_policy(db, rt.settings)
-
-        return {
-            "status": "ok",
-            "deployment_mode": rt.settings.deployment_mode_normalized,
-            "demo_banner_text": auth.DEMO_BANNER_TEXT if not rt.settings.is_operational else None,
-            "review_policy": review_policy,
-            "live_overlay": overlay_cfg,
-            "database": storage_metrics["database"],
-            "storage": storage_metrics["storage"],
-            "last_retention_run": storage_metrics["last_retention_run"],
-            "last_integrity_run": storage_metrics["last_integrity_run"],
-            "last_backup_at": storage_metrics["last_backup_at"],
-            "backup_stale": storage_metrics["backup_stale"],
-            "warnings": storage_metrics["warnings"],
-            "phase": "10B",
-            "workers": 1,
-            "mobile_gateway": rt.gateway.health_snapshot(),
-            "processing": rt.stream_manager.health_snapshot(),
-            "notifications": {
-                "subscribers": rt.status_hub.total_notification_subscribers(),
-                "max_clients": active_settings.NOTIFY_MAX_CLIENTS,
-            },
-            "face_engine": {
-                **eng_status,
-                "license_note_url": "/docs/face-model-license.md",
-            },
-            "analysis": analysis_block,
-        }
+        return analytics_service.build_system_health_payload(db, rt)
 
     @app.get("/{full_path:path}", include_in_schema=False)
     def serve_spa_or_static(full_path: str):

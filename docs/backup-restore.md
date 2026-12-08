@@ -60,7 +60,7 @@ Decrypts and checks `manifest.json`, `ciphertext_sha256`, every file inside `pay
 
 ### Offline Restore Procedure
 
-> **IMPORTANT**: Always **stop the API server (`uvicorn`) and any background workers** before restoring onto live paths. `restore` validates the decrypted SQLite snapshot + files into staging first, rejects overwriting the configured live `DATABASE_URL` / `STORAGE_ROOT` unless `--allow-dev-overwrite --force` is explicitly supplied, checks that biometric/secret key fingerprints decrypt cleanly (or surfaces key-mismatch warnings if restored onto fresh keys), and performs safe staging swaps with `.wal`/`.shm` cleanup.
+> **IMPORTANT**: Always **stop the PubliVex server (`python -m app.serve` / `.\deploy\stop.ps1`) and any background workers** before restoring onto live paths. `restore` validates the decrypted SQLite snapshot + files into staging first, rejects overwriting the configured live `DATABASE_URL` / `STORAGE_ROOT` unless `--allow-dev-overwrite --force` is explicitly supplied, checks that biometric/secret key fingerprints decrypt cleanly (or surfaces key-mismatch warnings if restored onto fresh keys), and performs safe staging swaps with `.wal`/`.shm` cleanup.
 
 Safe restore to a verification or staging target (zero effect on dev data):
 
@@ -71,7 +71,7 @@ Safe restore to a verification or staging target (zero effect on dev data):
   --storage-root C:\restore_test\storage
 ```
 
-Production/dev replacement after stopping `uvicorn`:
+Production/dev replacement after stopping the server (`python -m app.serve`):
 
 ```powershell
 .\.venv\Scripts\python.exe -m app.cli restore ^

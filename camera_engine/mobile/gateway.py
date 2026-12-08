@@ -6,12 +6,19 @@ from datetime import datetime, timezone
 import inspect
 import logging
 import re
+import threading
 import time
 from typing import Any, Awaitable, Callable
 from uuid import uuid4
 
+from camera_engine.daemon_executor import sleep_with_stop_event, stop_cooperative_worker
 from camera_engine.mobile.frame_slot import LatestFrameSlot
-from camera_engine.mobile.sdp_validation import SdpValidationError, count_ice_candidates, validate_sdp_offer
+from camera_engine.mobile.sdp_validation import (
+    SdpValidationError,
+    count_ice_candidate_families,
+    count_ice_candidates,
+    validate_sdp_offer,
+)
 from camera_engine.mobile.stats import SlidingWindowStats
 
 logger = logging.getLogger(__name__)
@@ -238,6 +245,12 @@ class MobileStreamManager:
         self._camera_locks: dict[int, asyncio.Lock] = {}
         self._watchdog_task: asyncio.Task[Any] | None = None
         self._running: bool = False
+        self._stop_event = threading.Event()
+        self._async_stop_event = asyncio.Event()
+
+    @property
+    def stop_event(self) -> threading.Event:
+        return self._stop_event
 
     def _lock_for(self, camera_id: int) -> asyncio.Lock:
         lock = self._camera_locks.get(camera_id)
@@ -252,36 +265,49 @@ class MobileStreamManager:
         return [{"urls": list(self.config.ice_stun_urls)}]
 
     async def start(self) -> None:
-        if self._running:
+        if self._running and self._watchdog_task is not None and not self._watchdog_task.done():
             return
         self._running = True
+        self._stop_event.clear()
+        self._async_stop_event.clear()
         interval = min(
             1.0,
             max(0.2, self.config.frame_stall_seconds / 4.0),
             max(0.2, self.config.connect_timeout_seconds / 4.0),
         )
-        self._watchdog_task = asyncio.create_task(self._watchdog_loop(interval))
+        self._watchdog_task = asyncio.create_task(self._watchdog_loop(interval), name="mobile-gateway-watchdog")
 
     async def stop(self, *, reason: str = "server_shutdown") -> None:
         self._running = False
-        if self._watchdog_task is not None:
-            self._watchdog_task.cancel()
-            try:
-                await self._watchdog_task
-            except asyncio.CancelledError:
-                pass
-            self._watchdog_task = None
-        await self.close_all(reason=reason)
+        await stop_cooperative_worker(
+            stop_event=self._stop_event,
+            async_stop_event=self._async_stop_event,
+            task=self._watchdog_task,
+            executor=None,
+            grace_seconds=0.5,
+            cancel_timeout=0.4,
+        )
+        self._watchdog_task = None
+        try:
+            await asyncio.wait_for(self.close_all(reason=reason), timeout=1.0)
+        except asyncio.TimeoutError:
+            logger.warning("MobileStreamManager.close_all timed out after 1.0s during shutdown.")
 
     async def _watchdog_loop(self, interval: float) -> None:
-        while self._running:
-            try:
-                await asyncio.sleep(interval)
-                await self.tick()
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                logger.exception("Mobile stream watchdog iteration failed")
+        try:
+            while self._running and not self._stop_event.is_set():
+                if await sleep_with_stop_event(self._async_stop_event, self._stop_event, interval):
+                    break
+                if self._stop_event.is_set():
+                    break
+                try:
+                    await self.tick()
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.exception("Mobile stream watchdog iteration failed")
+        except asyncio.CancelledError:
+            raise
 
     async def _emit_event(self, event: StreamEvent) -> None:
         if self._on_event is None:
@@ -422,13 +448,17 @@ class MobileStreamManager:
             local_desc = pc.localDescription
             answer_sdp = local_desc.sdp
             local_candidates = count_ice_candidates(answer_sdp)
+            local_families = count_ice_candidate_families(answer_sdp)
+            remote_families = count_ice_candidate_families(sdp)
             logger.debug(
-                "Publisher negotiated camera_id=%s session_id=%s resumed=%s remote_ice=%s local_ice=%s",
+                "Publisher negotiated camera_id=%s session_id=%s resumed=%s remote_ice=%s remote_fam=%s local_ice=%s local_fam=%s",
                 camera_id,
                 session.session_id,
                 resumed,
                 sdp_info.ice_candidate_counts,
+                remote_families,
                 local_candidates,
+                local_families,
             )
 
             await self._emit_event(
@@ -545,6 +575,13 @@ class MobileStreamManager:
                 return
 
             if session.state == "connecting" and (ice_state == "failed" or conn_state == "failed"):
+                logger.warning(
+                    "Mobile WebRTC ICE connection failed before media flowed camera_id=%s session_id=%s ice=%s conn=%s; verify LAN reachability, host firewall, or IPv6/NAT routing",
+                    camera_id,
+                    session.session_id,
+                    ice_state,
+                    conn_state,
+                )
                 await self._end_session_locked(session, reason="ice_failed", final_camera_status="offline")
                 return
 

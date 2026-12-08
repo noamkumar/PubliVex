@@ -1,6 +1,9 @@
-import { useEffect, useRef, useState } from 'react'
+import { useContext, useEffect, useRef, useState } from 'react'
+import { AuthContext } from '../context/authContextObject'
+import { PersonRefThumb } from './PersonRefThumb'
 import {
   clampLabelPosition,
+  computeResponsiveOverlayScale,
   formatMachineMatchTag,
   mapNormalizedBoxToContainer,
   mapNormalizedPointToContainer,
@@ -8,22 +11,29 @@ import {
   normalizePointNorm,
 } from '../utils/faceOverlayGeometry'
 
-export const LIVE_NAMES_DISCLAIMER =
-  'Names are machine matches from enrolled faces, not human-verified. Matching has not been validated (demo).'
+export const LIVE_NAMES_DISCLAIMER = 'Names are machine matches from enrolled faces, not human-verified.'
 
 export function FaceOverlay({
   faces = [],
   mediaWidth = 0,
   mediaHeight = 0,
   showNames = true,
-  showScore = true,
-  showNoMatchLabel = true,
+  uncertainShowsName = true,
+  showScore = false,
+  showNoMatchLabel = false,
   showLandmarks = false,
+  overlayStyle = 'reference',
+  nameBarSize = 'standard',
+  showUnregisteredBoxes = false,
+  showCaseTypeTag = false,
+  isOperationalMode = false,
   opacity = 1,
   containerSizeOverride = null,
   showDisclaimer = true,
   dataTestId = 'face-overlay-layer',
 }) {
+  const authCtx = useContext(AuthContext)
+  const canViewBiometric = authCtx?.hasPermission ? authCtx.hasPermission('biometric_view') : true
   const layerRef = useRef(null)
   const [measured, setMeasured] = useState({ width: 0, height: 0 })
 
@@ -53,17 +63,33 @@ export function FaceOverlay({
   const ch = Number(effectiveSize.height) || 0
   const effMediaW = Number(mediaWidth) || cw
   const effMediaH = Number(mediaHeight) || ch
+  const isGreenStyle = overlayStyle === 'green'
 
   const validFaces = (Array.isArray(faces) ? faces : [])
     .map((f) => {
       const normTuple = normalizeBboxNorm(f?.bbox_norm)
       return f && normTuple ? { ...f, _normTuple: normTuple } : null
     })
-    .filter(Boolean)
+    .filter((f) => {
+      if (!f) return false
+      const kind = f.kind || 'no_match'
+      const isRegistered = kind === 'candidate' || kind === 'uncertain' || kind === 'ambiguous' || f.uncertain || f.ambiguous
+      if (isRegistered) return true
+      return Boolean(showUnregisteredBoxes)
+    })
 
   const anyNameVisible =
     showNames &&
-    validFaces.some((f) => f.kind === 'candidate' && typeof f.label === 'string' && f.label.trim().length > 0)
+    validFaces.some(
+      (f) =>
+        (f.kind === 'candidate' || ((f.kind === 'uncertain' || f.kind === 'ambiguous' || f.uncertain || f.ambiguous) && uncertainShowsName)) &&
+        typeof f.label === 'string' &&
+        f.label.trim().length > 0,
+    )
+
+  const scaleMetrics = computeResponsiveOverlayScale(ch || 360, nameBarSize)
+  const placedRects = []
+  const effShowDisclaimer = Boolean(showDisclaimer && (isOperationalMode ? anyNameVisible || showNames : anyNameVisible))
 
   return (
     <>
@@ -74,7 +100,8 @@ export function FaceOverlay({
         style={{ opacity: Math.max(0, Math.min(1, Number(opacity) || 0)) }}
       >
         {validFaces.map((f, idx) => {
-          const kind = f.kind || 'no_match'
+          const isUnc = Boolean(f.kind === 'uncertain' || f.kind === 'ambiguous' || f.uncertain || f.ambiguous)
+          const kind = f.kind === 'candidate' && isUnc ? 'uncertain' : f.kind || 'no_match'
           const tag = formatMachineMatchTag({
             kind,
             label: f.label,
@@ -82,21 +109,35 @@ export function FaceOverlay({
             showNames,
             showScore,
             showNoMatchLabel,
+            uncertainShowsName,
+            showCaseTypeTag,
+            caseType: f.case_type,
           })
+
+          const isUnregistered = !isUnc && kind !== 'candidate'
+          const showLabelHere = isUnregistered ? Boolean(showNoMatchLabel && tag.visible && tag.text) : Boolean(tag.visible && tag.text)
+          const showConfirmedRefPhoto = Boolean(kind === 'candidate' && !isUnc && canViewBiometric && f.person_id != null)
+          const refThumbSizePx = Math.max(18, Math.min(28, scaleMetrics.barHeightPx - 2))
 
           const boxClass =
             kind === 'candidate'
-              ? 'border-2 border-emerald-400 bg-emerald-400/5'
-              : kind === 'low_quality'
-                ? 'border-2 border-dashed border-slate-300 bg-slate-300/5'
-                : 'border-2 border-slate-300/90 bg-slate-400/5'
+              ? isGreenStyle
+                ? 'border-[3px] border-[#22c55e]'
+                : 'border-[3px] border-[#ef4444]'
+              : isUnc
+                ? 'border-[3px] border-[#f59e0b]'
+                : kind === 'low_quality'
+                  ? 'border border-dashed border-slate-400/80'
+                  : 'border border-slate-400/80'
 
-          const pillClass =
+          const barClass =
             kind === 'candidate'
-              ? 'bg-emerald-950/90 text-emerald-100 border border-emerald-400/70'
-              : kind === 'low_quality'
-                ? 'bg-slate-800/85 text-slate-200 border border-slate-500/60'
-                : 'bg-slate-800/85 text-slate-100 border border-slate-400/60'
+              ? isGreenStyle
+                ? 'bg-[#16a34a] text-white font-bold'
+                : 'bg-[#ef4444] text-white font-bold'
+              : isUnc
+                ? 'bg-[#f59e0b] text-slate-950 font-bold'
+                : 'bg-slate-900/75 text-slate-200 border border-slate-500/60'
 
           const pxBox =
             cw > 0 && ch > 0
@@ -110,7 +151,6 @@ export function FaceOverlay({
               : null
 
           if (!pxBox) {
-            // Fallback percentage rendering for environments with 0x0 CSS box (e.g. jsdom unit tests)
             const [minXNorm, minYNorm, maxXNorm, maxYNorm] = f._normTuple
             const minX = minXNorm * 100
             const minY = minYNorm * 100
@@ -120,31 +160,67 @@ export function FaceOverlay({
               <div
                 key={`face-${idx}-${f.local_track_id ?? ''}`}
                 data-testid={`face-box-${kind}`}
+                data-overlay-style={overlayStyle}
                 style={{ left: `${minX}%`, top: `${minY}%`, width: `${wPct}%`, height: `${hPct}%` }}
-                className={`absolute rounded-sm ${boxClass}`}
+                className={`absolute ${boxClass}`}
               >
-                {tag.visible && tag.text && (
+                {showLabelHere ? (
                   <div
                     data-testid={`face-label-${kind}`}
-                    className={`absolute -top-6 left-0 max-w-[280px] truncate rounded px-1.5 py-0.5 text-[10px] font-medium shadow-sm ${pillClass}`}
+                    title={tag.fullText || tag.text}
+                    style={{ minWidth: '80px', fontSize: `${scaleMetrics.fontSizePx}px`, lineHeight: 1.25 }}
+                    className={`pointer-events-auto absolute top-full left-0 inline-flex items-center gap-1.5 max-w-[280px] truncate px-2 py-0.5 font-sans shadow-sm ${barClass}`}
                   >
-                    {tag.text}
+                    {showConfirmedRefPhoto && (
+                      <PersonRefThumb
+                        personId={f.person_id}
+                        canView={canViewBiometric}
+                        sizePx={refThumbSizePx}
+                        alt={f.label ? `Reference: ${f.label}` : 'Enrolled reference photograph'}
+                      />
+                    )}
+                    <span className="truncate">{tag.text}</span>
                   </div>
+                ) : (
+                  showConfirmedRefPhoto && (
+                    <div className="pointer-events-none absolute top-full left-0 mt-0.5 shadow-sm">
+                      <PersonRefThumb
+                        personId={f.person_id}
+                        canView={canViewBiometric}
+                        sizePx={refThumbSizePx}
+                        alt={f.label ? `Reference: ${f.label}` : 'Enrolled reference photograph'}
+                      />
+                    </div>
+                  )
                 )}
               </div>
             )
           }
 
-          const approxLabelWidth = Math.min(cw - 8, Math.max(90, tag.text.length * 6.1 + 14))
-          const labelPos = clampLabelPosition({
-            boxLeft: pxBox.left,
-            boxTop: pxBox.top,
-            boxHeight: pxBox.height,
-            labelWidth: approxLabelWidth,
-            labelHeight: 22,
-            containerWidth: cw,
-            containerHeight: ch,
-          })
+          const extraRefWidth = showConfirmedRefPhoto ? refThumbSizePx + 8 : 0
+          const approxLabelWidth = Math.min(
+            cw - 8,
+            Math.max(
+              80,
+              Math.round(pxBox.width),
+              Math.round(tag.text.length * scaleMetrics.charWidthPx + scaleMetrics.paddingX * 2 + extraRefWidth),
+            ),
+          )
+          const labelPos =
+            showLabelHere || showConfirmedRefPhoto
+              ? clampLabelPosition({
+                  boxLeft: pxBox.left,
+                  boxTop: pxBox.top,
+                  boxHeight: pxBox.height,
+                  labelWidth: showLabelHere ? approxLabelWidth : refThumbSizePx + 4,
+                  labelHeight: Math.max(scaleMetrics.barHeightPx, showConfirmedRefPhoto ? refThumbSizePx + 4 : 0),
+                  containerWidth: cw,
+                  containerHeight: ch,
+                  gap: 0,
+                  preferBelow: true,
+                  placedRects,
+                })
+              : { left: pxBox.left, top: pxBox.top + pxBox.height }
 
           const rawLandmarks = Array.isArray(f.landmarks_norm)
             ? f.landmarks_norm
@@ -174,26 +250,53 @@ export function FaceOverlay({
             <div key={`face-${idx}-${f.local_track_id ?? ''}`}>
               <div
                 data-testid={`face-box-${kind}`}
+                data-overlay-style={overlayStyle}
                 style={{
                   left: `${pxBox.left}px`,
                   top: `${pxBox.top}px`,
                   width: `${pxBox.width}px`,
                   height: `${pxBox.height}px`,
                 }}
-                className={`absolute rounded-sm ${boxClass}`}
+                className={`absolute ${boxClass}`}
               />
-              {tag.visible && tag.text && (
+              {showLabelHere ? (
                 <div
                   data-testid={`face-label-${kind}`}
+                  title={tag.fullText || tag.text}
                   style={{
                     left: `${labelPos.left}px`,
                     top: `${labelPos.top}px`,
+                    minWidth: '80px',
                     maxWidth: `${Math.max(120, cw - 8)}px`,
+                    fontSize: `${scaleMetrics.fontSizePx}px`,
+                    lineHeight: `${Math.max(18, scaleMetrics.barHeightPx - 4)}px`,
                   }}
-                  className={`absolute truncate rounded px-1.5 py-0.5 text-[10px] font-medium shadow-sm ${pillClass}`}
+                  className={`pointer-events-auto absolute inline-flex items-center gap-1.5 truncate px-2 py-0.5 font-sans shadow-sm ${barClass}`}
                 >
-                  {tag.text}
+                  {showConfirmedRefPhoto && (
+                    <PersonRefThumb
+                      personId={f.person_id}
+                      canView={canViewBiometric}
+                      sizePx={refThumbSizePx}
+                      alt={f.label ? `Reference: ${f.label}` : 'Enrolled reference photograph'}
+                    />
+                  )}
+                  <span className="truncate">{tag.text}</span>
                 </div>
+              ) : (
+                showConfirmedRefPhoto && (
+                  <div
+                    style={{ left: `${labelPos.left}px`, top: `${labelPos.top}px` }}
+                    className="pointer-events-none absolute shadow-sm"
+                  >
+                    <PersonRefThumb
+                      personId={f.person_id}
+                      canView={canViewBiometric}
+                      sizePx={refThumbSizePx}
+                      alt={f.label ? `Reference: ${f.label}` : 'Enrolled reference photograph'}
+                    />
+                  </div>
+                )
               )}
               {landmarksPx.map((pt, lIdx) => (
                 <div
@@ -207,10 +310,10 @@ export function FaceOverlay({
         })}
       </div>
 
-      {showDisclaimer && anyNameVisible && (
+      {effShowDisclaimer && (
         <div
           data-testid="live-names-disclaimer"
-          className="mt-1.5 rounded-md border border-amber-300/80 bg-amber-50/90 px-2.5 py-1 text-[11px] font-medium text-amber-950"
+          className="mt-1 px-1 text-[10px] text-slate-500"
         >
           {LIVE_NAMES_DISCLAIMER}
         </div>

@@ -69,6 +69,7 @@ describe('faceOverlayGeometry', () => {
       containerWidth: 400,
       containerHeight: 300,
     })
+    // Default placement places green box label directly below the face bottom edge
     expect(topEdge.placement).toBe('below')
     expect(topEdge.top).toBeGreaterThanOrEqual(84)
     expect(topEdge.left).toBeLessThanOrEqual(400 - 180 - 2)
@@ -82,21 +83,31 @@ describe('faceOverlayGeometry', () => {
       containerWidth: 640,
       containerHeight: 360,
     })
-    expect(normal.placement).toBe('above')
-    expect(normal.top).toBe(74)
+    expect(normal.placement).toBe('below')
+    expect(normal.top).toBe(164)
   })
 
-  it('formats machine-match pills honestly without percent signs and respects overlay toggles', () => {
-    const candWithName = formatMachineMatchTag({
+  it('formats machine-match pills cleanly without percent signs and respects overlay toggles', () => {
+    const candWithNameAndScore = formatMachineMatchTag({
       kind: 'candidate',
       label: 'Alice',
       score: 0.6234,
       showNames: true,
       showScore: true,
     })
-    expect(candWithName.text).toBe('Alice — machine match - sim 0.62 (not a probability)')
-    expect(candWithName.text).not.toContain('%')
-    expect(candWithName.hasName).toBe(true)
+    expect(candWithNameAndScore.text).toBe('Alice (0.62)')
+    expect(candWithNameAndScore.text).not.toContain('%')
+    expect(candWithNameAndScore.hasName).toBe(true)
+
+    const candNameOnly = formatMachineMatchTag({
+      kind: 'candidate',
+      label: 'Alice',
+      score: 0.6234,
+      showNames: true,
+      showScore: false,
+    })
+    expect(candNameOnly.text).toBe('Alice')
+    expect(candNameOnly.hasName).toBe(true)
 
     const candNoName = formatMachineMatchTag({
       kind: 'candidate',
@@ -105,12 +116,25 @@ describe('faceOverlayGeometry', () => {
       showNames: false,
       showScore: true,
     })
-    expect(candNoName.text).toBe('machine match - sim 0.62 (not a probability)')
+    expect(candNoName.text).toBe('Match (0.62)')
     expect(candNoName.text).not.toContain('Alice')
     expect(candNoName.hasName).toBe(false)
 
+    const uncertainNamed = formatMachineMatchTag({
+      kind: 'uncertain',
+      label: 'Alice',
+      score: 0.57,
+      showNames: true,
+      uncertainShowsName: true,
+      showScore: false,
+    })
+    expect(uncertainNamed.text).toBe('Alice?')
+    expect(uncertainNamed.visible).toBe(true)
+    expect(uncertainNamed.hasName).toBe(true)
+
     expect(formatMachineMatchTag({ kind: 'no_match', showNoMatchLabel: true }).text).toBe('No match')
     expect(formatMachineMatchTag({ kind: 'no_match', showNoMatchLabel: false }).visible).toBe(false)
-    expect(formatMachineMatchTag({ kind: 'low_quality' }).text).toBe('low quality')
+    expect(formatMachineMatchTag({ kind: 'low_quality' }).visible).toBe(false)
+    expect(formatMachineMatchTag({ kind: 'low_quality', showNoMatchLabel: true }).text).toBe('low quality')
   })
 })

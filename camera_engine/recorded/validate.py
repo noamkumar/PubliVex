@@ -1,11 +1,31 @@
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import json
 import subprocess
 import time
 from pathlib import Path
 
 from camera_engine.common import ProbeResult, find_executable, parse_fps, sanitize_error_text
+
+
+def _parse_iso_creation_time(raw_value: object) -> str | None:
+    if not isinstance(raw_value, str):
+        return None
+    raw = raw_value.strip()
+    if not raw:
+        return None
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None or dt.utcoffset() is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    else:
+        dt = dt.astimezone(timezone.utc)
+    if dt < datetime(1990, 1, 1, tzinfo=timezone.utc):
+        return None
+    return dt.isoformat().replace("+00:00", "Z")
 
 
 def validate_recorded_video(file_path: str | Path, timeout_seconds: int = 10) -> ProbeResult:
@@ -36,7 +56,7 @@ def validate_recorded_video(file_path: str | Path, timeout_seconds: int = 10) ->
         "-select_streams",
         "v:0",
         "-show_entries",
-        "stream=codec_name,width,height,r_frame_rate,avg_frame_rate,duration:format=duration",
+        "stream=codec_name,width,height,r_frame_rate,avg_frame_rate,duration:stream_tags=creation_time:format=duration:format_tags=creation_time",
         "-of",
         "json",
         str(path),
@@ -104,6 +124,12 @@ def validate_recorded_video(file_path: str | Path, timeout_seconds: int = 10) ->
             details=None,
         )
 
+    fmt_tags = (payload.get("format") or {}).get("tags") or {}
+    stream_tags = stream.get("tags") or {}
+    suggested_start = _parse_iso_creation_time(fmt_tags.get("creation_time")) or _parse_iso_creation_time(
+        stream_tags.get("creation_time")
+    )
+
     return ProbeResult(
         status="online",
         message="Recorded video file verified",
@@ -113,6 +139,7 @@ def validate_recorded_video(file_path: str | Path, timeout_seconds: int = 10) ->
             "width": int(width),
             "height": int(height),
             "fps": fps,
+            "suggested_recording_started_at": suggested_start,
         },
         duration_seconds=round(duration_seconds, 2),
     )

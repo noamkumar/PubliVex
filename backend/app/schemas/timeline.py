@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -44,10 +44,12 @@ class TimelineDetectionItemOut(BaseModel):
     camera_id: int
     camera_code_snapshot: str
     camera_name_snapshot: str
+    camera_deleted: bool = False
     facility_snapshot: str
     location_path_snapshot: str
     source_mode: str | None = None
     source_type: str | None = None
+    source_label: str = "Unknown source"
     processing_session_id: str
     event_time: str | None = None
     first_seen_at: str | None = None
@@ -76,6 +78,8 @@ class TimelineDetectionItemOut(BaseModel):
     local_track_id: int | None = None
     local_track_scope_note: str | None = None
     sighting_count: int
+    evidence_replacements: int = 0
+    bbox_json: dict[str, Any] = Field(default_factory=dict)
     review_status: str
     has_evidence: bool = False
     is_first_sighting: bool = False
@@ -89,10 +93,12 @@ class TimelineVisitOut(BaseModel):
     camera_id: int
     camera_code: str
     camera_name: str
+    camera_deleted: bool = False
     facility_name: str
     location_path: str
     source_type: str | None = None
     source_mode: str | None = None
+    source_label: str = "Unknown source"
     first_seen_at: str
     last_seen_at: str
     raw_first_seen_at: str
@@ -154,10 +160,12 @@ class TimelineCameraRecordOut(BaseModel):
     camera_id: int
     camera_code: str
     camera_name: str
+    camera_deleted: bool = False
     facility_name: str
     location_path: str
     source_type: str | None = None
     source_mode: str | None = None
+    source_label: str = "Unknown source"
     clock_offset_seconds: int = 0
     clock_note: str | None = None
     event_count: int = 0
@@ -188,7 +196,7 @@ class PersonTimelineResponse(BaseModel):
     first_sighting: TimelineDetectionItemOut | None = None
     last_confirmed_sighting: TimelineDetectionItemOut | None = None
     last_machine_matched_event: TimelineDetectionItemOut | None = None
-    review_policy: Literal["required", "optional"] = "required"
+    review_policy: Literal["off", "required", "optional"] = "required"
     last_confirmed_caption: str | None = None
     visits: list[TimelineVisitOut] = Field(default_factory=list)
     gaps: list[TimelineGapOut] = Field(default_factory=list)
@@ -202,6 +210,7 @@ class TimelineCameraSummaryItemOut(BaseModel):
     camera_name: str
     source_type: str
     source_mode: str
+    source_label: str = "Unknown source"
     status: str
     location_path: str
     facility_name: str

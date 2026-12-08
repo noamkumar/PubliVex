@@ -12,7 +12,12 @@ class MatchingSettingsOut(BaseModel):
     probe_min_det_score: float
     probe_min_face_px: int
     dedup_window_seconds: float
-    review_policy: Literal["required", "optional"] = "optional"
+    match_profile: str = "cctv_relaxed"
+    det_size: int = 960
+    max_frame_side: int = 1920
+    available_profiles: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    profile_warning: str = "PROVISIONAL: lower sensitivity finds more faces and produces more wrong names."
+    review_policy: Literal["off", "required", "optional"] = "off"
     settings_version: int = 1
     updated_by: str | None = None
     updated_at: str | None = None
@@ -20,30 +25,39 @@ class MatchingSettingsOut(BaseModel):
 
 
 class MatchingSettingsUpdate(BaseModel):
+    match_profile: Literal["strict", "balanced", "cctv_relaxed"] | None = None
     match_threshold: float | None = Field(default=None, ge=0.20, le=0.95)
     ambiguity_margin: float | None = Field(default=None, ge=0.0, le=0.30)
     uncertain_margin: float | None = Field(default=None, ge=0.0, le=0.30)
     probe_min_det_score: float | None = Field(default=None, ge=0.30, le=0.95)
     probe_min_face_px: int | None = Field(default=None, ge=20, le=300)
+    det_size: int | None = Field(default=None, ge=320, le=1280)
+    max_frame_side: int | None = Field(default=None, ge=640, le=1920)
     dedup_window_seconds: float | None = Field(default=None, ge=0.0, le=600.0)
-    review_policy: Literal["required", "optional"] | None = None
+    review_policy: Literal["off", "required", "optional"] | None = None
 
 
 class ReviewPolicyOut(BaseModel):
-    review_policy: Literal["required", "optional"]
+    review_policy: Literal["off", "required", "optional"]
     deployment_mode: Literal["demo", "operational"]
     locked: bool = False
 
 
 class ReviewPolicyUpdate(BaseModel):
-    review_policy: Literal["required", "optional"]
+    review_policy: Literal["off", "required", "optional"]
 
 
 class LiveOverlaySettingsOut(BaseModel):
     show_names: bool
+    uncertain_shows_name: bool = True
     show_score: bool
     show_no_match_label: bool
     show_landmarks: bool
+    overlay_style: Literal["reference", "green"] = "reference"
+    name_bar_size: Literal["compact", "standard", "large"] = "standard"
+    show_unregistered_boxes: bool = False
+    show_case_type_tag: bool = False
+    snapshot_draw_box: bool = False
     deployment_mode: Literal["demo", "operational"] = "demo"
     updated_by: str | None = None
     updated_at: str | None = None
@@ -52,9 +66,15 @@ class LiveOverlaySettingsOut(BaseModel):
 
 class LiveOverlaySettingsUpdate(BaseModel):
     show_names: bool | None = None
+    uncertain_shows_name: bool | None = None
     show_score: bool | None = None
     show_no_match_label: bool | None = None
     show_landmarks: bool | None = None
+    overlay_style: Literal["reference", "green"] | None = None
+    name_bar_size: Literal["compact", "standard", "large"] | None = None
+    show_unregistered_boxes: bool | None = None
+    show_case_type_tag: bool | None = None
+    snapshot_draw_box: bool | None = None
 
 
 class MatchingCalibrationOut(BaseModel):
@@ -92,6 +112,22 @@ class ScoreContextOut(BaseModel):
     note: str = "not calibrated"
 
 
+class DetectionVideoMetaOut(BaseModel):
+    ref: str | None = None
+    media_id: int | None = None
+    title: str | None = None
+    original_filename: str | None = None
+    available: bool = False
+
+
+class DetectionSourceOut(BaseModel):
+    type: str | None = None
+    label: str = "Unknown source"
+    source_type: str | None = None
+    source_mode: str | None = None
+    video: DetectionVideoMetaOut | None = None
+
+
 class DetectionListItemOut(BaseModel):
     id: int
     detection_ref: str = ""
@@ -103,15 +139,21 @@ class DetectionListItemOut(BaseModel):
     location_id: int | None = None
     camera_code_snapshot: str
     camera_name_snapshot: str
+    camera_deleted: bool = False
     facility_snapshot: str
     location_path_snapshot: str
     processing_session_id: str
+    source_type: str | None = None
+    source_mode: str | None = None
+    source_label: str = "Unknown source"
+    source: DetectionSourceOut | None = None
     event_time: str | None = None
     first_seen_at: str | None = None
     last_seen_at: str | None = None
     video_pts_ms_first: float | None = None
     video_pts_ms_last: float | None = None
     timestamp_source: str
+    time_meta_json: dict[str, Any] | None = None
     ingested_at: str
     similarity_score: float
     threshold_used: float

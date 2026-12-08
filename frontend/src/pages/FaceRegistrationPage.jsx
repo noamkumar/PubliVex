@@ -33,8 +33,9 @@ function getCheckIcon(status) {
 }
 
 export function FaceRegistrationPage() {
-  const { hasPermission } = useAuth()
+  const { hasPermission, reviewPolicy } = useAuth()
   const canEnroll = typeof hasPermission === 'function' ? hasPermission('enroll') : true
+  const reviewOff = reviewPolicy === 'off'
   const { addToast } = useToast()
 
   const [form, setForm] = useState(INITIAL_FORM)
@@ -181,7 +182,10 @@ export function FaceRegistrationPage() {
           <p className="text-sky-900">
             Selected photos stay strictly in browser memory (object URLs, never written to localStorage/sessionStorage)
             until submitted. On enrollment, reference images and facial embeddings are sensitive biometric data stored
-            encrypted at rest; similarity scores are candidate signals only and require human review.
+            encrypted at rest;{' '}
+            {reviewOff
+              ? 'similarity scores are machine match signals only.'
+              : 'similarity scores are candidate signals only and require human review.'}
           </p>
         </div>
       </div>
@@ -346,7 +350,9 @@ export function FaceRegistrationPage() {
                   onChange={(e) => setWarningsAcknowledged(e.target.checked)}
                   className="mt-0.5 h-4 w-4 rounded border-amber-400 text-amber-600 focus:ring-amber-500"
                 />
-                <span className="font-medium">I reviewed the warnings ({analysis.warnings.length})</span>
+                <span className="font-medium">
+                  {reviewOff ? 'I acknowledged the warnings' : 'I reviewed the warnings'} ({analysis.warnings.length})
+                </span>
               </label>
             )}
           </div>

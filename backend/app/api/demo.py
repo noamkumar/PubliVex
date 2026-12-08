@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, Body, Depends, File, Form, Request, UploadFile
+from fastapi import APIRouter, Body, Depends, Request
 from sqlalchemy.orm import Session
 
 from app.auth.access import CameraScope, get_camera_scope, require_permission
@@ -9,9 +9,7 @@ from app.config import Settings, get_settings
 from app.database.session import get_db
 from app.models.user import User
 from app.schemas.demo import (
-    DemoClearVideoResponse,
     DemoQuickPhoneOut,
-    DemoQuickVideoOut,
     DemoStatusOut,
 )
 from app.services import demo_service
@@ -32,44 +30,8 @@ def get_demo_status_endpoint(
     return demo_service.get_demo_status(
         db,
         request_base_url=str(request.base_url),
-        actor=current_user,
-        scope=scope,
-        settings=settings,
-        runtime=runtime,
-    )
-
-
-@router.post("/quick-video", response_model=DemoQuickVideoOut)
-async def post_demo_quick_video(
-    file: UploadFile = File(...),
-    sample_fps: float | None = Form(default=None),
-    current_user: User = Depends(require_permission("processing_control")),
-    scope: CameraScope = Depends(get_camera_scope),
-    db: Session = Depends(get_db),
-    settings: Settings = Depends(get_settings),
-    runtime: MobileRuntime = Depends(get_mobile_runtime),
-) -> DemoQuickVideoOut:
-    return await demo_service.quick_video_setup_and_start(
-        db,
-        file=file,
-        sample_fps=sample_fps,
-        actor=current_user,
-        scope=scope,
-        settings=settings,
-        runtime=runtime,
-    )
-
-
-@router.delete("/quick-video", response_model=DemoClearVideoResponse)
-async def delete_demo_quick_video(
-    current_user: User = Depends(require_permission("processing_control")),
-    scope: CameraScope = Depends(get_camera_scope),
-    db: Session = Depends(get_db),
-    settings: Settings = Depends(get_settings),
-    runtime: MobileRuntime = Depends(get_mobile_runtime),
-) -> DemoClearVideoResponse:
-    return await demo_service.clear_quick_video(
-        db,
+        forwarded_host=request.headers.get("x-forwarded-host"),
+        forwarded_proto=request.headers.get("x-forwarded-proto"),
         actor=current_user,
         scope=scope,
         settings=settings,
@@ -91,6 +53,8 @@ async def post_demo_quick_phone(
         db,
         sample_fps=sample_fps,
         request_base_url=str(request.base_url),
+        forwarded_host=request.headers.get("x-forwarded-host"),
+        forwarded_proto=request.headers.get("x-forwarded-proto"),
         actor=current_user,
         scope=scope,
         settings=settings,

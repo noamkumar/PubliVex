@@ -32,6 +32,7 @@ class Alert(Base):
         Index("ix_alerts_dedup_status", "dedup_key", "status"),
         Index("ix_alerts_status_created", "status", "created_at"),
         Index("ix_alerts_cam_type_status", "camera_id", "alert_type", "status"),
+        Index("ix_alerts_created_id", "created_at", "id"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
@@ -73,10 +74,14 @@ class Alert(Base):
 
 
 class ErasureRecord(Base):
-    """Non-PII tombstone proving complete biometric + media + SQLite erasure."""
+    """Non-PII tombstone proving complete biometric/camera + media + SQLite erasure."""
 
     __tablename__ = "erasure_records"
     __table_args__ = (
+        CheckConstraint(
+            "entity_type IN ('person', 'camera')",
+            name="ck_erasure_records_entity_type",
+        ),
         CheckConstraint(
             "reason_category IN ('request', 'error_entry', 'court_order', 'test_data', 'retention_policy', 'other')",
             name="ck_erasure_records_reason_category",
@@ -87,7 +92,11 @@ class ErasureRecord(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     erasure_ref: Mapped[str] = mapped_column(String(36), unique=True, nullable=False, index=True)
-    erased_person_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    entity_type: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="person", server_default="person"
+    )
+    erased_person_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    erased_camera_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     erased_by: Mapped[int] = mapped_column(
         ForeignKey("users.id", ondelete="RESTRICT"), nullable=False, index=True
     )
@@ -96,9 +105,12 @@ class ErasureRecord(Base):
     embeddings_deleted: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     media_marked: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     detections_deleted: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    samples_deleted: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     reviews_deleted: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     tracks_deleted: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     alerts_deleted: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    sessions_deleted: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    videos_marked: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     db_verified_clean: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     raw_bytes_verified_clean: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     created_at: Mapped[datetime] = mapped_column(UTCTimestamp(), nullable=False, default=utc_now)

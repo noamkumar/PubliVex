@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+from types import SimpleNamespace
+from typing import Literal
 
-from fastapi import APIRouter, Depends, File, Form, Query, Response, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, Query, Request, Response, UploadFile, status
 from pydantic import ValidationError
+from sqlalchemy.orm import Session
 
 from ai_engine.worker import FaceEngineError
 from app.auth.access import require_permission
@@ -17,7 +20,10 @@ from app.schemas.biometric import (
     FaceAnalysisResponse,
     PersonCreateRequest,
     PersonDeactivateRequest,
+    PersonDeletePreviewOut,
+    PersonDeleteResponse,
     PersonDetailOut,
+    PersonEmbeddingOut,
     PersonListResponse,
     PersonRegisterResponse,
     PersonUpdateRequest,
@@ -153,6 +159,7 @@ async def enroll_existing_person(
     acknowledge_warnings: bool = Form(default=False),
     replace: bool = Form(default=False),
     replace_reason: str | None = Form(default=None),
+    add_photo: bool = Form(default=False),
     current_user: User = Depends(require_permission("enroll")),
     runtime: MobileRuntime = Depends(get_mobile_runtime),
 ) -> PersonRegisterResponse:
@@ -172,12 +179,121 @@ async def enroll_existing_person(
                 target_person_id=person_id,
                 replace=replace,
                 replace_reason=replace_reason,
+                add_photo=add_photo,
             )
 
     detail, analysis = await asyncio.to_thread(_run)
-    if runtime.gallery_cache is not None:
+    if hasattr(runtime, "handle_person_biometric_updated"):
+        await runtime.handle_person_biometric_updated(person_id=person_id, mode="enrolled")
+    elif runtime.gallery_cache is not None:
         runtime.gallery_cache.invalidate()
     return PersonRegisterResponse(person=detail, analysis=FaceAnalysisResponse(**analysis))
+
+
+@router.get("/api/persons/{person_id}/embeddings", response_model=list[PersonEmbeddingOut])
+async def list_person_embeddings(
+    person_id: int,
+    _current_user: User = Depends(require_permission("biometric_view")),
+    runtime: MobileRuntime = Depends(get_mobile_runtime),
+) -> list[PersonEmbeddingOut]:
+    def _run() -> list[PersonEmbeddingOut]:
+        with runtime.session_factory() as db:
+            return person_service.list_person_embeddings_sync(db, person_id=person_id)
+
+    return await asyncio.to_thread(_run)
+
+
+@router.post("/api/persons/{person_id}/embeddings", response_model=PersonRegisterResponse, status_code=status.HTTP_201_CREATED)
+async def add_person_reference_photo(
+    person_id: int,
+    photo: UploadFile = File(...),
+    authorization_confirmed: bool = Form(default=False),
+    acknowledge_warnings: bool = Form(default=False),
+    current_user: User = Depends(require_permission("enroll")),
+    runtime: MobileRuntime = Depends(get_mobile_runtime),
+) -> PersonRegisterResponse:
+    processed = await intake_uploaded_face_image(photo, runtime.settings)
+
+    def _run() -> tuple[PersonDetailOut, dict]:
+        with runtime.session_factory() as db:
+            return person_service.register_or_enroll_sync(
+                db,
+                processed=processed,
+                actor=current_user,
+                settings=runtime.settings,
+                face_engine=runtime.face_engine,
+                rate_limiter=runtime.enroll_rate_limiter,
+                authorization_confirmed=authorization_confirmed,
+                acknowledge_warnings=acknowledge_warnings,
+                target_person_id=person_id,
+                replace=False,
+                replace_reason=None,
+                add_photo=True,
+            )
+
+    detail, analysis = await asyncio.to_thread(_run)
+    if hasattr(runtime, "handle_person_biometric_updated"):
+        await runtime.handle_person_biometric_updated(person_id=person_id, mode="enrolled")
+    elif runtime.gallery_cache is not None:
+        runtime.gallery_cache.invalidate()
+    return PersonRegisterResponse(person=detail, analysis=FaceAnalysisResponse(**analysis))
+
+
+@router.delete("/api/persons/{person_id}/embeddings/{embedding_id}", response_model=PersonDetailOut)
+async def remove_person_reference_photo(
+    person_id: int,
+    embedding_id: int,
+    reason: str | None = Query(default=None, max_length=64),
+    current_user: User = Depends(require_permission("enroll")),
+    runtime: MobileRuntime = Depends(get_mobile_runtime),
+) -> PersonDetailOut:
+    def _run() -> PersonDetailOut:
+        with runtime.session_factory() as db:
+            return person_service.remove_person_embedding_sync(
+                db,
+                person_id=person_id,
+                embedding_id=embedding_id,
+                reason=reason,
+                actor=current_user,
+                settings=runtime.settings,
+                face_engine=runtime.face_engine,
+            )
+
+    detail = await asyncio.to_thread(_run)
+    if hasattr(runtime, "handle_person_biometric_removed"):
+        await runtime.handle_person_biometric_removed(person_id=person_id, mode="photo_removed")
+    elif runtime.gallery_cache is not None:
+        runtime.gallery_cache.invalidate()
+    return detail
+
+
+@router.get("/api/persons/{person_id}/embeddings/{embedding_id}/image")
+async def get_person_embedding_image(
+    person_id: int,
+    embedding_id: int,
+    current_user: User = Depends(require_permission("biometric_view")),
+    runtime: MobileRuntime = Depends(get_mobile_runtime),
+) -> Response:
+    def _run() -> bytes:
+        with runtime.session_factory() as db:
+            return person_service.get_decrypted_reference_image_sync(
+                db,
+                person_id=person_id,
+                embedding_id=embedding_id,
+                actor=current_user,
+                settings=runtime.settings,
+                audit_view=True,
+            )
+
+    jpeg_bytes = await asyncio.to_thread(_run)
+    return Response(
+        content=jpeg_bytes,
+        media_type="image/jpeg",
+        headers={
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
 
 
 @router.get("/api/persons", response_model=PersonListResponse)
@@ -268,7 +384,9 @@ async def deactivate_person(
             )
 
     detail = await asyncio.to_thread(_run)
-    if runtime.gallery_cache is not None:
+    if hasattr(runtime, "handle_person_biometric_removed"):
+        await runtime.handle_person_biometric_removed(person_id=person_id, mode="deactivated")
+    elif runtime.gallery_cache is not None:
         runtime.gallery_cache.invalidate()
     return detail
 
@@ -292,64 +410,99 @@ async def reactivate_person(
             )
 
     detail = await asyncio.to_thread(_run)
-    if runtime.gallery_cache is not None:
+    if hasattr(runtime, "handle_person_biometric_updated"):
+        await runtime.handle_person_biometric_updated(person_id=person_id, mode="reactivated")
+    elif runtime.gallery_cache is not None:
         runtime.gallery_cache.invalidate()
     return detail
 
 
 @router.get("/api/persons/{person_id}/reference-image")
 async def get_person_reference_image(
+    request: Request,
     person_id: int,
+    embedding_id: int | None = Query(default=None),
     current_user: User = Depends(require_permission("biometric_view")),
+    db: Session = Depends(get_db),
     runtime: MobileRuntime = Depends(get_mobile_runtime),
 ) -> Response:
-    def _run() -> bytes:
-        with runtime.session_factory() as db:
-            return person_service.get_decrypted_reference_image_sync(
-                db,
+    from app.services.thumb_cache import etag_matches  # noqa: PLC0415
+
+    if_none_match = request.headers.get("if-none-match")
+    actor_ref = SimpleNamespace(
+        id=int(current_user.id),
+        username=str(current_user.username),
+        role=str(current_user.role),
+    )
+    if db.in_transaction():
+        db.rollback()
+    db.close()
+
+    def _run() -> tuple[bytes, str]:
+        with runtime.session_factory() as thread_db:
+            return person_service.get_cached_reference_image_sync(
+                thread_db,
                 person_id=person_id,
-                actor=current_user,
+                embedding_id=embedding_id,
+                actor=actor_ref,
                 settings=runtime.settings,
                 audit_view=True,
+                max_px=None,
             )
 
-    jpeg_bytes = await asyncio.to_thread(_run)
-    return Response(
-        content=jpeg_bytes,
-        media_type="image/jpeg",
-        headers={
-            "Cache-Control": "no-store",
-            "X-Content-Type-Options": "nosniff",
-        },
-    )
+    jpeg_bytes, etag = await asyncio.to_thread(_run)
+    hdrs = {
+        "Cache-Control": "no-store",
+        "ETag": etag,
+        "X-Content-Type-Options": "nosniff",
+    }
+    if etag_matches(if_none_match, etag):
+        return Response(status_code=304, headers=hdrs)
+    return Response(content=jpeg_bytes, media_type="image/jpeg", headers=hdrs)
 
 
 @router.get("/api/persons/{person_id}/thumbnail")
 async def get_person_thumbnail(
+    request: Request,
     person_id: int,
+    embedding_id: int | None = Query(default=None),
     current_user: User = Depends(require_permission("biometric_view")),
+    db: Session = Depends(get_db),
     runtime: MobileRuntime = Depends(get_mobile_runtime),
 ) -> Response:
-    def _run() -> bytes:
-        with runtime.session_factory() as db:
-            jpeg_bytes = person_service.get_decrypted_reference_image_sync(
-                db,
+    from app.services.thumb_cache import etag_matches  # noqa: PLC0415
+
+    if_none_match = request.headers.get("if-none-match")
+    actor_ref = SimpleNamespace(
+        id=int(current_user.id),
+        username=str(current_user.username),
+        role=str(current_user.role),
+    )
+    if db.in_transaction():
+        db.rollback()
+    db.close()
+
+    def _run() -> tuple[bytes, str]:
+        with runtime.session_factory() as thread_db:
+            return person_service.get_cached_reference_image_sync(
+                thread_db,
                 person_id=person_id,
-                actor=current_user,
+                embedding_id=embedding_id,
+                actor=actor_ref,
                 settings=runtime.settings,
                 audit_view=False,
+                max_px=128,
             )
-        return person_service.make_thumbnail_jpeg(jpeg_bytes, max_px=128)
 
-    thumb_bytes = await asyncio.to_thread(_run)
-    return Response(
-        content=thumb_bytes,
-        media_type="image/jpeg",
-        headers={
-            "Cache-Control": "no-store",
-            "X-Content-Type-Options": "nosniff",
-        },
-    )
+    thumb_bytes, etag = await asyncio.to_thread(_run)
+    hdrs = {
+        "Cache-Control": "no-store",
+        "ETag": etag,
+        "X-Content-Type-Options": "nosniff",
+    }
+    if etag_matches(if_none_match, etag):
+        return Response(status_code=304, headers=hdrs)
+    return Response(content=thumb_bytes, media_type="image/jpeg", headers=hdrs)
 
 
 @router.post("/api/face-engine/warmup", response_model=EngineHealthOut)
@@ -421,7 +574,7 @@ def erase_person_data(
     runtime: MobileRuntime = Depends(get_mobile_runtime),
 ) -> dict:
     store = runtime.media_store or build_media_store(runtime.settings)
-    return erase_person_sync(
+    result = erase_person_sync(
         db,
         person_id=person_id,
         confirm_case_ref=payload.confirm_case_ref,
@@ -432,3 +585,87 @@ def erase_person_data(
         store=store,
         gallery_cache=runtime.gallery_cache,
     )
+    if hasattr(runtime, "handle_person_biometric_removed_sync"):
+        runtime.handle_person_biometric_removed_sync(person_id=person_id, mode="all")
+    return result
+
+
+@router.get("/api/persons/{person_id}/delete-preview", response_model=PersonDeletePreviewOut)
+def preview_person_delete(
+    person_id: int,
+    current_user: User = Depends(require_permission("enroll")),
+    db: Session = Depends(get_db),
+    runtime: MobileRuntime = Depends(get_mobile_runtime),
+) -> PersonDeletePreviewOut:
+    if runtime.settings.is_operational and current_user.role != "admin":
+        raise AppError(403, "FORBIDDEN", "Administrator privileges are required in operational mode.")
+
+    preview = get_person_erasure_preview_sync(db, person_id)
+    return PersonDeletePreviewOut(
+        person_id=int(preview["person_id"]),
+        case_ref=str(preview["case_ref"]),
+        display_name=str(preview["display_name"]),
+        embeddings_count=int(preview["embeddings_count"]),
+        media_count=int(preview["media_count"]),
+        detections_count=int(preview["detections_count"]),
+        samples_count=int(preview.get("samples_count") or 0),
+        reviews_count=int(preview["reviews_count"]),
+        track_links_count=int(preview["track_links_count"]),
+        can_delete_all=True,
+        can_remove_recognition=True,
+    )
+
+
+@router.delete("/api/persons/{person_id}", response_model=PersonDeleteResponse)
+def delete_person_demo(
+    person_id: int,
+    mode: Literal["all", "recognition_only"] = Query(default="all"),
+    current_user: User = Depends(require_permission("enroll")),
+    db: Session = Depends(get_db),
+    runtime: MobileRuntime = Depends(get_mobile_runtime),
+) -> PersonDeleteResponse:
+    if runtime.settings.is_operational:
+        raise AppError(
+            403,
+            "OPERATIONAL_ERASURE_REQUIRED",
+            "Operational mode requires administrator confirmation on /erase instead of quick delete.",
+        )
+
+    store = runtime.media_store or build_media_store(runtime.settings)
+    if mode == "recognition_only":
+        response = person_service.remove_person_recognition_sync(
+            db,
+            person_id=person_id,
+            actor=current_user,
+            settings=runtime.settings,
+            face_engine=runtime.face_engine,
+        )
+    else:
+        erased = erase_person_sync(
+            db,
+            person_id=person_id,
+            confirm_case_ref="",
+            reason_category="test_data",
+            reason="Authorized demo mode profile removal.",
+            actor=current_user,
+            settings=runtime.settings,
+            store=store,
+            gallery_cache=runtime.gallery_cache,
+            demo_mode_bypass=True,
+        )
+        response = PersonDeleteResponse(
+            person_id=int(person_id),
+            mode="all",
+            person_deleted=True,
+            erasure_ref=str(erased.get("erasure_ref") or ""),
+            embeddings_deleted=int(erased.get("embeddings_deleted") or 0),
+            media_purged=int(erased.get("media_files_purged") or 0),
+            detections_deleted=int(erased.get("detections_deleted") or 0),
+            samples_deleted=int(erased.get("samples_deleted") or 0),
+            enrollment_status=None,
+            audit_action="person_erasure",
+        )
+
+    if hasattr(runtime, "handle_person_biometric_removed_sync"):
+        runtime.handle_person_biometric_removed_sync(person_id=person_id, mode=mode)
+    return response

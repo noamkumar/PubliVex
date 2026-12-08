@@ -7,6 +7,7 @@ from datetime import datetime
 import time
 from typing import Any, Awaitable, Callable
 
+from camera_engine.daemon_executor import OwnedDaemonExecutor
 from camera_engine.frame_bus import BackpressurePolicy, FrameConsumer
 from camera_engine.frame_packet import FramePacket
 from camera_engine.frame_processor import encode_bgr_to_jpeg
@@ -143,13 +144,27 @@ class PreviewConsumer(FrameConsumer):
         self._has_subscribers = has_subscribers
         self._on_preview_frame = on_preview_frame
         self._jpeg_quality = jpeg_quality
+        self._executor: OwnedDaemonExecutor | None = None
         self.encoded_count: int = 0
+
+    def _ensure_executor(self) -> OwnedDaemonExecutor:
+        if self._executor is None or self._executor.is_shutdown:
+            self._executor = OwnedDaemonExecutor(
+                max_workers=1,
+                thread_name_prefix="publivex-preview-jpeg",
+            )
+        return self._executor
+
+    def close(self) -> None:
+        if self._executor is not None:
+            self._executor.shutdown(wait=False, cancel_futures=True)
+            self._executor = None
 
     async def on_frame(self, packet: FramePacket) -> None:
         if not self._has_subscribers(packet.camera_id):
             return
 
-        jpeg_bytes = await asyncio.to_thread(
+        jpeg_bytes = await self._ensure_executor().run(
             encode_bgr_to_jpeg,
             packet.frame_bgr,
             quality=self._jpeg_quality,

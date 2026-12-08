@@ -271,6 +271,14 @@ def test_mobile_authorization_assignment_stream_active_and_release(app_ctx, capl
         assert ticket not in serialized_audits
 
 
+def _recv_camera_status_event(ws: Any, expected_event: str, *, max_messages: int = 12) -> dict[str, Any]:
+    for _ in range(max_messages):
+        msg = ws.receive_json()
+        if msg.get("type") == "camera_status" and msg.get("event") == expected_event:
+            return msg
+    raise AssertionError(f"Expected camera_status event={expected_event!r}, timed out after {max_messages} messages")
+
+
 def test_ws_origin_rejection_status_stream_disable_revoke_and_session_guard(app_ctx) -> None:
     _patch_fake_gateway_pcs(app_ctx)
     client: TestClient = app_ctx["client"]
@@ -315,7 +323,7 @@ def test_ws_origin_rejection_status_stream_disable_revoke_and_session_guard(app_
         dis = client.post(f"/api/cameras/{cam_id}/disable", headers=admin_hdr)
         assert dis.status_code == 200
         assert dis.json()["status"] == "disabled"
-        msg_dis = ws.receive_json()
+        msg_dis = _recv_camera_status_event(ws, "session_ended")
         assert msg_dis["event"] == "session_ended"
         assert msg_dis["reason"] == "camera_disabled"
 

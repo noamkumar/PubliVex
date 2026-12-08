@@ -31,7 +31,6 @@ from app.models.biometric import Person
 from app.models.camera import Camera, MediaObject
 from app.models.detection import Detection
 from app.models.facility import Facility, Location
-from app.models.floor_plan import CameraPlacement, FloorPlan
 from app.models.processing import ProcessingSession
 from app.models.retention import Alert
 from app.models.user import User

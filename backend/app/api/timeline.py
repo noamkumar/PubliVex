@@ -13,7 +13,7 @@ from app.schemas.timeline import (
     TimelineCamerasResponse,
     TimelinePersonListResponse,
 )
-from app.services import analytics_service, timeline_service
+from app.services import timeline_service
 from app.services.runtime import MobileRuntime, get_mobile_runtime
 
 router = APIRouter(tags=["timeline"])
@@ -38,6 +38,7 @@ async def list_timeline_persons(
                 status_filter=status,
                 with_events_only=with_events_only,
                 scope=scope,
+                settings=runtime.settings,
             )
 
     return await asyncio.to_thread(_run)
@@ -66,36 +67,6 @@ async def get_person_timeline(
                 from_ts=from_ts,
                 to_ts=to_ts,
                 camera_id=camera_id,
-            )
-
-    return await asyncio.to_thread(_run)
-
-
-@router.get("/api/persons/{person_id}/timeline/map")
-async def get_person_timeline_map(
-    person_id: int,
-    status_filter: Literal["confirmed_only", "confirmed_and_pending", "all"] = Query(
-        default="confirmed_and_pending"
-    ),
-    from_ts: str | None = Query(default=None),
-    to_ts: str | None = Query(default=None),
-    camera_id: int | None = Query(default=None, ge=1),
-    tz: str | None = Query(default=None),
-    current_user: User = Depends(get_current_user),
-    runtime: MobileRuntime = Depends(get_mobile_runtime),
-) -> dict:
-    def _run() -> dict:
-        with runtime.session_factory() as db:
-            return analytics_service.get_tracking_map_sync(
-                db,
-                person_id=person_id,
-                actor=current_user,
-                settings=runtime.settings,
-                status_filter=status_filter,
-                from_ts=from_ts,
-                to_ts=to_ts,
-                camera_id=camera_id,
-                tz_name=tz,
             )
 
     return await asyncio.to_thread(_run)

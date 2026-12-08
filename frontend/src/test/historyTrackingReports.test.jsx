@@ -310,7 +310,7 @@ describe('Detection History (Real Phase 6), Chronological Timeline Gaps, Alerts,
   })
 
   it('filters real Phase 6 detection history rows by camera, status, and score range without DEMO badge', async () => {
-    renderWithApp('/history', OPERATOR_USER)
+    renderWithApp('/history', { ...OPERATOR_USER, deployment_mode: 'operational', review_policy: 'required' })
 
     await waitFor(() => {
       expect(screen.getAllByRole('row').length).toBe(2)

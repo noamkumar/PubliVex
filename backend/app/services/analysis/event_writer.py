@@ -5,7 +5,9 @@ from dataclasses import dataclass
 from datetime import datetime
 import hashlib
 import logging
+import math
 from pathlib import Path
+import threading
 import time
 from typing import Any, Callable
 import uuid
@@ -14,14 +16,17 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session, joinedload, sessionmaker
 
 from app.config import Settings
-from app.database.backend import write_with_retry as run_with_sqlite_retry
-from app.database.base import ensure_utc, utc_now
+from app.database.backend import short_sqlite_busy_timeout, write_with_retry as run_with_sqlite_retry
+from app.database.base import ensure_utc, to_utc_iso, utc_now
 from app.models.biometric import Person
 from app.models.camera import Camera, MediaObject
-from app.models.detection import Detection, Track, TrackEvent
+from app.models.detection import Detection, DetectionSample, Track, TrackEvent
 from app.models.facility import Facility, Location
+from app.models.processing import ProcessingSession
+from app.services.background_worker import OwnedDaemonExecutor, WorkerStoppedError, stop_cooperative_worker
 from app.services.biometric_crypto import encrypt_biometric_bytes
 from app.services.facility_service import build_location_path
+from app.services.source_labels import derive_detection_source
 from app.storage import MediaStore, build_media_store
 
 logger = logging.getLogger(__name__)
@@ -56,6 +61,8 @@ class CandidateWriteTask:
     bbox_json: dict[str, Any]
     evidence_jpeg: bytes
     seen_mono: float
+    source_mode: str = "LIVE"
+    time_meta_json: dict[str, Any] | None = None
     local_track_id: int | None = None
     track_started_at: datetime | None = None
     track_last_seen_at: datetime | None = None
@@ -63,6 +70,87 @@ class CandidateWriteTask:
     track_last_pts_ms: float | None = None
     track_frame_count: int = 1
     track_event_max_seconds: float | None = None
+
+
+@dataclass(slots=True)
+class FrameSampleItem:
+    kind: str
+    bbox_norm: dict[str, Any] | list[float] | tuple[float, ...]
+    score: float | None = None
+    person_id: int | None = None
+    ambiguous: bool = False
+    uncertain: bool = False
+    detection_id: int | None = None
+
+
+@dataclass(slots=True)
+class FrameSamplesWriteTask:
+    session_id: str
+    camera_id: int
+    video_time_ms: float
+    frame_index: int
+    samples: list[FrameSampleItem]
+
+
+def _extract_bbox_coords(
+    raw_bbox: dict[str, Any] | list[float] | tuple[float, ...] | None,
+) -> tuple[float, float, float, float] | None:
+    """Parse and validate normalized bbox coordinates as (x1, y1, x2, y2) in [0.0, 1.0].
+
+    Supports {x1, y1, x2, y2}, {x, y, w, h} (detector output), and 4-element sequences.
+    Returns None for invalid types, non-finite values, out-of-range pixel values, or zero/negative area.
+    """
+    if isinstance(raw_bbox, dict):
+        if all(raw_bbox.get(k) is not None for k in ("x1", "y1", "x2", "y2")):
+            try:
+                coords = (
+                    float(raw_bbox["x1"]),
+                    float(raw_bbox["y1"]),
+                    float(raw_bbox["x2"]),
+                    float(raw_bbox["y2"]),
+                )
+            except (TypeError, ValueError):
+                return None
+        elif all(raw_bbox.get(k) is not None for k in ("x", "y", "w", "h")):
+            try:
+                x = float(raw_bbox["x"])
+                y = float(raw_bbox["y"])
+                w = float(raw_bbox["w"])
+                h = float(raw_bbox["h"])
+            except (TypeError, ValueError):
+                return None
+            if w <= 0.0 or h <= 0.0:
+                return None
+            coords = (x, y, x + w, y + h)
+        else:
+            return None
+    elif isinstance(raw_bbox, (list, tuple)) and len(raw_bbox) >= 4:
+        try:
+            coords = (
+                float(raw_bbox[0]),
+                float(raw_bbox[1]),
+                float(raw_bbox[2]),
+                float(raw_bbox[3]),
+            )
+        except (TypeError, ValueError):
+            return None
+    else:
+        return None
+
+    if not all(math.isfinite(v) for v in coords):
+        return None
+
+    # Allow tiny boundary rounding tolerance around [0, 1] while rejecting pixel-scale coordinates.
+    if min(coords) < -0.05 or max(coords) > 1.05:
+        return None
+
+    x1 = max(0.0, min(1.0, coords[0]))
+    y1 = max(0.0, min(1.0, coords[1]))
+    x2 = max(0.0, min(1.0, coords[2]))
+    y2 = max(0.0, min(1.0, coords[3]))
+    if x2 <= x1 + 1e-6 or y2 <= y1 + 1e-6:
+        return None
+    return round(x1, 6), round(y1, 6), round(x2, 6), round(y2, 6)
 
 
 @dataclass(slots=True)
@@ -78,6 +166,7 @@ class _DedupEntry:
     last_pts_ms: float | None
     last_seen_mono: float
     best_score: float
+    best_face_px: float
     evidence_replacements: int
 
 
@@ -104,30 +193,64 @@ class EventWriter:
         self._store: MediaStore = media_store or build_media_store(settings)
 
         maxsize = max(1, int(settings.EVENT_WRITE_QUEUE_MAX))
-        self._queue: asyncio.Queue[CandidateWriteTask | None] = asyncio.Queue(maxsize=maxsize)
+        self._queue: asyncio.Queue[CandidateWriteTask | FrameSamplesWriteTask | None] = asyncio.Queue(
+            maxsize=maxsize
+        )
         self._worker_task: asyncio.Task[Any] | None = None
-        self._dedup: dict[tuple[int, int], _DedupEntry] = {}
+        self._dedup: dict[tuple[Any, ...], _DedupEntry] = {}
         self._session_tracks_with_events: dict[str, set[tuple[int, int]]] = {}
+        self._session_person_detections: dict[tuple[str, int], int] = {}
+        self._evicted_persons: set[int] = set()
         self._started = False
+        self._stop_event = threading.Event()
+        self._executor: OwnedDaemonExecutor | None = None
         self.writes_completed = 0
         self.write_errors = 0
+
+    @property
+    def stop_event(self) -> threading.Event:
+        return self._stop_event
+
+    def _ensure_executor(self) -> OwnedDaemonExecutor:
+        if self._executor is None or self._executor.is_shutdown:
+            self._executor = OwnedDaemonExecutor(
+                max_workers=1,
+                thread_name_prefix="publivex-event-writer",
+            )
+        return self._executor
 
     def tracks_with_events_count(self, session_id: str) -> int:
         return len(self._session_tracks_with_events.get(session_id) or ())
 
     def clear_session_tracking_state(self, session_id: str) -> None:
         self._session_tracks_with_events.pop(session_id, None)
+        for key in list(self._session_person_detections.keys()):
+            if key[0] == session_id:
+                self._session_person_detections.pop(key, None)
+        for key in list(self._dedup.keys()):
+            if len(key) >= 3 and key[2] == session_id:
+                self._dedup.pop(key, None)
 
     def queue_depth(self) -> int:
         return self._queue.qsize()
 
     def start(self) -> None:
         if self._worker_task is None or self._worker_task.done():
+            self._stop_event.clear()
+            self._ensure_executor()
             self._started = True
-            self._worker_task = asyncio.create_task(self._run_loop())
+            self._worker_task = asyncio.create_task(self._run_loop(), name="publivex-event-writer")
 
     async def enqueue(self, task: CandidateWriteTask) -> None:
         """Enqueue write task with backpressure when full (never silently drops events)."""
+        if not self._started:
+            self.start()
+        await self._queue.put(task)
+
+    async def enqueue_samples(self, task: FrameSamplesWriteTask) -> None:
+        """Enqueue per-frame overlay sample batch after any candidate writes on that frame."""
+        if not task.samples:
+            return
         if not self._started:
             self.start()
         await self._queue.put(task)
@@ -140,26 +263,48 @@ class EventWriter:
         except asyncio.TimeoutError:
             logger.warning("Timed out waiting for EventWriter queue drain (remaining=%s)", self._queue.qsize())
 
-    async def stop(self) -> None:
+    async def stop(self, *, drain_timeout: float = 0.75) -> None:
         if not self._started:
             return
-        await self.drain(timeout=15.0)
+        await self.drain(timeout=max(0.05, float(drain_timeout)))
         self._started = False
-        if self._worker_task is not None:
-            await self._queue.put(None)
+        self._stop_event.set()
+        if self._worker_task is not None and not self._worker_task.done():
             try:
-                await asyncio.wait_for(self._worker_task, timeout=10.0)
-            except asyncio.TimeoutError:
-                self._worker_task.cancel()
-            except Exception:
+                self._queue.put_nowait(None)
+            except asyncio.QueueFull:
                 pass
-            self._worker_task = None
+        await stop_cooperative_worker(
+            stop_event=self._stop_event,
+            task=self._worker_task,
+            executor=self._executor,
+            grace_seconds=0.4,
+            cancel_timeout=0.35,
+        )
+        self._worker_task = None
+        self._executor = None
         self._dedup.clear()
+        self._session_person_detections.clear()
 
     def clear_dedup_for_camera(self, camera_id: int) -> None:
         for key in list(self._dedup.keys()):
             if key[0] == camera_id:
                 self._dedup.pop(key, None)
+
+    def evict_person(self, person_id: int) -> None:
+        """Remove dedup/track cache state for an erased or removed person."""
+        pid = int(person_id)
+        self._evicted_persons.add(pid)
+        for key in list(self._dedup.keys()):
+            if key[1] == pid:
+                self._dedup.pop(key, None)
+        for key in list(self._session_person_detections.keys()):
+            if key[1] == pid:
+                self._session_person_detections.pop(key, None)
+
+    def allow_person(self, person_id: int) -> None:
+        """Re-allow persistence for a person after re-enrollment or reactivation."""
+        self._evicted_persons.discard(int(person_id))
 
     async def _run_loop(self) -> None:
         while True:
@@ -167,7 +312,13 @@ class EventWriter:
             try:
                 if task is None:
                     break
-                summary = await asyncio.to_thread(self._write_one_sync, task)
+                if self._stop_event.is_set():
+                    break
+                executor = self._ensure_executor()
+                if isinstance(task, FrameSamplesWriteTask):
+                    await executor.run(self._write_frame_samples_sync, task)
+                    continue
+                summary = await executor.run(self._write_one_sync, task)
                 self.writes_completed += 1
                 if summary is not None and self._on_candidate_persisted is not None:
                     try:
@@ -176,6 +327,8 @@ class EventWriter:
                             await res
                     except Exception:
                         logger.exception("on_candidate_persisted hook failed")
+            except WorkerStoppedError:
+                break
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -202,8 +355,66 @@ class EventWriter:
         target_path = self._store.resolve_path("detection_evidence", stored.storage_key)
         return target_path, stored.storage_key, stored.checksum, stored.size_bytes
 
+    def _write_frame_samples_sync(self, task: FrameSamplesWriteTask) -> int:
+        def _do_insert_samples(db: Session) -> int:
+            sess_exists = db.scalar(
+                select(ProcessingSession.id).where(ProcessingSession.id == task.session_id)
+            )
+            if sess_exists is None:
+                return 0
+            now = utc_now()
+            created = 0
+            for item in task.samples:
+                coords = _extract_bbox_coords(item.bbox_norm)
+                if coords is None:
+                    logger.warning(
+                        "Skipping DetectionSample with invalid or zero-area bbox session_id=%s frame_index=%s",
+                        task.session_id,
+                        task.frame_index,
+                    )
+                    continue
+                x1, y1, x2, y2 = coords
+                det_id = item.detection_id
+                if det_id is None and item.person_id is not None:
+                    det_id = self._session_person_detections.get((task.session_id, int(item.person_id)))
+                row = DetectionSample(
+                    processing_session_id=task.session_id,
+                    camera_id=int(task.camera_id),
+                    person_id=int(item.person_id) if item.person_id is not None else None,
+                    detection_id=int(det_id) if det_id is not None else None,
+                    video_time_ms=max(0.0, float(task.video_time_ms)),
+                    frame_index=max(0, int(task.frame_index)),
+                    kind=str(item.kind),
+                    score=float(item.score) if item.score is not None else None,
+                    ambiguous=bool(item.ambiguous),
+                    uncertain=bool(item.uncertain),
+                    bbox_x1=x1,
+                    bbox_y1=y1,
+                    bbox_x2=x2,
+                    bbox_y2=y2,
+                    created_at=now,
+                )
+                db.add(row)
+                created += 1
+            db.flush()
+            return created
+
+        with self._session_factory() as db:
+            with short_sqlite_busy_timeout(db, 500):
+                return int(
+                    run_with_sqlite_retry(
+                        db,
+                        _do_insert_samples,
+                        immediate=True,
+                        stop_event=self._stop_event,
+                    )
+                    or 0
+                )
+
     def _should_fold_dedup(self, existing: _DedupEntry, task: CandidateWriteTask) -> bool:
-        """Priority: (1) same (cam, person, track) up to TRACK_EVENT_MAX_SECONDS; (2) fallback DEDUP_WINDOW_SECONDS."""
+        """Priority: (1) same (cam, person, track) up to TRACK_EVENT_MAX_SECONDS; (2) fallback DEDUP_WINDOW_SECONDS (session-scoped when RECORDED)."""
+        if task.source_mode == "RECORDED" and existing.session_id != task.session_id:
+            return False
         if (
             task.local_track_id is not None
             and existing.session_id == task.session_id
@@ -345,17 +556,16 @@ class EventWriter:
                         row = None
 
             # 2) Fallback: latest non-rejected event on same (camera_id, person_id) within DEDUP_WINDOW_SECONDS
+            #    Recorded mode NEVER merges across distinct processing sessions.
             if row is None and window_s > 0.0:
-                candidate = db.scalar(
-                    select(Detection)
-                    .where(
-                        Detection.camera_id == task.camera_id,
-                        Detection.person_id == task.person_id,
-                        Detection.review_status != "rejected",
-                    )
-                    .order_by(Detection.id.desc())
-                    .limit(1)
+                q_fallback = select(Detection).where(
+                    Detection.camera_id == task.camera_id,
+                    Detection.person_id == task.person_id,
+                    Detection.review_status != "rejected",
                 )
+                if task.source_mode == "RECORDED":
+                    q_fallback = q_fallback.where(Detection.processing_session_id == task.session_id)
+                candidate = db.scalar(q_fallback.order_by(Detection.id.desc()).limit(1))
                 if candidate is not None:
                     ref_ev = ensure_utc(candidate.last_seen_at or candidate.event_time)
                     ev_time = ensure_utc(task.event_time)
@@ -399,11 +609,19 @@ class EventWriter:
                 last_pts_ms=row.video_pts_ms_last,
                 last_seen_mono=task.seen_mono,
                 best_score=float(row.similarity_score),
+                best_face_px=float(row.face_px),
                 evidence_replacements=int(row.evidence_replacements),
             )
 
+    def _dedup_key_for(self, task: CandidateWriteTask) -> tuple[Any, ...]:
+        if task.source_mode == "RECORDED":
+            return (task.camera_id, task.person_id, task.session_id)
+        return (task.camera_id, task.person_id)
+
     def _write_one_sync(self, task: CandidateWriteTask) -> dict[str, Any] | None:
-        dedup_key = (task.camera_id, task.person_id)
+        if int(task.person_id) in self._evicted_persons:
+            return None
+        dedup_key = self._dedup_key_for(task)
         existing_mem = self._dedup.get(dedup_key)
         if existing_mem is None:
             reloaded = self._find_db_dedup_candidate_sync(task)
@@ -415,19 +633,28 @@ class EventWriter:
             # Verify existing row is still valid and pending (never suppress by merging into rejected!)
             updated = self._try_dedup_update_sync(dedup_key, existing_mem, task)
             if updated is not None:
+                self._session_person_detections[(task.session_id, int(task.person_id))] = int(
+                    updated["detection_id"]
+                )
                 return updated
 
-        return self._create_new_detection_sync(dedup_key, task)
+        created = self._create_new_detection_sync(dedup_key, task)
+        if created is not None:
+            self._session_person_detections[(task.session_id, int(task.person_id))] = int(
+                created["detection_id"]
+            )
+        return created
 
     def _try_dedup_update_sync(
         self,
-        dedup_key: tuple[int, int],
+        dedup_key: tuple[Any, ...],
         existing_mem: _DedupEntry,
         task: CandidateWriteTask,
     ) -> dict[str, Any] | None:
         new_file_path: Path | None = None
         should_replace_evidence = (
             task.similarity_score >= (existing_mem.best_score + float(self._settings.EVIDENCE_REPLACE_MIN_GAIN))
+            and float(task.face_px) > float(existing_mem.best_face_px)
             and existing_mem.evidence_replacements < int(self._settings.MAX_EVIDENCE_REPLACEMENTS)
         )
 
@@ -457,6 +684,9 @@ class EventWriter:
                 old_media = db.scalar(select(MediaObject).where(MediaObject.id == row.media_id))
                 if old_media is not None:
                     old_media.is_active = False
+                    old_media.delete_state = "pending"
+                    old_media.deleted_at = now
+                    old_media.purge_reason = "superseded_evidence"
 
                 new_media = MediaObject(
                     storage_key=storage_key,
@@ -506,24 +736,49 @@ class EventWriter:
             existing_mem.last_pts_ms = task.video_pts_ms if task.video_pts_ms is not None else existing_mem.last_pts_ms
             existing_mem.last_seen_mono = task.seen_mono
             existing_mem.best_score = float(row.similarity_score)
+            existing_mem.best_face_px = float(row.face_px)
             existing_mem.evidence_replacements = int(row.evidence_replacements)
-            return {
+            ev_replaced = new_media_info is not None
+            payload: dict[str, Any] = {
                 "detection_id": row.id,
                 "camera_id": row.camera_id,
                 "person_id": row.person_id,
                 "case_ref_snapshot": row.case_ref_snapshot,
                 "similarity_score": row.similarity_score,
                 "sighting_count": row.sighting_count,
+                "evidence_replacements": int(row.evidence_replacements),
+                "evidence_replaced": ev_replaced,
                 "local_track_id": task.local_track_id,
                 "track_conflict": bool(row.track_conflict),
                 "dedup_updated": True,
             }
+            if ev_replaced:
+                payload["detection_ws_payload"] = {
+                    "type": "detection_updated",
+                    "detection_id": int(row.id),
+                    "detection_ref": f"DET-{int(row.id):06d}",
+                    "camera_id": int(row.camera_id),
+                    "sighting_count": int(row.sighting_count),
+                    "evidence_replacements": int(row.evidence_replacements),
+                    "updated_at": to_utc_iso(row.updated_at),
+                }
+            return payload
 
         try:
             with self._session_factory() as db:
-                result = run_with_sqlite_retry(db, _do_update, immediate=True)
+                with short_sqlite_busy_timeout(db, 500):
+                    result = run_with_sqlite_retry(
+                        db,
+                        _do_update,
+                        immediate=True,
+                        stop_event=self._stop_event,
+                    )
             if result is None and new_media_info is not None:
                 self._store.delete("detection_evidence", new_media_info[1])
+            elif result is not None and result.get("evidence_replaced"):
+                from app.services import analytics_service  # noqa: PLC0415
+
+                analytics_service.invalidate_dashboard_cache()
             return result
         except Exception:
             if new_media_info is not None:
@@ -535,7 +790,7 @@ class EventWriter:
 
     def _create_new_detection_sync(
         self,
-        dedup_key: tuple[int, int],
+        dedup_key: tuple[Any, ...],
         task: CandidateWriteTask,
     ) -> dict[str, Any]:
         # Step 1: Resolve immutable snapshots first & abort cleanly if person erased/inactive
@@ -562,6 +817,11 @@ class EventWriter:
             else:
                 facility_name = "Unknown facility"
                 loc_path = "Unknown location"
+            cam_src_type = cam.source_type if cam is not None else None
+            cam_src_mode = cam.source_mode if cam is not None else None
+            sess_row = db_read.scalar(select(ProcessingSession).where(ProcessingSession.id == task.session_id))
+            eff_src_type = (sess_row.source_type if sess_row is not None else None) or cam_src_type
+            eff_src_mode = (sess_row.source_mode if sess_row is not None else None) or cam_src_mode or task.source_mode
             case_ref_snap = person.case_ref
 
         # Step 2: Encrypt evidence crop and write binary file BEFORE DB insert
@@ -606,6 +866,7 @@ class EventWriter:
                 video_pts_ms_first=task.video_pts_ms,
                 video_pts_ms_last=task.video_pts_ms,
                 timestamp_source=task.timestamp_source,
+                time_meta_json=dict(task.time_meta_json) if isinstance(task.time_meta_json, dict) else None,
                 ingested_at=task.ingested_at,
                 similarity_score=float(task.similarity_score),
                 threshold_used=float(task.threshold_used),
@@ -638,6 +899,8 @@ class EventWriter:
                 "camera_code_snapshot": det.camera_code_snapshot,
                 "camera_name_snapshot": det.camera_name_snapshot,
                 "location_path_snapshot": det.location_path_snapshot,
+                "source_type": eff_src_type,
+                "source_mode": eff_src_mode,
                 "event_time": det.event_time,
                 "uncertain": bool(det.uncertain),
                 "ambiguous": bool(det.ambiguous),
@@ -650,29 +913,31 @@ class EventWriter:
                 "dedup_updated": False,
             }
 
-            # Same transaction via SQLite SAVEPOINT: alert insert failure rolls back ONLY the savepoint
+            # Same transaction via SQLite SAVEPOINT: suppressed cleanly when review_policy == 'off'
             try:
                 from app.services import alert_service
+                from app.services.analysis.settings_store import get_effective_review_policy  # noqa: PLC0415
 
-                with db.begin_nested():
-                    if self._before_alert_hook is not None:
-                        self._before_alert_hook(db, det)
-                    al_action, al_obj = alert_service._upsert_potential_match_alert_in_session(  # noqa: SLF001
-                        db,
-                        det=det,
-                        settings=self._settings,
-                    )
-                cams, facs, locs = alert_service._build_camera_meta_maps(db)  # noqa: SLF001
-                al_ctx = alert_service._camera_context(det.camera_id, cams, facs, locs, det)  # noqa: SLF001
-                result["alert_action"] = al_action
-                result["alert_id"] = al_obj.id
-                if al_action in {"created", "updated"}:
-                    result["alert_ws_payload"] = {
-                        "type": "alert_created" if al_action == "created" else "alert_updated",
-                        "alert": alert_service.build_ws_notification_alert_payload(
-                            al_obj, camera_ctx=al_ctx
-                        ),
-                    }
+                if get_effective_review_policy(db, self._settings) != "off":
+                    with db.begin_nested():
+                        if self._before_alert_hook is not None:
+                            self._before_alert_hook(db, det)
+                        al_action, al_obj = alert_service._upsert_potential_match_alert_in_session(  # noqa: SLF001
+                            db,
+                            det=det,
+                            settings=self._settings,
+                        )
+                    cams, facs, locs = alert_service._build_camera_meta_maps(db)  # noqa: SLF001
+                    al_ctx = alert_service._camera_context(det.camera_id, cams, facs, locs, det)  # noqa: SLF001
+                    result["alert_action"] = al_action
+                    result["alert_id"] = al_obj.id
+                    if al_action in {"created", "updated"}:
+                        result["alert_ws_payload"] = {
+                            "type": "alert_created" if al_action == "created" else "alert_updated",
+                            "alert": alert_service.build_ws_notification_alert_payload(
+                                al_obj, camera_ctx=al_ctx
+                            ),
+                        }
             except Exception:
                 logger.exception(
                     "potential_match alert SAVEPOINT failed for detection_id=%s; committing detection without alert",
@@ -682,7 +947,13 @@ class EventWriter:
 
         try:
             with self._session_factory() as db:
-                result = run_with_sqlite_retry(db, _do_insert, immediate=True)
+                with short_sqlite_busy_timeout(db, 500):
+                    result = run_with_sqlite_retry(
+                        db,
+                        _do_insert,
+                        immediate=True,
+                        stop_event=self._stop_event,
+                    )
             if result is None:
                 self._store.delete("detection_evidence", storage_key)
                 return None
@@ -699,12 +970,16 @@ class EventWriter:
                 last_pts_ms=task.video_pts_ms,
                 last_seen_mono=task.seen_mono,
                 best_score=float(result["similarity_score"]),
+                best_face_px=float(task.face_px),
                 evidence_replacements=0,
             )
 
             cam_code = str(result.pop("camera_code_snapshot", ""))
             cam_name = str(result.pop("camera_name_snapshot", ""))
             loc_path = str(result.pop("location_path_snapshot", ""))
+            src_type_out = result.pop("source_type", None)
+            src_mode_out = result.pop("source_mode", None) or task.source_mode
+            _, src_label_out = derive_detection_source(src_type_out, src_mode_out)
             ev_dt = result.pop("event_time", None)
             is_elev = bool(
                 result.pop("uncertain", False) or result.pop("ambiguous", False) or result["track_conflict"]
@@ -717,9 +992,16 @@ class EventWriter:
                 "camera_code": cam_code,
                 "camera_name": cam_name,
                 "location_path": loc_path,
+                "source_type": src_type_out,
+                "source_mode": src_mode_out,
+                "source_label": src_label_out,
+                "suppress_live_toast": bool(str(src_mode_out or "").upper() == "RECORDED"),
                 "event_time": ev_dt.isoformat().replace("+00:00", "Z") if ev_dt is not None else None,
                 "priority": "elevated" if is_elev else "normal",
             }
+            from app.services import analytics_service  # noqa: PLC0415
+
+            analytics_service.invalidate_dashboard_cache()
             return result
         except Exception:
             try:

@@ -1,6 +1,6 @@
-# PubliVex Demonstration Walkthrough (Phase 10B Quick Start)
+# PubliVex Demonstration Walkthrough (Phase 10B + Update Pass U1)
 
-Follow these steps to launch PubliVex locally with one command and see live face bounding boxes and machine-matched names in minutes.
+Follow these steps to launch PubliVex locally with one command and see live face bounding boxes, machine-matched names, and recorded clip replays in minutes.
 
 ---
 
@@ -36,22 +36,24 @@ What `deploy/demo.ps1` does automatically:
 
 1. Return to the **Dashboard** (`/`) and select **Local Video** inside the **Quick Start Demo** card.
 2. Drag and drop an `.mp4`, `.mov`, `.avi`, or `.mkv` video clip (or click **Choose video file**).
-3. PubliVex automatically creates/reuses `DEMO-VIDEO` under facility `Demo` / `Demo Room`, uploads the file, starts face analysis, and opens Panel 1:
-   - **Matched face:** green box labelled `<Name> — machine match - sim 0.XX (not a probability)` plus an **"In view now"** chip and bottom panel notice:
+3. PubliVex automatically creates/reuses `DEMO-VIDEO` under facility `Demo` / `Demo Room`, uploads the file (with **"Unknown (default)"** recording start time unless a start timestamp is provided), starts face analysis in Panel 1 on the **Dashboard** (`/`):
+   - **Confident match:** green box labelled `<Name> — machine match - sim 0.XX (not a probability)` plus an **"In view now"** chip and bottom panel notice:
      `Names are machine matches from enrolled faces, not human-verified. Matching has not been validated (demo).`
+   - **Uncertain / close-second-best candidate (`uncertain`):** amber box labelled `Uncertain candidate` with **no display name**, so borderline near-ties or thin margins never display a misleading live name.
    - **Unmatched face:** grey box labelled `No match`.
    - **Blurry/tiny/angled face:** dashed grey box labelled `low quality`.
-4. Use **Pause / Play / Replay** or seek on the video timeline; boxes track the video timestamp (`HOLD_SECONDS=1.2s`).
-5. Click **Delete demo video** when finished to stop ingestion and remove the uploaded video from storage.
+4. To upload and manage multiple recorded clips (CCTV or Mobile video files) with ticketed seeking, recording timestamp controls, and persisted database replay overlays that survive reload, use **Video Processing** (`/video-processing`).
+5. Use **Pause / Play / Replay** or seek on the video timeline; boxes track the video timestamp cleanly without falling back to sample videos.
+6. Click **Delete demo video** when finished to stop ingestion and remove the uploaded video from storage.
 
 ---
 
 ## 4. Option B — Connect a Phone Camera (`DEMO-PHONE`)
 
 1. Inside **Quick Start Demo**, switch to **Connect Phone** and click **Prepare Phone Camera**.
-2. `DEMO-PHONE` enters `waiting_for_source` and displays a scannable QR code plus clickable LAN URLs (`/mobile-camera?camera=DEMO-PHONE`).
-3. Scan the QR code on a phone connected to the same Wi-Fi network, sign in with a staff account, confirm `DEMO-PHONE` is selected, and tap **Start Streaming**.
-4. Within seconds, live WebRTC video appears on the Dashboard wall with real-time face overlays and a live `Lag: X ms` readout.
+2. `DEMO-PHONE` enters `waiting_for_source` and displays a scannable QR code plus clickable LAN URLs (`/mobile-camera?camera=DEMO-PHONE`) using `PUBLIC_FRONTEND_URL` or detected LAN interface addresses.
+3. Scan the QR code on a phone connected to the same Wi-Fi network, sign in with a staff account (the login redirect automatically preserves `?camera=DEMO-PHONE`), tap **Enable Camera** to verify your local preview cleanly, confirm `DEMO-PHONE` is selected, and tap **Start Streaming**.
+4. Within seconds, live WebRTC video terminates in FastAPI (`aiortc`) and appears on the Dashboard's 4-panel monitoring wall (`/`), alongside live face overlays and **Top 10 Detection Information** showing source label **`Live mobile camera`**.
 
 ---
 
@@ -63,9 +65,9 @@ What `deploy/demo.ps1` does automatically:
 
 ---
 
-## 6. CLI Multi-Camera Sample Walkthrough (Phase 9 Helper)
+## 6. CLI Multi-Camera Sample Walkthrough (Helper)
 
-For headless 4-camera floor-plan staging, the CLI walkthrough tools remain available in demo mode:
+For headless 4-camera walkthrough staging in demo mode:
 
 ```powershell
 cd backend

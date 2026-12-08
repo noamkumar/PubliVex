@@ -1,7 +1,7 @@
 # PubliVex
 
 Public-safety monitoring console.
-**Current status:** Phase 10A (Security Hardening & Local Single-Machine Deployment — revocable DB sessions, brute-force lockout, forced first-login password change, operator camera scopes & 4 biometric permissions, `demo` vs `operational` authorization-record gates, TLS >= 1.2 serving via `python -m app.serve`, static SPA + CSP/security headers, secret-redacting rotating logs, admin audit viewer, configuration security checker, dependency/secret scans, and Windows PowerShell deployment scripts). All demo fixtures and mock APIs remain removed.
+**Current status:** Phase 10B + Update Passes U1–U4 (`0015_phase10u4_u4_updates`: reference-style live highlight bars & smooth track interpolation, plain box-free `0.4`-margin snapshots + Lightbox, `review_policy = 'off'` across demo UI/backend, simplified demo face delete + disk/cache/WS eviction, live WS updates across History/Tracking/Reports, `FACE_WORKERS=2` + motion gating + Re-ID cache + `100k` SQLite index plans + Vite code splitting + `@tanstack/react-query`, Dark default + Light theme + `2x2`/`1+3` & shortcuts UX, Model status SHA-256 checksums + re-extraction CLI/UI). All demo fixtures and mock APIs remain removed.
 
 ---
 
@@ -63,7 +63,7 @@ pip install -r requirements.txt
 ### Face Detection & Embedding Model Setup (`buffalo_l`)
 
 PubliVex uses InsightFace (`buffalo_l`: `det_10g` + `w600k_r50`) by default inside an isolated spawned worker process. The web server never downloads model weights at runtime.
-1. Ensure `buffalo_l` ONNX files exist under `backend/models/models/buffalo_l/` (offline manual placement or `insightface.utils.storage.download('models', 'buffalo_l', root='./models')`).
+1. Ensure `buffalo_l` ONNX files exist under `backend/models/models/buffalo_l/` (offline copy or `insightface.utils.storage.download('models', 'buffalo_l', root='./models')`).
 2. Verify offline readiness, biometric storage integrity, and guarded WebRTC import status:
    ```powershell
    .\.venv\Scripts\python.exe -m app.cli face-engine-check
@@ -72,14 +72,14 @@ PubliVex uses InsightFace (`buffalo_l`: `det_10g` + `w600k_r50`) by default insi
    ```
    *(If `av`/`aiortc` cannot load on a host, FastAPI startup, CCTV/recorded video ingestion, enrollment, and Phase 6 face matching still run; `GET /api/system/health` reports `mobile_gateway.aiortc_importable: false` and mobile live signaling returns `503 WEBRTC_UNAVAILABLE`. See [docs/face-matching.md](docs/face-matching.md), [docs/matching-thresholds.md](docs/matching-thresholds.md), [docs/face-model-license.md](docs/face-model-license.md), [docs/face-enrollment.md](docs/face-enrollment.md), and [docs/face-quality-thresholds.md](docs/face-quality-thresholds.md).)*
 
-### Run Database Migrations & Start FastAPI (Single Worker Only)
+### Run Database Migrations & Start Server (`python -m app.serve` Only)
 
 ```powershell
-alembic upgrade head
-uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 1
+.\.venv\Scripts\python.exe -m app.cli db-upgrade
+.\.venv\Scripts\python.exe -m app.serve
 ```
 
-> **Important:** Phase 3 keeps active WebRTC sessions, latest-frame slots, and WebSocket tickets in memory. Always run a **single worker** (`--workers 1`).
+> **Important:** Phase 3–10B keeps active WebRTC sessions, latest-frame slots, background workers, and WebSocket tickets in memory. Always run single-process **`python -m app.serve`** (`--workers 1`). **`python -m app.serve --reload` is explicitly refused**, and **never run `uvicorn --reload`** for streaming, WebRTC, or video processing work because multi-process reloaders orphan child ingestion/face workers and break clean shutdown. Graceful/hard shutdown timeouts default to `SHUTDOWN_GRACE_SECONDS=5` and `SHUTDOWN_HARD_TIMEOUT_SECONDS=12`.
 
 On first startup with an empty database, the backend seeds:
 - Users `admin` and `operator` (passwords from `SEED_ADMIN_PASSWORD` / `SEED_OPERATOR_PASSWORD`, bcrypt-hashed)
@@ -125,10 +125,14 @@ cd PubliVex\backend
 #### SQLite Upgrades, Maintenance, Backups & Integrity (Phase 8)
 
 ```powershell
+# Re-extract reference embeddings after changing FACE_MODEL_NAME (admin CLI)
+.\.venv\Scripts\python.exe -m app.cli reextract-embeddings --dry-run
+.\.venv\Scripts\python.exe -m app.cli reextract-embeddings
+
 # Safe schema migration (creates pre-migration backup, verifies PRAGMA integrity, VACUUM)
 .\.venv\Scripts\python.exe -m app.cli db-upgrade
 
-# Online encrypted backup & verification (stop uvicorn before running restore!)
+# Online encrypted backup & verification (stop app.serve before running restore!)
 .\.venv\Scripts\python.exe -m app.cli backup create
 .\.venv\Scripts\python.exe -m app.cli backup list
 .\.venv\Scripts\python.exe -m app.cli backup verify --backup backups\<BACKUP_ID>
@@ -139,13 +143,18 @@ cd PubliVex\backend
 .\.venv\Scripts\python.exe -m app.cli check-integrity --deep --record
 .\.venv\Scripts\python.exe -m app.cli db-maintenance
 
-# Sample floor plans, PDF Noto font smoke sheet & walkthrough staging (Phase 9)
-.\.venv\Scripts\python.exe -m app.cli sample-floorplans create --out .\assets\sample_floorplans --create-locations
+# PDF Noto font smoke sheet & walkthrough staging (demo mode)
 .\.venv\Scripts\python.exe -m app.cli pdf-font-test --out .\pdf_font_test.pdf
 .\.venv\Scripts\python.exe -m app.cli demo-prepare --facility station --clips-from tests\fixtures\faces\person_a_front.jpg
 ```
 
-See [docs/dashboard-alerts-reports.md](docs/dashboard-alerts-reports.md), [docs/floor-plans.md](docs/floor-plans.md), [docs/demo-walkthrough.md](docs/demo-walkthrough.md), [docs/data-model.md](docs/data-model.md), [docs/storage-and-retention.md](docs/storage-and-retention.md), [docs/backup-restore.md](docs/backup-restore.md), [docs/sqlite-operations.md](docs/sqlite-operations.md), [docs/phase8-test-coverage.md](docs/phase8-test-coverage.md), [docs/phase9-test-coverage.md](docs/phase9-test-coverage.md), and [docs/phase10a-test-coverage.md](docs/phase10a-test-coverage.md).
+See [docs/live-dashboard.md](docs/live-dashboard.md), [docs/performance.md](docs/performance.md), [docs/dashboard-alerts-reports.md](docs/dashboard-alerts-reports.md), [docs/video-processing.md](docs/video-processing.md), [docs/demo-walkthrough.md](docs/demo-walkthrough.md), [docs/data-model.md](docs/data-model.md), [docs/storage-and-retention.md](docs/storage-and-retention.md), [docs/backup-restore.md](docs/backup-restore.md), [docs/sqlite-operations.md](docs/sqlite-operations.md), [docs/update-u4-findings.md](docs/update-u4-findings.md), [docs/update-u4-test-coverage.md](docs/update-u4-test-coverage.md), [docs/update-u1-test-coverage.md](docs/update-u1-test-coverage.md), [docs/update-u2-test-coverage.md](docs/update-u2-test-coverage.md), and [docs/update-u3-test-coverage.md](docs/update-u3-test-coverage.md).
+
+### Verified UI Previews (Update Pass U4 Synthetic Tour)
+
+- **Dashboard (Dark Default / Light Toggle):** [dashboard-dark.png](docs/screenshots/dashboard-dark.png) | [dashboard-light.png](docs/screenshots/dashboard-light.png)
+- **Live Display & Model Status:** [settings-live-display.png](docs/screenshots/settings-live-display.png) | [settings-models.png](docs/screenshots/settings-models.png)
+- **Plain Context Snapshot Lightbox & Live Tracking:** [history-lightbox.png](docs/screenshots/history-lightbox.png) | [tracking-live.png](docs/screenshots/tracking-live.png) | [mobile-viewport.png](docs/screenshots/mobile-viewport.png)
 
 #### Calibration & Test / Load Suites
 
@@ -196,10 +205,12 @@ npm run build
 
 ## Try It With Your Phone (LAN Quickstart)
 
-1. Ensure local TLS certificates exist at `frontend/certs/cert.pem` and `frontend/certs/key.pem` (including your desktop PC's LAN IP as a Subject Alternative Name), and add `https://<PC_LAN_IP>:5173` to `CORS_ORIGINS` in `backend/.env`.
-2. Start Backend (`uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 1`) and Frontend (`npm run dev`).
+1. Ensure local TLS certificates exist at `frontend/certs/cert.pem` and `frontend/certs/key.pem` (including your desktop PC's LAN IP as a Subject Alternative Name), and add `https://<PC_LAN_IP>:5173` to `CORS_ORIGINS` (and optionally `PUBLIC_FRONTEND_URL`) in `backend/.env`.
+2. **Vite-dev setup** (keep only the Vite frontend port exposed; keep backend loopback-only without TLS):
+   - Backend (`backend/.env` or flags): `HOST=127.0.0.1`, `PORT=8000`, `TLS_CERT_FILE=` / `TLS_KEY_FILE=` unset, then start **`.\.venv\Scripts\python.exe -m app.serve --host 127.0.0.1 --port 8000 --allow-missing-static`** *(never `uvicorn --reload`; `--reload` is refused)*.
+   - Frontend (`frontend/`): **`npm run dev`** serves HTTPS on port `5173` and proxies `/api` (`http://127.0.0.1:8000`) and `/ws` (`ws://127.0.0.1:8000`) — expose **only port `5173`**, never port `8000`.
 3. On your desktop browser (`https://localhost:5173`), sign in as `admin`, register a **`MOBILE` + `Live stream`** camera under **Camera Management**, then click **Operators** on that camera and assign `operator` (or your CLI-created patrol account).
-4. On your phone (connected to the same Wi-Fi/LAN), open `https://<PC_LAN_IP>:5173/mobile-camera`, accept the development TLS cert prompt, sign in as the assigned operator, select the camera, and tap **Start Streaming** (video-only camera prompt).
-5. Open **Live Monitoring** (`/monitoring`) on your desktop to view the real-time WebRTC feed (green **LIVE** indicator illuminates once decoded frames advance) and click **Release** on **Camera Management** to test remote stream termination.
+4. On your phone (connected to the same Wi-Fi/LAN), scan the QR code or open `https://<PC_LAN_IP>:5173/mobile-camera?camera=<CODE>`, accept the development TLS cert prompt, sign in as the assigned operator (login redirects automatically preserve `?camera=`), tap **Enable Camera**, and tap **Start Streaming** (video-only camera prompt).
+5. Open the **Dashboard** (`/`) on your desktop to view the 4-panel live monitoring wall with real-time WebRTC video + face overlays (green **LIVE** indicator illuminates once decoded frames advance) and click **Release** on **Camera Management** to test remote stream termination. *(Use `/video-processing` for recorded CCTV/mobile clips with persisted replay boxes.)*
 
 See [docs/mobile-streaming.md](docs/mobile-streaming.md) and [docs/mobile-test-matrix.md](docs/mobile-test-matrix.md) for architecture details, troubleshooting, and manual physical-device checks.

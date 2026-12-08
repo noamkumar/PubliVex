@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   AlertTriangle,
   CheckCircle2,
@@ -6,6 +6,7 @@ import {
   LayoutGrid,
   List,
   Pencil,
+  Plus,
   Power,
   RefreshCw,
   ShieldCheck,
@@ -25,18 +26,24 @@ import { LoadingSpinner } from '../components/LoadingSpinner'
 import { StatusBadge } from '../components/StatusBadge'
 import { useAuth } from '../hooks/useAuth'
 import { useAuthedImage } from '../hooks/useAuthedImage'
+import { useNotifications } from '../hooks/useNotifications'
 import { useToast } from '../hooks/useToast'
 import {
+  addPersonReferencePhoto,
   analyzePhoto,
+  deletePersonDemo,
   enrollPerson,
   erasePersonData,
   getPerson,
+  getPersonDeletePreview,
   getPersonErasurePreview,
   getPersons,
+  removePersonReferencePhoto,
   setPersonActive,
   updatePerson,
 } from '../services/api'
 import { formatDateTime } from '../utils/formatters'
+import { withRequestSignal } from '../services/requestSignal'
 import { validateFaceFile, validatePersonEditForm } from '../utils/validators'
 
 const PAGE_SIZE = 20
@@ -45,10 +52,15 @@ function formatCaseTypeStatus(caseType) {
   return caseType === 'missing_child' ? 'missing child' : caseType
 }
 
-function AuthedPersonImage({ personId, variant = 'thumbnail', hasImage, alt, className = '' }) {
+function AuthedPersonImage({ personId, variant = 'thumbnail', embeddingId = null, hasImage, alt, className = '' }) {
   const { hasPermission } = useAuth()
   const canViewBiometric = typeof hasPermission === 'function' ? hasPermission('biometric_view') : true
-  const { src, loading, error } = useAuthedImage(personId, variant, Boolean(hasImage && canViewBiometric))
+  const { src, loading, error } = useAuthedImage(
+    personId,
+    variant,
+    Boolean(hasImage && canViewBiometric),
+    embeddingId,
+  )
 
   if (!canViewBiometric && hasImage) {
     return (
@@ -93,13 +105,16 @@ function AuthedPersonImage({ personId, variant = 'thumbnail', hasImage, alt, cla
     )
   }
 
-  return <img src={src} alt={alt} className={`rounded-lg object-cover border border-slate-200 bg-slate-100 ${className}`} />
+  return <img src={src} alt={alt} loading="lazy" decoding="async" className={`rounded-lg object-cover border border-slate-200 bg-slate-100 ${className}`} />
 }
 
 export function RegisteredFacesPage() {
-  const { role } = useAuth()
+  const { role, hasPermission, deploymentMode } = useAuth()
   const isAdmin = role === 'admin'
+  const isOperationalMode = deploymentMode === 'operational'
+  const canEnroll = typeof hasPermission === 'function' ? hasPermission('enroll') : role !== 'viewer'
   const { addToast } = useToast()
+  const { lastPersonEvent } = useNotifications()
 
   const [searchInput, setSearchInput] = useState('')
   const [debouncedSearch, setDebouncedSearch] = useState('')
@@ -129,6 +144,7 @@ export function RegisteredFacesPage() {
   const [togglingStatus, setTogglingStatus] = useState(false)
 
   const [enrollTarget, setEnrollTarget] = useState(null)
+  const [enrollMode, setEnrollMode] = useState('enroll')
   const [enrollFile, setEnrollFile] = useState(null)
   const [enrollPreviewUrl, setEnrollPreviewUrl] = useState('')
   const [enrollAnalysis, setEnrollAnalysis] = useState(null)
@@ -138,6 +154,8 @@ export function RegisteredFacesPage() {
   const [enrollAckWarnings, setEnrollAckWarnings] = useState(false)
   const [replaceReason, setReplaceReason] = useState('')
   const [savingEnroll, setSavingEnroll] = useState(false)
+  const [removingEmbeddingId, setRemovingEmbeddingId] = useState(null)
+  const [removePhotoError, setRemovePhotoError] = useState('')
 
   const [eraseTarget, setEraseTarget] = useState(null)
   const [erasePreview, setErasePreview] = useState(null)
@@ -148,6 +166,14 @@ export function RegisteredFacesPage() {
   const [eraseConfirmRef, setEraseConfirmRef] = useState('')
   const [erasingPerson, setErasingPerson] = useState(false)
   const [eraseError, setEraseError] = useState('')
+
+  const [deleteTarget, setDeleteTarget] = useState(null)
+  const [deleteMode, setDeleteMode] = useState('all')
+  const [deletePreview, setDeletePreview] = useState(null)
+  const [loadingDeletePreview, setLoadingDeletePreview] = useState(false)
+  const [deletePreviewError, setDeletePreviewError] = useState('')
+  const [deletingPerson, setDeletingPerson] = useState(false)
+  const [deleteError, setDeleteError] = useState('')
 
   useEffect(() => {
     const timer = setTimeout(() => {
@@ -163,23 +189,41 @@ export function RegisteredFacesPage() {
     }
   }, [enrollPreviewUrl])
 
+  const loadAbortRef = useRef(null)
+
   const loadPersons = useCallback(async () => {
+    if (loadAbortRef.current) {
+      try {
+        loadAbortRef.current.abort()
+      } catch {
+        // Ignore abort cleanup error
+      }
+    }
+    const controller = typeof AbortController === 'function' ? new AbortController() : null
+    loadAbortRef.current = controller
     setLoading(true)
     setError('')
     try {
-      const res = await getPersons({
-        q: debouncedSearch.trim(),
-        status: statusFilter,
-        enrollment_status: enrollmentFilter,
-        case_type: caseFilter,
-        page,
-        page_size: PAGE_SIZE,
-      })
-      setListData(res || { items: [], total: 0, page: 1, page_size: PAGE_SIZE })
+      const res = await withRequestSignal(controller?.signal, () =>
+        getPersons({
+          q: debouncedSearch.trim(),
+          status: statusFilter,
+          enrollment_status: enrollmentFilter,
+          case_type: caseFilter,
+          page,
+          page_size: PAGE_SIZE,
+        }),
+      )
+      if (!controller?.signal?.aborted) {
+        setListData(res || { items: [], total: 0, page: 1, page_size: PAGE_SIZE })
+      }
     } catch (err) {
+      if (err?.name === 'AbortError' || controller?.signal?.aborted) return
       setError(err?.message || 'Failed to load registered profiles.')
     } finally {
-      setLoading(false)
+      if (!controller?.signal?.aborted) {
+        setLoading(false)
+      }
     }
   }, [debouncedSearch, statusFilter, enrollmentFilter, caseFilter, page])
 
@@ -195,10 +239,35 @@ export function RegisteredFacesPage() {
     }
   }, [loadPersons])
 
+  useEffect(() => {
+    if (!lastPersonEvent?.type) return undefined
+    let active = true
+    Promise.resolve().then(() => {
+      if (!active) return
+      loadPersons()
+      if (viewingPersonId !== null && lastPersonEvent.person_id === viewingPersonId) {
+        if (lastPersonEvent.type === 'person_deleted') {
+          setViewingPersonId(null)
+          setViewingDetail(null)
+        } else {
+          getPerson(viewingPersonId)
+            .then((detail) => {
+              if (active) setViewingDetail(detail)
+            })
+            .catch(() => {})
+        }
+      }
+    })
+    return () => {
+      active = false
+    }
+  }, [lastPersonEvent, loadPersons, viewingPersonId])
+
   const openViewModal = async (row) => {
     setViewingPersonId(row.id)
     setViewingDetail(null)
     setDetailError('')
+    setRemovePhotoError('')
     setLoadingDetail(true)
     try {
       const detail = await getPerson(row.id)
@@ -207,6 +276,21 @@ export function RegisteredFacesPage() {
       setDetailError(err?.message || 'Failed to load person details.')
     } finally {
       setLoadingDetail(false)
+    }
+  }
+
+  const handleRemoveReferencePhoto = async (personId, embeddingId) => {
+    setRemovingEmbeddingId(embeddingId)
+    setRemovePhotoError('')
+    try {
+      const updated = await removePersonReferencePhoto(personId, embeddingId, 'Operator removed photo')
+      setViewingDetail(updated)
+      addToast('Removed reference photo.', 'success')
+      await loadPersons()
+    } catch (err) {
+      setRemovePhotoError(err?.message || 'Failed to remove reference photo.')
+    } finally {
+      setRemovingEmbeddingId(null)
     }
   }
 
@@ -315,6 +399,71 @@ export function RegisteredFacesPage() {
     }
   }
 
+  const openDeleteModal = async (row) => {
+    setDeleteTarget(row)
+    setDeleteMode('all')
+    setDeletePreview(null)
+    setDeletePreviewError('')
+    setDeleteError('')
+    setLoadingDeletePreview(true)
+    try {
+      const preview = await getPersonDeletePreview(row.id)
+      setDeletePreview(preview)
+    } catch (err) {
+      setDeletePreviewError(err?.message || 'Unable to load deletion impact summary.')
+    } finally {
+      setLoadingDeletePreview(false)
+    }
+  }
+
+  const closeDeleteModal = () => {
+    if (deletingPerson) return
+    setDeleteTarget(null)
+    setDeletePreview(null)
+    setDeletePreviewError('')
+    setDeleteError('')
+  }
+
+  const handleConfirmDemoDelete = async (e) => {
+    e.preventDefault()
+    if (!deleteTarget || deletingPerson) return
+    setDeletingPerson(true)
+    setDeleteError('')
+    try {
+      const targetId = deleteTarget.id
+      const res = await deletePersonDemo(targetId, deleteMode)
+      const isFull = (res?.mode || deleteMode) === 'all'
+      addToast(
+        isFull
+          ? `Deleted ${deleteTarget.display_name} and ${res?.detections_deleted ?? 0} detections.`
+          : `Removed ${deleteTarget.display_name} from recognition (history retained).`,
+        'success',
+      )
+      setDeleteTarget(null)
+      setDeletePreview(null)
+      if (viewingPersonId === targetId) {
+        if (isFull) {
+          setViewingPersonId(null)
+          setViewingDetail(null)
+        } else {
+          getPerson(targetId)
+            .then((d) => setViewingDetail(d))
+            .catch(() => {})
+        }
+      }
+      if (editingPerson?.id === targetId && isFull) {
+        setEditingPerson(null)
+      }
+      await loadPersons()
+    } catch (err) {
+      const msg = err?.message || 'Failed to delete face profile.'
+      setDeleteError(msg)
+      addToast(msg, 'error')
+    } finally {
+      setDeletingPerson(false)
+    }
+  }
+
   const handleConfirmDeactivate = async (e) => {
     e.preventDefault()
     if (!deactivateTarget) return
@@ -352,8 +501,17 @@ export function RegisteredFacesPage() {
     }
   }
 
-  const openEnrollModal = (row) => {
+  const openEnrollModal = (row, explicitMode = null) => {
+    const activeCount = Number(row.active_photo_count ?? (row.has_reference_image ? 1 : 0))
+    const maxPhotos = Number(row.max_reference_photos || 5)
+    let nextMode = explicitMode
+    if (!row.has_reference_image) {
+      nextMode = 'enroll'
+    } else if (!nextMode) {
+      nextMode = activeCount < maxPhotos ? 'add_photo' : 'replace'
+    }
     setEnrollTarget(row)
+    setEnrollMode(nextMode)
     setEnrollFile(null)
     if (enrollPreviewUrl) URL.revokeObjectURL(enrollPreviewUrl)
     setEnrollPreviewUrl('')
@@ -418,12 +576,19 @@ export function RegisteredFacesPage() {
     }
   }
 
-  const isReplacement = Boolean(enrollTarget?.has_reference_image)
+  const targetActivePhotoCount = Number(
+    enrollTarget?.active_photo_count ?? (enrollTarget?.has_reference_image ? 1 : 0),
+  )
+  const targetMaxPhotos = Number(enrollTarget?.max_reference_photos || 5)
+  const canAddMorePhotos = Boolean(enrollTarget?.has_reference_image) && targetActivePhotoCount < targetMaxPhotos
+  const isReplacement = Boolean(enrollTarget?.has_reference_image) && enrollMode === 'replace'
+  const isAddPhoto = Boolean(enrollTarget?.has_reference_image) && enrollMode === 'add_photo'
   const hasAnalysisWarnings = Boolean(enrollAnalysis?.warnings?.length)
   const enrollCanSubmit =
     Boolean(enrollTarget) &&
     Boolean(enrollFile) &&
     Boolean(enrollAuthConfirmed) &&
+    (!isAddPhoto || canAddMorePhotos) &&
     (!isReplacement || replaceReason.trim().length >= 5) &&
     (!enrollAnalysis || enrollAnalysis.can_enroll) &&
     (!hasAnalysisWarnings || enrollAckWarnings)
@@ -434,19 +599,41 @@ export function RegisteredFacesPage() {
     setSavingEnroll(true)
     setEnrollAnalysisError('')
     try {
-      const res = await enrollPerson(enrollTarget.id, {
-        photo: enrollFile,
-        authorization_confirmed: enrollAuthConfirmed,
-        acknowledge_warnings: enrollAckWarnings,
-        replace: isReplacement,
-        replace_reason: isReplacement ? replaceReason.trim() : '',
-      })
-      addToast(
-        `${isReplacement ? 'Re-enrolled' : 'Enrolled'} ${res?.person?.case_ref || enrollTarget.case_ref}.`,
-        'success',
-      )
+      let res
+      if (isAddPhoto) {
+        res = await addPersonReferencePhoto(enrollTarget.id, {
+          photo: enrollFile,
+          authorization_confirmed: enrollAuthConfirmed,
+          acknowledge_warnings: enrollAckWarnings,
+        })
+        addToast(
+          `Added reference photo (${res?.person?.active_photo_count ?? targetActivePhotoCount + 1}/${targetMaxPhotos}) for ${res?.person?.case_ref || enrollTarget.case_ref}.`,
+          'success',
+        )
+      } else {
+        res = await enrollPerson(enrollTarget.id, {
+          photo: enrollFile,
+          authorization_confirmed: enrollAuthConfirmed,
+          acknowledge_warnings: enrollAckWarnings,
+          replace: isReplacement,
+          replace_reason: isReplacement ? replaceReason.trim() : '',
+        })
+        addToast(
+          `${isReplacement ? 'Re-enrolled' : 'Enrolled'} ${res?.person?.case_ref || enrollTarget.case_ref}.`,
+          'success',
+        )
+      }
+      const targetId = enrollTarget.id
       closeEnrollModal()
       await loadPersons()
+      if (viewingPersonId === targetId) {
+        try {
+          const refreshed = await getPerson(targetId)
+          setViewingDetail(refreshed)
+        } catch {
+          // Best-effort refresh of already-open detail dialog.
+        }
+      }
     } catch (err) {
       if (err?.data?.analysis) {
         setEnrollAnalysis(err.data.analysis)
@@ -488,6 +675,10 @@ export function RegisteredFacesPage() {
           <p className="font-medium text-slate-900">{row.display_name}</p>
           <p className="text-xs text-slate-500">
             {row.model ? `${row.model.name} (${row.model.dimension}D)` : 'No active embedding'}
+            {' · '}
+            <span data-testid={`person-photo-count-${row.id}`}>
+              {row.active_photo_count ?? (row.has_reference_image ? 1 : 0)} / {row.max_reference_photos || 5} photos
+            </span>
           </p>
         </div>
       ),
@@ -530,43 +721,72 @@ export function RegisteredFacesPage() {
             <Pencil className="h-3.5 w-3.5" />
             Edit
           </button>
-          <button
-            type="button"
-            onClick={() => openEnrollModal(row)}
-            className="inline-flex items-center gap-1 rounded-md border border-sky-200 bg-sky-50 px-2.5 py-1 text-xs font-medium text-sky-700 hover:bg-sky-100"
-          >
-            <RefreshCw className="h-3.5 w-3.5" />
-            {row.has_reference_image ? 'Re-enroll Photo' : 'Enroll Photo'}
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              if (row.status === 'active') {
-                setDeactivateTarget(row)
-                setDeactivateReason('')
-              } else {
-                setReactivateTarget(row)
-              }
-            }}
-            className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-xs font-medium ${
-              row.status === 'active'
-                ? 'border-red-200 bg-red-50 text-red-700 hover:bg-red-100'
-                : 'border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100'
-            }`}
-          >
-            <Power className="h-3.5 w-3.5" />
-            {row.status === 'active' ? 'Deactivate' : 'Reactivate'}
-          </button>
-          {isAdmin && (
+          {canEnroll && (!row.has_reference_image || (row.active_photo_count ?? 1) < (row.max_reference_photos || 5)) && (
             <button
               type="button"
-              onClick={() => openEraseModal(row)}
-              data-testid={`erase-person-btn-${row.id}`}
-              className="inline-flex items-center gap-1 rounded-md border border-red-300 bg-red-50 px-2.5 py-1 text-xs font-semibold text-red-800 hover:bg-red-100"
+              onClick={() => openEnrollModal(row, row.has_reference_image ? 'add_photo' : 'enroll')}
+              data-testid={`add-photo-btn-${row.id}`}
+              className="inline-flex items-center gap-1 rounded-md border border-sky-200 bg-sky-50 px-2.5 py-1 text-xs font-medium text-sky-700 hover:bg-sky-100"
             >
-              <Trash2 className="h-3.5 w-3.5" />
-              Erase all data
+              <Plus className="h-3.5 w-3.5" />
+              {row.has_reference_image ? 'Add Photo' : 'Enroll Photo'}
             </button>
+          )}
+          {canEnroll && row.has_reference_image && (
+            <button
+              type="button"
+              onClick={() => openEnrollModal(row, 'replace')}
+              className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              Replace Photo
+            </button>
+          )}
+          {canEnroll && (
+            <button
+              type="button"
+              onClick={() => {
+                if (row.status === 'active') {
+                  setDeactivateTarget(row)
+                  setDeactivateReason('')
+                } else {
+                  setReactivateTarget(row)
+                }
+              }}
+              className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-xs font-medium ${
+                row.status === 'active'
+                  ? 'border-red-200 bg-red-50 text-red-700 hover:bg-red-100'
+                  : 'border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100'
+              }`}
+            >
+              <Power className="h-3.5 w-3.5" />
+              {row.status === 'active' ? 'Deactivate' : 'Reactivate'}
+            </button>
+          )}
+          {isOperationalMode ? (
+            isAdmin && (
+              <button
+                type="button"
+                onClick={() => openEraseModal(row)}
+                data-testid={`erase-person-btn-${row.id}`}
+                className="inline-flex items-center gap-1 rounded-md border border-red-300 bg-red-50 px-2.5 py-1 text-xs font-semibold text-red-800 hover:bg-red-100"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                Erase all data
+              </button>
+            )
+          ) : (
+            canEnroll && (
+              <button
+                type="button"
+                onClick={() => openDeleteModal(row)}
+                data-testid={`delete-person-btn-${row.id}`}
+                className="inline-flex items-center gap-1 rounded-md border border-red-300 bg-red-50 px-2.5 py-1 text-xs font-semibold text-red-800 hover:bg-red-100"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                Delete face
+              </button>
+            )
           )}
         </div>
       ),
@@ -710,7 +930,8 @@ export function RegisteredFacesPage() {
                 </div>
               </div>
               <p className="text-[11px] text-slate-500">
-                Model: {row.model ? `${row.model.name} (${row.model.dimension}D)` : 'Not enrolled'}
+                Model: {row.model ? `${row.model.name} (${row.model.dimension}D)` : 'Not enrolled'} ·{' '}
+                {row.active_photo_count ?? (row.has_reference_image ? 1 : 0)} / {row.max_reference_photos || 5} photos
               </p>
               <div className="mt-auto flex flex-wrap gap-1.5 border-t border-slate-100 pt-3">
                 <button
@@ -727,35 +948,61 @@ export function RegisteredFacesPage() {
                 >
                   Edit
                 </button>
-                <button
-                  type="button"
-                  onClick={() => openEnrollModal(row)}
-                  className="rounded-md border border-sky-200 bg-sky-50 px-2.5 py-1 text-xs font-medium text-sky-700 hover:bg-sky-100"
-                >
-                  {row.has_reference_image ? 'Re-enroll Photo' : 'Enroll Photo'}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (row.status === 'active') {
-                      setDeactivateTarget(row)
-                      setDeactivateReason('')
-                    } else {
-                      setReactivateTarget(row)
-                    }
-                  }}
-                  className="ml-auto rounded-md border border-slate-300 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
-                >
-                  {row.status === 'active' ? 'Deactivate' : 'Reactivate'}
-                </button>
-                {isAdmin && (
+                {canEnroll && (!row.has_reference_image || (row.active_photo_count ?? 1) < (row.max_reference_photos || 5)) && (
                   <button
                     type="button"
-                    onClick={() => openEraseModal(row)}
-                    className="rounded-md border border-red-300 bg-red-50 px-2.5 py-1 text-xs font-semibold text-red-800 hover:bg-red-100"
+                    onClick={() => openEnrollModal(row, row.has_reference_image ? 'add_photo' : 'enroll')}
+                    className="rounded-md border border-sky-200 bg-sky-50 px-2.5 py-1 text-xs font-medium text-sky-700 hover:bg-sky-100"
                   >
-                    Erase all data
+                    {row.has_reference_image ? 'Add Photo' : 'Enroll Photo'}
                   </button>
+                )}
+                {canEnroll && row.has_reference_image && (
+                  <button
+                    type="button"
+                    onClick={() => openEnrollModal(row, 'replace')}
+                    className="rounded-md border border-slate-300 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                  >
+                    Replace Photo
+                  </button>
+                )}
+                {canEnroll && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (row.status === 'active') {
+                        setDeactivateTarget(row)
+                        setDeactivateReason('')
+                      } else {
+                        setReactivateTarget(row)
+                      }
+                    }}
+                    className="ml-auto rounded-md border border-slate-300 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                  >
+                    {row.status === 'active' ? 'Deactivate' : 'Reactivate'}
+                  </button>
+                )}
+                {isOperationalMode ? (
+                  isAdmin && (
+                    <button
+                      type="button"
+                      onClick={() => openEraseModal(row)}
+                      className="rounded-md border border-red-300 bg-red-50 px-2.5 py-1 text-xs font-semibold text-red-800 hover:bg-red-100"
+                    >
+                      Erase all data
+                    </button>
+                  )
+                ) : (
+                  canEnroll && (
+                    <button
+                      type="button"
+                      onClick={() => openDeleteModal(row)}
+                      data-testid={`card-delete-person-btn-${row.id}`}
+                      className="rounded-md border border-red-300 bg-red-50 px-2.5 py-1 text-xs font-semibold text-red-800 hover:bg-red-100"
+                    >
+                      Delete face
+                    </button>
+                  )
                 )}
               </div>
             </div>
@@ -889,6 +1136,92 @@ export function RegisteredFacesPage() {
                         Embedding vectors are encrypted at rest and never returned by API endpoints.
                       </p>
                     </div>
+                  </div>
+
+                  <div
+                    data-testid="person-reference-photos-section"
+                    className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs text-slate-700 space-y-2.5"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <p className="font-semibold text-slate-900">
+                          Active Reference Photos (
+                          {viewingDetail.active_photo_count ?? (viewingDetail.has_reference_image ? 1 : 0)} /{' '}
+                          {viewingDetail.max_reference_photos || 5})
+                        </p>
+                        <p className="text-[11px] text-slate-500">
+                          Matching compares live detections against each active reference photo and keeps the best score.
+                        </p>
+                      </div>
+                      {canEnroll &&
+                        (viewingDetail.active_photo_count ?? (viewingDetail.has_reference_image ? 1 : 0)) <
+                          (viewingDetail.max_reference_photos || 5) && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              openEnrollModal(
+                                viewingDetail,
+                                viewingDetail.has_reference_image ? 'add_photo' : 'enroll',
+                              )
+                            }
+                            data-testid="detail-add-photo-btn"
+                            className="inline-flex items-center gap-1 rounded-md border border-sky-300 bg-sky-50 px-2.5 py-1 text-xs font-semibold text-sky-800 hover:bg-sky-100"
+                          >
+                            <Plus className="h-3.5 w-3.5" />
+                            Add another photo
+                          </button>
+                        )}
+                    </div>
+
+                    {removePhotoError && (
+                      <div className="rounded border border-red-200 bg-red-50 px-2.5 py-1.5 text-red-800">
+                        {removePhotoError}
+                      </div>
+                    )}
+
+                    {(viewingDetail.embeddings || []).filter((emb) => emb.is_active).length > 0 ? (
+                      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                        {(viewingDetail.embeddings || [])
+                          .filter((emb) => emb.is_active)
+                          .map((emb, idx) => (
+                            <div
+                              key={emb.id}
+                              data-testid={`detail-ref-photo-card-${emb.id}`}
+                              className="flex items-start gap-2.5 rounded-lg border border-slate-200 bg-white p-2"
+                            >
+                              <AuthedPersonImage
+                                personId={viewingDetail.id}
+                                embeddingId={emb.id}
+                                variant="thumbnail"
+                                hasImage={emb.has_image}
+                                alt={`${viewingDetail.display_name} photo ${idx + 1}`}
+                                className="h-14 w-14 shrink-0"
+                              />
+                              <div className="min-w-0 flex-1 space-y-0.5 text-[11px]">
+                                <p className="font-semibold text-slate-900">Photo #{idx + 1}</p>
+                                <p className="text-slate-600">
+                                  Det: {emb.det_score !== null && emb.det_score !== undefined ? Number(emb.det_score).toFixed(2) : 'N/A'}
+                                  {emb.face_px ? ` · ${Math.round(emb.face_px)} px` : ''}
+                                </p>
+                                {canEnroll && (
+                                  <button
+                                    type="button"
+                                    disabled={removingEmbeddingId === emb.id}
+                                    onClick={() => handleRemoveReferencePhoto(viewingDetail.id, emb.id)}
+                                    data-testid={`remove-ref-photo-${emb.id}`}
+                                    className="inline-flex items-center gap-1 rounded border border-red-200 bg-red-50 px-2 py-0.5 text-[11px] font-medium text-red-700 hover:bg-red-100 disabled:opacity-50"
+                                  >
+                                    <Trash2 className="h-3 w-3" />
+                                    {removingEmbeddingId === emb.id ? 'Removing...' : 'Remove'}
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                          ))}
+                      </div>
+                    ) : (
+                      <p className="text-slate-500">No active reference photos stored for this profile.</p>
+                    )}
                   </div>
 
                   <div className="rounded-lg bg-slate-50 p-3 text-xs text-slate-700">
@@ -1082,7 +1415,13 @@ export function RegisteredFacesPage() {
         <div
           role="dialog"
           aria-modal="true"
-          aria-label={isReplacement ? 'Re-enroll reference photo' : 'Enroll reference photo'}
+          aria-label={
+            isAddPhoto
+              ? 'Add reference photo'
+              : isReplacement
+                ? 'Replace reference photos'
+                : 'Enroll reference photo'
+          }
           className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4 overflow-y-auto"
         >
           <form
@@ -1093,7 +1432,12 @@ export function RegisteredFacesPage() {
             <div className="flex items-center justify-between border-b border-slate-100 pb-3">
               <div>
                 <h3 className="text-base font-bold text-slate-900">
-                  {isReplacement ? 'Re-enroll Reference Photo' : 'Enroll Reference Photo'} — {enrollTarget.case_ref}
+                  {isAddPhoto
+                    ? `Add Reference Photo (${targetActivePhotoCount}/${targetMaxPhotos})`
+                    : isReplacement
+                      ? 'Replace Reference Photos'
+                      : 'Enroll Reference Photo'}{' '}
+                  — {enrollTarget.case_ref}
                 </h3>
                 <p className="text-xs text-slate-500">{enrollTarget.display_name}</p>
               </div>
@@ -1107,9 +1451,47 @@ export function RegisteredFacesPage() {
               </button>
             </div>
 
+            {enrollTarget.has_reference_image && (
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  disabled={!canAddMorePhotos}
+                  onClick={() => setEnrollMode('add_photo')}
+                  data-testid="enroll-mode-add-btn"
+                  className={`rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors ${
+                    enrollMode === 'add_photo'
+                      ? 'border-sky-600 bg-sky-600 text-white'
+                      : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50 disabled:opacity-40'
+                  }`}
+                >
+                  Add Another Photo ({targetActivePhotoCount}/{targetMaxPhotos})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setEnrollMode('replace')}
+                  data-testid="enroll-mode-replace-btn"
+                  className={`rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors ${
+                    enrollMode === 'replace'
+                      ? 'border-sky-600 bg-sky-600 text-white'
+                      : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
+                  }`}
+                >
+                  Replace All Photos
+                </button>
+              </div>
+            )}
+
+            {isAddPhoto && (
+              <p className="rounded-lg border border-sky-200 bg-sky-50 p-2.5 text-xs text-sky-900">
+                Adds another angle or lighting condition (up to {targetMaxPhotos} active reference photos) alongside
+                existing photos without overwriting them.
+              </p>
+            )}
+
             {isReplacement && (
               <p className="rounded-lg border border-sky-200 bg-sky-50 p-2.5 text-xs text-sky-900">
-                Replacing the active embedding marks the old embedding inactive for rollback audit history without deleting previous media objects.
+                Replacing marks the existing active embedding(s) inactive for rollback audit history without deleting
+                previous media objects.
               </p>
             )}
 
@@ -1212,7 +1594,7 @@ export function RegisteredFacesPage() {
                     onChange={(e) => setEnrollAckWarnings(e.target.checked)}
                     className="mt-0.5 rounded border-slate-300"
                   />
-                  <span>I reviewed the photo quality warnings and choose to proceed anyway.</span>
+                  <span>I acknowledged the photo quality warnings and choose to proceed anyway.</span>
                 </label>
               )}
 
@@ -1240,15 +1622,21 @@ export function RegisteredFacesPage() {
                 disabled={!enrollCanSubmit || savingEnroll}
                 className="rounded-lg bg-sky-600 px-4 py-2 text-sm font-semibold text-white hover:bg-sky-700 disabled:opacity-50"
               >
-                {savingEnroll ? 'Enrolling...' : isReplacement ? 'Replace Embedding' : 'Extract & Enroll'}
+                {savingEnroll
+                  ? 'Saving...'
+                  : isAddPhoto
+                    ? 'Add Reference Photo'
+                    : isReplacement
+                      ? 'Replace Embedding'
+                      : 'Extract & Enroll'}
               </button>
             </div>
           </form>
         </div>
       )}
 
-      {/* Admin-only Permanent Erasure Modal */}
-      {isAdmin && eraseTarget && (
+      {/* Operational Admin-only Permanent Erasure Modal */}
+      {isOperationalMode && isAdmin && eraseTarget && (
         <div
           role="dialog"
           aria-modal="true"
@@ -1393,6 +1781,147 @@ export function RegisteredFacesPage() {
                 className="rounded-lg bg-red-700 px-4 py-2 text-sm font-semibold text-white hover:bg-red-800 disabled:opacity-50"
               >
                 {erasingPerson ? 'Erasing & verifying DB...' : 'Permanently Erase All Data'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Demo Mode Simplified Delete Face Modal */}
+      {!isOperationalMode && canEnroll && deleteTarget && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Delete face profile"
+          data-testid="delete-person-modal"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 overflow-y-auto"
+        >
+          <form
+            onSubmit={handleConfirmDemoDelete}
+            noValidate
+            className="w-full max-w-lg rounded-xl border border-red-200 bg-white p-5 shadow-xl space-y-4"
+          >
+            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+              <div>
+                <h3 className="text-base font-bold text-slate-900">Delete Face Profile</h3>
+                <p className="text-xs text-slate-600">
+                  {deleteTarget.display_name} (<span className="font-mono">{deleteTarget.case_ref}</span>)
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={closeDeleteModal}
+                disabled={deletingPerson}
+                aria-label="Close delete modal"
+                className="rounded p-1 text-slate-400 hover:bg-slate-100"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            {loadingDeletePreview ? (
+              <LoadingSpinner label="Loading impact summary..." />
+            ) : deletePreviewError ? (
+              <ErrorState message={deletePreviewError} />
+            ) : (
+              deletePreview && (
+                <div
+                  data-testid="delete-preview-counts"
+                  className="grid grid-cols-2 sm:grid-cols-3 gap-2 rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs"
+                >
+                  <div>
+                    <span className="text-slate-500">Reference photos:</span>{' '}
+                    <span className="font-mono font-bold text-slate-900">{deletePreview.embeddings_count}</span>
+                  </div>
+                  <div>
+                    <span className="text-slate-500">Encrypted media:</span>{' '}
+                    <span className="font-mono font-bold text-slate-900">{deletePreview.media_count}</span>
+                  </div>
+                  <div>
+                    <span className="text-slate-500">Detections:</span>{' '}
+                    <span className="font-mono font-bold text-slate-900">{deletePreview.detections_count}</span>
+                  </div>
+                  <div>
+                    <span className="text-slate-500">Video samples:</span>{' '}
+                    <span className="font-mono font-bold text-slate-900">{deletePreview.samples_count ?? 0}</span>
+                  </div>
+                  <div>
+                    <span className="text-slate-500">Track links:</span>{' '}
+                    <span className="font-mono font-bold text-slate-900">{deletePreview.track_links_count}</span>
+                  </div>
+                </div>
+              )
+            )}
+
+            <fieldset className="space-y-2.5" disabled={deletingPerson}>
+              <legend className="text-xs font-semibold uppercase tracking-wide text-slate-700">
+                Choose deletion scope
+              </legend>
+              <label className="flex items-start gap-2.5 rounded-lg border border-slate-200 p-3 text-xs cursor-pointer hover:bg-slate-50">
+                <input
+                  type="radio"
+                  name="demo-delete-mode"
+                  value="all"
+                  checked={deleteMode === 'all'}
+                  onChange={() => setDeleteMode('all')}
+                  className="mt-0.5"
+                />
+                <span>
+                  <span className="font-semibold text-slate-900 block">
+                    Delete this person and all their detections, snapshots and samples (cannot be undone)
+                  </span>
+                  <span className="text-slate-500">
+                    Immediately removes this profile, reference photos, snapshots, replay samples, and tracking records.
+                  </span>
+                </span>
+              </label>
+
+              <label className="flex items-start gap-2.5 rounded-lg border border-slate-200 p-3 text-xs cursor-pointer hover:bg-slate-50">
+                <input
+                  type="radio"
+                  name="demo-delete-mode"
+                  value="recognition_only"
+                  checked={deleteMode === 'recognition_only'}
+                  onChange={() => setDeleteMode('recognition_only')}
+                  className="mt-0.5"
+                />
+                <span>
+                  <span className="font-semibold text-slate-900 block">
+                    Remove from recognition only (keep history)
+                  </span>
+                  <span className="text-slate-500">
+                    Removes reference photos and stops matching, leaving past detections, snapshots, and profile notes intact.
+                  </span>
+                </span>
+              </label>
+            </fieldset>
+
+            {deleteError && (
+              <div role="alert" className="rounded-lg border border-red-200 bg-red-50 p-2.5 text-xs text-red-800">
+                {deleteError}
+              </div>
+            )}
+
+            <div className="flex justify-end gap-2 border-t border-slate-100 pt-3">
+              <button
+                type="button"
+                onClick={closeDeleteModal}
+                disabled={deletingPerson}
+                className="rounded-lg border border-slate-300 px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={deletingPerson}
+                data-testid="confirm-demo-delete-btn"
+                className="rounded-lg bg-red-600 px-4 py-2 text-sm font-semibold text-white hover:bg-red-700 disabled:opacity-50"
+              >
+                {deletingPerson
+                  ? 'Deleting...'
+                  : deleteMode === 'all'
+                    ? 'Delete Face & History'
+                    : 'Remove from Recognition'}
               </button>
             </div>
           </form>

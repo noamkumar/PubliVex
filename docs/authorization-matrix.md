@@ -39,17 +39,18 @@ Generated automatically by `python -m app.cli authz-matrix --write` from the reg
 | `POST` | `/api/authorization-records/{record_id}/revoke` | `admin_only` | `—` | `no` | Revoke operational authorization record (may stop active sessions) |
 | `GET` | `/api/cameras` | `any_auth` | `—` | `yes` | — |
 | `POST` | `/api/cameras` | `admin_only` | `—` | `no` | — |
+| `DELETE` | `/api/cameras/{camera_id}` | `admin_only` | `—` | `no` | — |
 | `GET` | `/api/cameras/{camera_id}` | `any_auth` | `—` | `yes` | — |
 | `PATCH` | `/api/cameras/{camera_id}` | `admin_only` | `—` | `no` | — |
 | `PATCH` | `/api/cameras/{camera_id}/clock` | `admin_only` | `—` | `no` | — |
+| `GET` | `/api/cameras/{camera_id}/delete-preview` | `admin_only` | `—` | `no` | — |
 | `POST` | `/api/cameras/{camera_id}/disable` | `admin_only` | `—` | `no` | — |
 | `POST` | `/api/cameras/{camera_id}/enable` | `admin_only` | `—` | `no` | — |
+| `POST` | `/api/cameras/{camera_id}/erase` | `admin_only` | `—` | `no` | — |
 | `POST` | `/api/cameras/{camera_id}/mobile/offer` | `any_auth` | `—` | `yes` | — |
 | `POST` | `/api/cameras/{camera_id}/mobile/stop` | `any_auth` | `—` | `yes` | — |
 | `GET` | `/api/cameras/{camera_id}/operators` | `admin_only` | `—` | `no` | — |
 | `PUT` | `/api/cameras/{camera_id}/operators` | `admin_only` | `—` | `no` | — |
-| `DELETE` | `/api/cameras/{camera_id}/placement` | `admin_only` | `—` | `no` | — |
-| `PUT` | `/api/cameras/{camera_id}/placement` | `admin_only` | `—` | `no` | — |
 | `PATCH` | `/api/cameras/{camera_id}/processing-settings` | `admin_only` | `—` | `no` | — |
 | `POST` | `/api/cameras/{camera_id}/processing/start` | `any_auth` | `processing_control` | `yes` | Operational mode also requires active legal authorization_record |
 | `GET` | `/api/cameras/{camera_id}/processing/status` | `any_auth` | `—` | `yes` | — |
@@ -62,11 +63,11 @@ Generated automatically by `python -m app.cli authz-matrix --write` from the reg
 | `GET` | `/api/cameras/{camera_id}/video` | `any_auth` | `—` | `yes` | Stream uploaded recorded video with HTTP Range support |
 | `POST` | `/api/cameras/{camera_id}/viewer/offer` | `any_auth` | `—` | `yes` | — |
 | `POST` | `/api/cameras/{camera_id}/viewer/stop` | `any_auth` | `—` | `yes` | — |
+| `GET` | `/api/dashboard/bootstrap` | `any_auth` | `—` | `yes` | — |
+| `GET` | `/api/dashboard/latest-detections` | `any_auth` | `—` | `yes` | — |
 | `GET` | `/api/dashboard/series` | `any_auth` | `—` | `yes` | — |
 | `GET` | `/api/dashboard/summary` | `any_auth` | `—` | `yes` | — |
 | `POST` | `/api/demo/quick-phone` | `any_auth` | `processing_control` | `yes` | Prepare DEMO-PHONE in waiting_for_source with LAN URLs (requires scope=all; demo only) |
-| `DELETE` | `/api/demo/quick-video` | `any_auth` | `processing_control` | `yes` | Stop DEMO-VIDEO processing and delete demo video media (requires scope=all; demo only) |
-| `POST` | `/api/demo/quick-video` | `any_auth` | `processing_control` | `yes` | Upload demo video and launch DEMO-VIDEO analysis in one step (requires scope=all; demo only) |
 | `GET` | `/api/demo/status` | `any_auth` | `—` | `yes` | Demo Quick Start status, enrolled counts, and LAN phone URLs (403 DEMO_ONLY in operational) |
 | `GET` | `/api/detections` | `any_auth` | `—` | `yes` | — |
 | `GET` | `/api/detections/review-stats` | `any_auth` | `—` | `yes` | — |
@@ -80,22 +81,22 @@ Generated automatically by `python -m app.cli authz-matrix --write` from the reg
 | `POST` | `/api/facilities` | `admin_only` | `—` | `no` | — |
 | `PATCH` | `/api/facilities/{facility_id}` | `admin_only` | `—` | `no` | — |
 | `POST` | `/api/facilities/{facility_id}/locations` | `admin_only` | `—` | `no` | — |
-| `GET` | `/api/floor-plans` | `any_auth` | `—` | `facility_cameras` | — |
-| `POST` | `/api/floor-plans` | `admin_only` | `—` | `no` | — |
-| `PATCH` | `/api/floor-plans/{plan_id}` | `admin_only` | `—` | `no` | — |
-| `GET` | `/api/floor-plans/{plan_id}/image` | `any_auth` | `—` | `facility_cameras` | — |
-| `PUT` | `/api/floor-plans/{plan_id}/image` | `admin_only` | `—` | `no` | — |
-| `DELETE` | `/api/floor-plans/{plan_id}/placements/{camera_id}` | `admin_only` | `—` | `no` | — |
-| `PUT` | `/api/floor-plans/{plan_id}/placements/{camera_id}` | `admin_only` | `—` | `no` | — |
 | `DELETE` | `/api/locations/{location_id}` | `admin_only` | `—` | `no` | — |
 | `PATCH` | `/api/locations/{location_id}` | `admin_only` | `—` | `no` | — |
 | `GET` | `/api/mobile/cameras` | `any_auth` | `—` | `yes` | — |
+| `GET` | `/api/mobile/config` | `any_auth` | `—` | `no` | Returns mobile WebRTC availability, ICE server config, and video constraints |
 | `GET` | `/api/persons` | `any_auth` | `—` | `no` | Returns non-biometric profile metadata only (no image bytes, vectors, or camera events) |
 | `POST` | `/api/persons` | `any_auth` | `enroll` | `no` | — |
 | `POST` | `/api/persons/register` | `any_auth` | `enroll` | `no` | — |
+| `DELETE` | `/api/persons/{person_id}` | `any_auth` | `enroll` | `no` | Remove enrolled person or recognition data in demo mode only (403 in operational mode) |
 | `GET` | `/api/persons/{person_id}` | `any_auth` | `—` | `no` | Returns person profile metadata without image bytes or embedding vectors |
 | `PATCH` | `/api/persons/{person_id}` | `any_auth` | `enroll` | `no` | — |
 | `POST` | `/api/persons/{person_id}/deactivate` | `any_auth` | `enroll` | `no` | — |
+| `GET` | `/api/persons/{person_id}/delete-preview` | `any_auth` | `enroll` | `no` | Preview person deletion impact (demo allows enroll permission; operational requires admin) |
+| `GET` | `/api/persons/{person_id}/embeddings` | `any_auth` | `biometric_view` | `no` | — |
+| `POST` | `/api/persons/{person_id}/embeddings` | `any_auth` | `enroll` | `no` | — |
+| `DELETE` | `/api/persons/{person_id}/embeddings/{embedding_id}` | `any_auth` | `enroll` | `no` | — |
+| `GET` | `/api/persons/{person_id}/embeddings/{embedding_id}/image` | `any_auth` | `biometric_view` | `no` | — |
 | `POST` | `/api/persons/{person_id}/enroll` | `any_auth` | `enroll` | `no` | — |
 | `POST` | `/api/persons/{person_id}/erase` | `admin_only` | `—` | `no` | — |
 | `GET` | `/api/persons/{person_id}/erase/preview` | `admin_only` | `—` | `no` | — |
@@ -103,9 +104,9 @@ Generated automatically by `python -m app.cli authz-matrix --write` from the reg
 | `GET` | `/api/persons/{person_id}/reference-image` | `any_auth` | `biometric_view` | `no` | — |
 | `GET` | `/api/persons/{person_id}/thumbnail` | `any_auth` | `biometric_view` | `no` | — |
 | `GET` | `/api/persons/{person_id}/timeline` | `any_auth` | `—` | `yes` | — |
-| `GET` | `/api/persons/{person_id}/timeline/map` | `any_auth` | `—` | `yes` | — |
 | `GET` | `/api/processing/sessions` | `any_auth` | `—` | `yes` | — |
 | `GET` | `/api/processing/sessions/{session_id}` | `any_auth` | `—` | `yes` | — |
+| `POST` | `/api/processing/sessions/{session_id}/stop` | `any_auth` | `processing_control` | `yes` | — |
 | `GET` | `/api/processing/status` | `any_auth` | `—` | `yes` | — |
 | `GET` | `/api/reports/camera` | `any_auth` | `—` | `yes` | — |
 | `GET` | `/api/reports/date` | `any_auth` | `—` | `yes` | — |
@@ -117,6 +118,7 @@ Generated automatically by `python -m app.cli authz-matrix --write` from the reg
 | `PATCH` | `/api/settings/live-overlay` | `admin_only` | `—` | `no` | Update live frame overlay display settings |
 | `GET` | `/api/settings/matching` | `admin_only` | `—` | `no` | View matching calibration thresholds |
 | `PATCH` | `/api/settings/matching` | `admin_only` | `—` | `no` | Update matching calibration thresholds |
+| `POST` | `/api/settings/reextract-embeddings` | `admin_only` | `—` | `no` | Re-extract active reference face embeddings with currently configured recognition model |
 | `GET` | `/api/settings/review-policy` | `admin_only` | `—` | `no` | View effective review policy ('required' or 'optional') |
 | `PATCH` | `/api/settings/review-policy` | `admin_only` | `—` | `no` | Switch review policy in demo mode (locked to 'required' in operational mode) |
 | `GET` | `/api/system/health` | `public` | `—` | `no` | System health, SQLite runtime PRAGMA/storage metrics, and engine readiness (no secrets or PII) |
@@ -126,6 +128,16 @@ Generated automatically by `python -m app.cli authz-matrix --write` from the reg
 | `POST` | `/api/users` | `admin_only` | `—` | `no` | Create operator/admin account with explicit password/temp password |
 | `PATCH` | `/api/users/{user_id}` | `admin_only` | `—` | `no` | Update display name, role, active state, camera_scope/camera_ids, or 4 permissions (revokes sessions on change) |
 | `POST` | `/api/users/{user_id}/reset-password` | `admin_only` | `—` | `no` | Generate temporary password, set must_change_password, revoke sessions |
+| `GET` | `/api/videos` | `any_auth` | `—` | `yes` | — |
+| `POST` | `/api/videos/upload` | `any_auth` | `processing_control` | `yes` | Upload and probe recorded video file into Video Processing library |
+| `DELETE` | `/api/videos/{media_id}` | `any_auth` | `processing_control` | `yes` | — |
+| `PATCH` | `/api/videos/{media_id}` | `any_auth` | `processing_control` | `yes` | — |
+| `GET` | `/api/videos/{media_id}/overlay` | `any_auth` | `—` | `yes` | Persisted DetectionSample replay boxes gated by biometric_view and live_overlay settings |
+| `POST` | `/api/videos/{media_id}/playback-ticket` | `any_auth` | `—` | `yes` | Mints short-lived JWT playback ticket bound to user + auth_session + media_id |
+| `POST` | `/api/videos/{media_id}/process` | `any_auth` | `processing_control` | `yes` | — |
+| `POST` | `/api/videos/{media_id}/select-active` | `any_auth` | `processing_control` | `yes` | — |
+| `GET` | `/api/videos/{media_id}/stream` | `media_ticket` | `—` | `yes` | HTTP Range video streaming authenticated via short-lived ?ticket= or Bearer JWT |
+| `POST` | `/api/videos/{media_id}/time-overlay/detect` | `any_auth` | `processing_control` | `yes` | Detect and verify on-screen CCTV clock overlay using RapidOCR |
 | `POST` | `/api/ws-ticket` | `any_auth` | `—` | `no` | Issues single-use 30s WebSocket ticket bound to auth_session_id and camera scope |
 | `WS` | `/ws/frames/{camera_id}` | `ws_ticket` | `—` | `yes` | Ticket enforces camera scope at ticket issuance and WS handshake; closes on revocation |
 | `WS` | `/ws/mobile/{session_id}` | `ws_ticket` | `—` | `yes` | Ticket binds session ownership + camera scope; closes on revocation |

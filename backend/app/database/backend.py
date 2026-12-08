@@ -16,6 +16,7 @@ from app.database import sqlite_support
 _T = TypeVar("_T")
 
 SqliteMaintenanceBlockedError = sqlite_support.SqliteMaintenanceBlockedError
+short_sqlite_busy_timeout = sqlite_support.short_sqlite_busy_timeout
 
 
 def is_sqlite_url(database_url: str | None) -> bool:
@@ -75,6 +76,7 @@ def write_with_retry(
     *,
     max_retries: int | None = None,
     immediate: bool = True,
+    stop_event: Any = None,
 ) -> _T:
     """Execute a short write unit with retry handling on SQLite."""
     if sqlite_support.is_sqlite_session(db):
@@ -83,6 +85,7 @@ def write_with_retry(
             fn,
             max_retries=max_retries,
             immediate=immediate,
+            stop_event=stop_event,
         )
 
     try:

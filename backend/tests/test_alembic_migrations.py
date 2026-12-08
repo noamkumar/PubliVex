@@ -50,16 +50,16 @@ def test_alembic_upgrade_head_and_downgrade_base(tmp_path: Path, monkeypatch):
             "alerts",
             "erasure_records",
             "retention_runs",
-            "floor_plans",
-            "camera_placements",
             "report_exports",
             "alembic_version",
         }
         assert expected.issubset(tables)
+        assert "floor_plans" not in tables
+        assert "camera_placements" not in tables
         vs_cols = {row[1] for row in conn.execute("PRAGMA table_info(video_sources)").fetchall()}
         assert {"sample_fps", "max_frame_side"}.issubset(vs_cols)
         cam_cols = {row[1] for row in conn.execute("PRAGMA table_info(cameras)").fetchall()}
-        assert {"clock_offset_seconds", "clock_note"}.issubset(cam_cols)
+        assert {"clock_offset_seconds", "clock_note", "deleted_at", "deleted_by", "original_code"}.issubset(cam_cols)
         mo_cols = {row[1] for row in conn.execute("PRAGMA table_info(media_objects)").fetchall()}
         assert {"delete_state", "deleted_at", "purge_reason"}.issubset(mo_cols)
         ps_cols = {row[1] for row in conn.execute("PRAGMA table_info(processing_sessions)").fetchall()}
@@ -85,6 +85,8 @@ def test_alembic_upgrade_head_and_downgrade_base(tmp_path: Path, monkeypatch):
             "ix_detections_person_event_time",
             "ix_detections_review_created",
             "ix_detections_person_time_id",
+            "ix_detections_created_id",
+            "ix_detections_event_created_id",
         }.issubset(det_idx)
     finally:
         conn.close()
@@ -363,6 +365,7 @@ def test_populated_0007_to_0008_upgrade_and_downgrade(tmp_path: Path, monkeypatc
         settings=Settings(DATABASE_URL=db_url, BACKUP_DIR=str(backup_dir), DB_VACUUM_ON_UPGRADE=True),
         database_url=db_url,
         backup_dir=backup_dir,
+        revision="0008_phase9_ops_maps_reports",
     )
     assert res["integrity_ok"] is True
     assert res["foreign_key_ok"] is True
@@ -698,7 +701,7 @@ def test_migration_0009_to_0010_populates_operator_scope_permissions_and_downgra
     finally:
         conn.close()
 
-    command.upgrade(cfg, "head")
+    command.upgrade(cfg, "0011_phase10u1_video_processing")
 
     conn = sqlite3.connect(db_path)
     try:
@@ -736,3 +739,458 @@ def test_migration_0009_to_0010_populates_operator_scope_permissions_and_downgra
     finally:
         conn.close()
 
+
+def test_migration_0010_to_0011_preserves_data_indexes_and_downgrades(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Verify populated 0010 -> 0011 upgrade preserves media/sessions/partial indexes, supports detection_samples, and downgrades cleanly."""
+    from app.database.base import Base
+    from app.database.schema_expectations import EXPECTED_INDEXES_BY_TABLE
+
+    backend_dir = Path(__file__).resolve().parents[1]
+    db_path = tmp_path / "pop_0010.db"
+    db_url = f"sqlite:///{db_path.as_posix()}"
+    monkeypatch.setenv("DATABASE_URL", db_url)
+
+    cfg = Config(str(backend_dir / "alembic.ini"))
+    cfg.set_main_option("script_location", str(backend_dir / "app" / "database" / "alembic"))
+    cfg.set_main_option("sqlalchemy.url", db_url)
+    command.upgrade(cfg, "0010_phase10a_security_hardening")
+
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute(
+            "INSERT INTO users (id, username, password_hash, role, is_active, created_at) "
+            "VALUES (1, 'admin', 'h1', 'admin', 1, '2026-12-01T08:00:00Z')"
+        )
+        conn.execute(
+            "INSERT INTO facilities (id, name, facility_type, created_at) "
+            "VALUES (1, 'Fac', 'custom', '2026-12-01T08:00:00Z')"
+        )
+        conn.execute(
+            "INSERT INTO locations (id, facility_id, name, location_type, is_active, created_at) "
+            "VALUES (1, 1, 'Gate', 'zone', 1, '2026-12-01T08:00:00Z')"
+        )
+        conn.execute(
+            "INSERT INTO cameras (id, camera_code, name, source_type, source_mode, location_id, is_enabled, status, clock_offset_seconds, created_at, updated_at) "
+            "VALUES (1, 'CAM-REC-01', 'Recorded 1', 'CCTV', 'RECORDED', 1, 1, 'configured', 0, '2026-12-01T08:00:00Z', '2026-12-01T08:00:00Z')"
+        )
+        conn.execute(
+            "INSERT INTO media_objects (id, storage_key, media_type, mime_type, size_bytes, checksum, original_filename, is_encrypted, is_active, delete_state, created_at) "
+            "VALUES (1, 'k0010', 'video', 'video/mp4', 1024, 'sha', 'clip.mp4', 0, 1, 'active', '2026-12-01T08:00:00Z')"
+        )
+        conn.execute(
+            "INSERT INTO processing_sessions (id, camera_id, source_type, source_mode, status, sample_fps, max_frame_side, recording_time_unknown, frames_decoded, frames_sampled, frames_dropped, timestamp_anomalies, reconnect_count, started_at, started_by, analysis_enabled, frames_analyzed, frames_dropped_before_analysis, frames_skipped_busy, faces_detected, faces_evaluated, faces_low_quality, faces_skipped_cap, no_match_count, candidates_created, engine_errors, tracks_created, tracks_with_events, tracker_resets, analysis_state) "
+            "VALUES ('sess-10', 1, 'CCTV', 'RECORDED', 'completed', 2.0, 960, 1, 10, 5, 0, 0, 0, '2026-12-01T08:05:00Z', 1, 1, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 'completed')"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    command.upgrade(cfg, "0011_phase10u1_video_processing")
+
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("PRAGMA foreign_keys=ON")
+        assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        assert "detection_samples" in tables
+        mo_row = conn.execute(
+            "SELECT title, recording_time_unknown FROM media_objects WHERE id = 1"
+        ).fetchone()
+        assert mo_row == (None, 1)
+        ps_row = conn.execute(
+            "SELECT upload_media_id FROM processing_sessions WHERE id = 'sess-10'"
+        ).fetchone()
+        assert ps_row == (None,)
+        # Partial index survived batch alter on processing_sessions
+        idx_names = {r[1] for r in conn.execute("PRAGMA index_list(processing_sessions)").fetchall()}
+        assert "uq_processing_sessions_one_active_per_camera" in idx_names
+        assert "ix_processing_sessions_upload_media_id" in idx_names
+
+        orm_indexes = {t.name: {i.name for i in t.indexes if i.name} for t in Base.metadata.sorted_tables}
+        assert orm_indexes == EXPECTED_INDEXES_BY_TABLE
+    finally:
+        conn.close()
+
+    command.downgrade(cfg, "0010_phase10a_security_hardening")
+    conn = sqlite3.connect(db_path)
+    try:
+        tables_after = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        assert "detection_samples" not in tables_after
+        assert conn.execute("SELECT original_filename FROM media_objects WHERE id = 1").fetchone()[0] == "clip.mp4"
+    finally:
+        conn.close()
+
+
+
+
+
+def test_migration_0011_to_0012_adds_erasure_samples_count_and_downgrades(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Verify populated 0011 -> 0012 adds erasure_records.samples_deleted cleanly and downgrades back to 0011."""
+    from alembic import command
+    from alembic.config import Config
+    import sqlalchemy as sa
+    from app.database import backend as db_backend
+    from app.database.schema_expectations import (
+        EXPECTED_INDEXES_BY_TABLE,
+        EXPECTED_UNIQUE_SIGNATURES_BY_TABLE,
+    )
+
+    db_path = tmp_path / "pop_0011.db"
+    db_url = f"sqlite:///{db_path.as_posix()}"
+    monkeypatch.setenv("DATABASE_URL", db_url)
+
+    backend_dir = Path(__file__).resolve().parents[1]
+    cfg = Config(str(backend_dir / "alembic.ini"))
+    cfg.set_main_option("script_location", str(backend_dir / "app" / "database" / "alembic"))
+    cfg.set_main_option("sqlalchemy.url", db_url)
+
+    command.upgrade(cfg, "0011_phase10u1_video_processing")
+
+    eng = sa.create_engine(db_url)
+    with eng.begin() as conn:
+        conn.execute(sa.text("PRAGMA foreign_keys = ON"))
+        conn.execute(
+            sa.text(
+                "INSERT INTO users (id, username, password_hash, role, is_active, created_at) "
+                "VALUES (1, 'admin', 'hash', 'admin', 1, '2026-12-01T08:00:00Z')"
+            )
+        )
+        conn.execute(
+            sa.text(
+                "INSERT INTO erasure_records "
+                "(id, erasure_ref, erased_person_id, erased_by, reason_category, reason, "
+                "embeddings_deleted, media_marked, detections_deleted, reviews_deleted, tracks_deleted, alerts_deleted, "
+                "db_verified_clean, raw_bytes_verified_clean, created_at) "
+                "VALUES (1, 'erase-0011', 7, 1, 'request', 'redacted', 1, 2, 3, 1, 1, 0, 1, 1, '2026-12-01T08:05:00Z')"
+            )
+        )
+    eng.dispose()
+
+    command.upgrade(cfg, "0012_detection_samples_erasure")
+
+    eng_after = sa.create_engine(db_url)
+    try:
+        cols = [c["name"] for c in sa.inspect(eng_after).get_columns("erasure_records")]
+        assert "samples_deleted" in cols
+        with eng_after.connect() as conn:
+            val = conn.execute(sa.text("SELECT samples_deleted FROM erasure_records WHERE id = 1")).scalar()
+            assert val == 0
+            fk_issues = conn.execute(sa.text("PRAGMA foreign_key_check")).fetchall()
+            assert fk_issues == []
+            rev = conn.execute(sa.text("SELECT version_num FROM alembic_version LIMIT 1")).scalar()
+            assert rev == "0012_detection_samples_erasure"
+            erasure_idxs = {r[1] for r in conn.execute(sa.text("PRAGMA index_list(erasure_records)")).fetchall()}
+            assert {"ix_erasure_records_erasure_ref", "ix_erasure_records_erased_by", "ix_erasure_records_created_at"}.issubset(erasure_idxs)
+    finally:
+        eng_after.dispose()
+
+    command.downgrade(cfg, "0011_phase10u1_video_processing")
+    eng_down = sa.create_engine(db_url)
+    try:
+        cols_down = [c["name"] for c in sa.inspect(eng_down).get_columns("erasure_records")]
+        assert "samples_deleted" not in cols_down
+        with eng_down.connect() as conn:
+            assert conn.execute(sa.text("PRAGMA foreign_key_check")).fetchall() == []
+            rev_down = conn.execute(sa.text("SELECT version_num FROM alembic_version LIMIT 1")).scalar()
+            assert rev_down == "0011_phase10u1_video_processing"
+    finally:
+        eng_down.dispose()
+
+
+
+def test_migration_0012_to_0013_u2_schema_indexes_and_downgrade(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Verify populated 0012 -> 0013 upgrades schema/indexes cleanly (system cameras, multi-photo, partial session indexes, OCR fields) and downgrades."""
+    import sqlite3
+    from alembic import command
+    from alembic.config import Config
+    import sqlalchemy as sa
+    from sqlalchemy.orm import sessionmaker as _sm
+    from app.database import backend as db_backend
+    from app.database.schema_expectations import (
+        EXPECTED_INDEXES_BY_TABLE,
+        EXPECTED_UNIQUE_SIGNATURES_BY_TABLE,
+    )
+
+    db_path = tmp_path / "pop_0012.db"
+    db_url = f"sqlite:///{db_path.as_posix()}"
+    monkeypatch.setenv("DATABASE_URL", db_url)
+
+    backend_dir = Path(__file__).resolve().parents[1]
+    cfg = Config(str(backend_dir / "alembic.ini"))
+    cfg.set_main_option("script_location", str(backend_dir / "app" / "database" / "alembic"))
+    cfg.set_main_option("sqlalchemy.url", db_url)
+
+    command.upgrade(cfg, "0012_detection_samples_erasure")
+
+    # Populate representative 0012 rows
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute(
+            "INSERT INTO users (id, username, password_hash, role, is_active, created_at) "
+            "VALUES (1, 'admin', 'hash', 'admin', 1, '2026-12-01T08:00:00Z')"
+        )
+        conn.execute("INSERT INTO facilities (id, name, facility_type, created_at) VALUES (1, 'Site', 'transit', '2026-12-01T08:00:00Z')")
+        conn.execute("INSERT INTO locations (id, facility_id, name, location_type, is_active, created_at) VALUES (1, 1, 'Gate', 'entry', 1, '2026-12-01T08:00:00Z')")
+        conn.execute(
+            "INSERT INTO cameras (id, camera_code, name, source_type, source_mode, location_id, is_enabled, status, clock_offset_seconds, created_at, updated_at) "
+            "VALUES (1, 'CAM-1', 'Cam 1', 'CCTV', 'LIVE', 1, 1, 'configured', 0, '2026-12-01T08:00:00Z', '2026-12-01T08:00:00Z')"
+        )
+        conn.execute(
+            "INSERT INTO media_objects (id, storage_key, media_type, mime_type, size_bytes, checksum, is_encrypted, is_active, delete_state, created_at) "
+            "VALUES (1, 'v1', 'video', 'video/mp4', 100, 'chk', 0, 1, 'active', '2026-12-01T08:00:00Z'), "
+            "(2, 'r1', 'reference_face', 'application/octet-stream', 50, 'rchk1', 1, 1, 'active', '2026-12-01T08:00:00Z'), "
+            "(3, 'r2', 'reference_face', 'application/octet-stream', 50, 'rchk2', 1, 1, 'active', '2026-12-01T08:00:00Z')"
+        )
+        conn.execute(
+            "INSERT INTO persons (id, case_ref, display_name, case_type, status, created_by, created_at, updated_at) "
+            "VALUES (1, 'CASE-U2-1', 'Multi Photo User', 'missing_child', 'active', 1, '2026-12-01T08:00:00Z', '2026-12-01T08:00:00Z')"
+        )
+        conn.execute(
+            "INSERT INTO face_embeddings "
+            "(id, person_id, vector_data, dimension, model_name, model_version, detector_name, detector_version, "
+            "alignment_spec, embedding_normalization, similarity_metric, det_score, bbox_json, quality_json, source_media_id, "
+            "enrolled_by, authorization_confirmed, warnings_acknowledged, is_active, created_at) "
+            "VALUES (1, 1, X'0102', 512, 'buffalo_l', 'v1', 'retinaface', 'det1', 'arcface', 'l2', 'cosine', 0.99, '{}', '{}', 2, 1, 1, 0, 1, '2026-12-01T08:00:00Z')"
+        )
+        conn.execute(
+            "INSERT INTO processing_sessions "
+            "(id, camera_id, source_type, source_mode, status, sample_fps, max_frame_side, playback_speed, "
+            "recording_time_unknown, upload_media_id, frames_decoded, frames_sampled, frames_dropped, "
+            "timestamp_anomalies, reconnect_count, started_at, started_by, analysis_enabled, frames_analyzed, "
+            "frames_dropped_before_analysis, frames_skipped_busy, faces_detected, faces_evaluated, "
+            "faces_low_quality, faces_skipped_cap, no_match_count, candidates_created, engine_errors, "
+            "tracks_created, tracks_with_events, tracker_resets, analysis_state) "
+            "VALUES ('sess-live-0012', 1, 'CCTV', 'LIVE', 'running', 2.0, 960, NULL, 0, NULL, 0,0,0,0,0, '2026-12-01T08:00:00Z', 1, 1, 0,0,0,0,0,0,0,0,0,0,0,0,0,'running')"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    command.upgrade(cfg, "0013_phase10u2_overlays_ocr_profiles")
+
+    eng = sa.create_engine(db_url)
+    try:
+        insp = sa.inspect(eng)
+        assert "is_system" in [c["name"] for c in insp.get_columns("cameras")]
+        assert "time_meta_json" in [c["name"] for c in insp.get_columns("detections")]
+        ps_cols = {c["name"] for c in insp.get_columns("processing_sessions")}
+        assert {"session_mode", "match_profile", "ocr_enabled", "ocr_roi_json", "ocr_date_format", "ocr_timezone", "ocr_verdict", "ocr_fit_json"}.issubset(ps_cols)
+
+        Local = _sm(bind=eng, autoflush=False, autocommit=False)
+        with Local() as db_sess:
+            u2_expected_idx = {
+                **EXPECTED_INDEXES_BY_TABLE,
+                "alerts": EXPECTED_INDEXES_BY_TABLE["alerts"] - {"ix_alerts_created_id"},
+                "cameras": EXPECTED_INDEXES_BY_TABLE["cameras"] - {"ix_cameras_deleted_at"},
+                "detections": EXPECTED_INDEXES_BY_TABLE["detections"]
+                - {"ix_detections_created_id", "ix_detections_event_created_id"},
+            }
+            missing = db_backend.check_required_indexes(
+                db_sess,
+                u2_expected_idx,
+                EXPECTED_UNIQUE_SIGNATURES_BY_TABLE,
+            )
+            assert missing == []
+
+        with eng.begin() as c2:
+            rev = c2.execute(sa.text("SELECT version_num FROM alembic_version LIMIT 1")).scalar()
+            assert rev == "0013_phase10u2_overlays_ocr_profiles"
+            assert c2.execute(sa.text("PRAGMA foreign_key_check")).fetchall() == []
+            # Upgraded LIVE session backfilled to 'live_paced'
+            assert c2.execute(sa.text("SELECT session_mode FROM processing_sessions WHERE id='sess-live-0012'")).scalar() == "live_paced"
+
+            # Verify partial index split: same camera can host BOTH 1 active LIVE + 1 active VIDEO session simultaneously,
+            # while duplicate active VIDEO on same (camera_id, upload_media_id) is rejected!
+            c2.execute(
+                sa.text(
+                    "INSERT INTO processing_sessions "
+                    "(id, camera_id, source_type, source_mode, session_mode, status, sample_fps, max_frame_side, "
+                    "recording_time_unknown, upload_media_id, frames_decoded, frames_sampled, frames_dropped, "
+                    "timestamp_anomalies, reconnect_count, started_at, started_by, analysis_enabled, frames_analyzed, "
+                    "frames_dropped_before_analysis, frames_skipped_busy, faces_detected, faces_evaluated, "
+                    "faces_low_quality, faces_skipped_cap, no_match_count, candidates_created, engine_errors, "
+                    "tracks_created, tracks_with_events, tracker_resets, analysis_state) "
+                    "VALUES ('sess-vid-0013', 1, 'CCTV', 'RECORDED', 'batch', 'running', 2.0, 960, 1, 1, 0,0,0,0,0, '2026-12-01T08:01:00Z', 1, 1, 0,0,0,0,0,0,0,0,0,0,0,0,0,'running')"
+                )
+            )
+            with pytest.raises(sa.exc.IntegrityError):
+                c2.execute(
+                    sa.text(
+                        "INSERT INTO processing_sessions "
+                        "(id, camera_id, source_type, source_mode, session_mode, status, sample_fps, max_frame_side, "
+                        "recording_time_unknown, upload_media_id, frames_decoded, frames_sampled, frames_dropped, "
+                        "timestamp_anomalies, reconnect_count, started_at, started_by, analysis_enabled, frames_analyzed, "
+                        "frames_dropped_before_analysis, frames_skipped_busy, faces_detected, faces_evaluated, "
+                        "faces_low_quality, faces_skipped_cap, no_match_count, candidates_created, engine_errors, "
+                        "tracks_created, tracks_with_events, tracker_resets, analysis_state) "
+                        "VALUES ('sess-vid-dup', 1, 'CCTV', 'RECORDED', 'batch', 'running', 2.0, 960, 1, 1, 0,0,0,0,0, '2026-12-01T08:02:00Z', 1, 1, 0,0,0,0,0,0,0,0,0,0,0,0,0,'running')"
+                    )
+                )
+
+        # Verify second active face embedding allowed on same person with distinct source_media_id,
+        # while duplicate (person_id, source_media_id) is rejected!
+        with eng.begin() as c3:
+            c3.execute(
+                sa.text(
+                    "INSERT INTO face_embeddings "
+                    "(id, person_id, vector_data, dimension, model_name, model_version, detector_name, detector_version, "
+                    "alignment_spec, embedding_normalization, similarity_metric, det_score, bbox_json, quality_json, source_media_id, "
+                    "enrolled_by, authorization_confirmed, warnings_acknowledged, is_active, created_at) "
+                    "VALUES (2, 1, X'0304', 512, 'buffalo_l', 'v1', 'retinaface', 'det1', 'arcface', 'l2', 'cosine', 0.98, '{}', '{}', 3, 1, 1, 0, 1, '2026-12-01T08:05:00Z')"
+                )
+            )
+            c3.execute(
+                sa.text(
+                    "INSERT INTO detections "
+                    "(person_id, case_ref_snapshot, camera_id, camera_code_snapshot, camera_name_snapshot, "
+                    "facility_snapshot, location_path_snapshot, processing_session_id, timestamp_source, time_meta_json, "
+                    "ingested_at, similarity_score, threshold_used, ambiguous, uncertain, model_name, model_version, "
+                    "detector_version, alignment_spec, face_px, det_score, bbox_json, sighting_count, evidence_replacements, "
+                    "track_conflict, review_status, evidence_state, created_at, updated_at) "
+                    "VALUES (1, 'CASE-U2-1', 1, 'CAM-1', 'Cam 1', 'Site', 'Gate', 'sess-vid-0013', 'video_overlay_ocr', "
+                    "'{\"mode\":\"direct\"}', '2026-12-01T08:05:00Z', 0.85, 0.45, 0, 0, 'buffalo_l', 'v1', 'det1', 'arcface', "
+                    "90.0, 0.95, '{}', 1, 0, 0, 'pending', 'active', '2026-12-01T08:05:00Z', '2026-12-01T08:05:00Z')"
+                )
+            )
+    finally:
+        eng.dispose()
+
+    # Clean downgrade back to 0012
+    command.downgrade(cfg, "0012_detection_samples_erasure")
+    eng_down = sa.create_engine(db_url)
+    try:
+        insp_d = sa.inspect(eng_down)
+        assert "is_system" not in [c["name"] for c in insp_d.get_columns("cameras")]
+        assert "time_meta_json" not in [c["name"] for c in insp_d.get_columns("detections")]
+        with eng_down.connect() as cd:
+            assert cd.execute(sa.text("PRAGMA foreign_key_check")).fetchall() == []
+            assert cd.execute(sa.text("SELECT version_num FROM alembic_version LIMIT 1")).scalar() == "0012_detection_samples_erasure"
+    finally:
+        eng_down.dispose()
+
+
+def test_populated_0014_to_0015_u4_migration_and_downgrade(tmp_path: Path, monkeypatch) -> None:
+    """Verify 0014 -> 0015 adds U4 detection indexes, normalizes demo stored 'optional' review_policy to 'off' once, and downgrades."""
+    import json
+    from alembic import command
+    from alembic.config import Config
+    import sqlalchemy as sa
+    from sqlalchemy.orm import sessionmaker as _sm
+    from app.database import backend as db_backend
+    from app.database.schema_expectations import (
+        EXPECTED_INDEXES_BY_TABLE,
+        EXPECTED_UNIQUE_SIGNATURES_BY_TABLE,
+    )
+
+    backend_dir = Path(__file__).resolve().parents[1]
+
+    # Case 1: Demo mode with stored review_policy='optional' -> converted once to 'off' + audited
+    db_demo = tmp_path / "pop_0014_demo.db"
+    db_demo_url = f"sqlite:///{db_demo.as_posix()}"
+    monkeypatch.setenv("DATABASE_URL", db_demo_url)
+    monkeypatch.setenv("DEPLOYMENT_MODE", "demo")
+    cfg = Config(str(backend_dir / "alembic.ini"))
+    cfg.set_main_option("script_location", str(backend_dir / "app" / "database" / "alembic"))
+    cfg.set_main_option("sqlalchemy.url", db_demo_url)
+    command.upgrade(cfg, "0014_phase10u3_camera_delete_drop_floorplans")
+
+    eng0 = sa.create_engine(db_demo_url)
+    try:
+        with eng0.begin() as c:
+            c.execute(
+                sa.text(
+                    "INSERT INTO system_settings (key, value_json, updated_at) "
+                    "VALUES ('review_policy', :vj, '2026-12-01T08:00:00Z')"
+                ),
+                {"vj": json.dumps({"policy": "optional", "value": "optional"})},
+            )
+    finally:
+        eng0.dispose()
+
+    command.upgrade(cfg, "0015_phase10u4_u4_updates")
+
+    eng1 = sa.create_engine(db_demo_url)
+    try:
+        Local = _sm(bind=eng1, autoflush=False, autocommit=False)
+        with Local() as db_sess:
+            assert (
+                db_backend.check_required_indexes(
+                    db_sess, EXPECTED_INDEXES_BY_TABLE, EXPECTED_UNIQUE_SIGNATURES_BY_TABLE
+                )
+                == []
+            )
+        with eng1.connect() as c:
+            rev = c.execute(sa.text("SELECT version_num FROM alembic_version LIMIT 1")).scalar()
+            assert rev == "0015_phase10u4_u4_updates"
+            assert c.execute(sa.text("PRAGMA foreign_key_check")).fetchall() == []
+            raw_val = c.execute(
+                sa.text("SELECT value_json FROM system_settings WHERE key = 'review_policy'")
+            ).scalar()
+            assert json.loads(raw_val)["policy"] == "off"
+            audits = c.execute(
+                sa.text(
+                    "SELECT action, entity_id, details FROM audit_logs WHERE action = 'review_policy_migrated'"
+                )
+            ).fetchall()
+            assert len(audits) == 1
+            assert audits[0][1] == "review_policy"
+            assert json.loads(audits[0][2])["converted_count"] == 1
+    finally:
+        eng1.dispose()
+
+    # Clean downgrade back to 0014 removes U4 indexes
+    command.downgrade(cfg, "0014_phase10u3_camera_delete_drop_floorplans")
+    eng_d = sa.create_engine(db_demo_url)
+    try:
+        with eng_d.connect() as cd:
+            assert cd.execute(sa.text("SELECT version_num FROM alembic_version LIMIT 1")).scalar() == "0014_phase10u3_camera_delete_drop_floorplans"
+            idx_names = {r[1] for r in cd.execute(sa.text("PRAGMA index_list(detections)")).fetchall()}
+            assert "ix_detections_created_id" not in idx_names
+            assert "ix_detections_event_created_id" not in idx_names
+    finally:
+        eng_d.dispose()
+
+    # Case 2: Operational mode keeps stored 'optional' untouched so startup gate continues to block it
+    db_op = tmp_path / "pop_0014_op.db"
+    db_op_url = f"sqlite:///{db_op.as_posix()}"
+    monkeypatch.setenv("DATABASE_URL", db_op_url)
+    monkeypatch.setenv("DEPLOYMENT_MODE", "operational")
+    cfg_op = Config(str(backend_dir / "alembic.ini"))
+    cfg_op.set_main_option("script_location", str(backend_dir / "app" / "database" / "alembic"))
+    cfg_op.set_main_option("sqlalchemy.url", db_op_url)
+    command.upgrade(cfg_op, "0014_phase10u3_camera_delete_drop_floorplans")
+    eng_op0 = sa.create_engine(db_op_url)
+    try:
+        with eng_op0.begin() as c:
+            c.execute(
+                sa.text(
+                    "INSERT INTO system_settings (key, value_json, updated_at) "
+                    "VALUES ('review_policy', :vj, '2026-12-01T08:00:00Z')"
+                ),
+                {"vj": json.dumps({"policy": "optional"})},
+            )
+    finally:
+        eng_op0.dispose()
+
+    command.upgrade(cfg_op, "0015_phase10u4_u4_updates")
+    eng_op1 = sa.create_engine(db_op_url)
+    try:
+        with eng_op1.connect() as c:
+            raw_val = c.execute(
+                sa.text("SELECT value_json FROM system_settings WHERE key = 'review_policy'")
+            ).scalar()
+            assert json.loads(raw_val)["policy"] == "optional"
+            audits = c.execute(
+                sa.text("SELECT COUNT(*) FROM audit_logs WHERE action = 'review_policy_migrated'")
+            ).scalar()
+            assert audits == 0
+    finally:
+        eng_op1.dispose()

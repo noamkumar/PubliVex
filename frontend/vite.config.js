@@ -35,11 +35,13 @@ export default defineConfig({
       '/api': {
         target: 'http://127.0.0.1:8000',
         changeOrigin: true,
+        xfwd: true,
       },
       '/ws': {
         target: 'ws://127.0.0.1:8000',
         ws: true,
         changeOrigin: true,
+        xfwd: true,
       },
     },
   },
@@ -48,5 +50,30 @@ export default defineConfig({
     environment: 'jsdom',
     setupFiles: './src/test/setup.js',
     css: false,
+  },
+
+  build: {
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          const norm = id.replaceAll('\\', '/')
+          if (!norm.includes('/node_modules/')) return undefined
+          if (norm.includes('/recharts/') || norm.includes('/d3-') || norm.includes('/victory-vendor/')) {
+            return 'charts-vendor'
+          }
+          if (norm.includes('/@tanstack/')) return 'query-vendor'
+          if (norm.includes('/lucide-react/')) return 'icons-vendor'
+          if (
+            norm.includes('/react-router') ||
+            norm.includes('/react-dom/') ||
+            norm.includes('/react/') ||
+            norm.includes('/scheduler/')
+          ) {
+            return 'react-vendor'
+          }
+          return undefined
+        },
+      },
+    },
   },
 })

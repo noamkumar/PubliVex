@@ -320,7 +320,7 @@ describe('Phase 4 Face Registration & Registered Faces UI', () => {
       page_size: 20,
     })
 
-    const view = renderWithApp('/faces', OPERATOR_USER)
+    const view = renderWithApp('/faces', { ...OPERATOR_USER, deployment_mode: 'operational', review_policy: 'required' })
 
     await waitFor(() => {
       expect(screen.getByText('CASE-2026-011')).toBeInTheDocument()
@@ -392,8 +392,8 @@ describe('Phase 4 Face Registration & Registered Faces UI', () => {
       })
     })
 
-    // Re-enroll Modal requires replace_reason >= 5 chars and authorization
-    fireEvent.click(screen.getAllByRole('button', { name: /Re-enroll Photo/i })[0])
+    // Replace / Re-enroll Modal requires replace_reason >= 5 chars and authorization
+    fireEvent.click(screen.getAllByRole('button', { name: /Replace Photo/i })[0])
     const reenrollInput = screen.getByLabelText(/Reference Photo \(JPG\/PNG/i)
     const replaceFile = new File(['jpg-bytes'], 'clearer.jpg', { type: 'image/jpeg' })
     Object.defineProperty(replaceFile, 'size', { value: 64 * 1024 })

@@ -14,8 +14,9 @@ export function useAsyncData(fetcher) {
 
   useEffect(() => {
     let active = true
+    const controller = typeof AbortController === 'function' ? new AbortController() : null
     Promise.resolve()
-      .then(() => fetcher())
+      .then(() => fetcher({ signal: controller?.signal }))
       .then((result) => {
         if (active) {
           setData(result)
@@ -23,6 +24,9 @@ export function useAsyncData(fetcher) {
         }
       })
       .catch((err) => {
+        if (err?.name === 'AbortError' || controller?.signal?.aborted) {
+          return
+        }
         if (active) {
           setError(err?.message || 'Failed to load data.')
         }
@@ -35,6 +39,13 @@ export function useAsyncData(fetcher) {
 
     return () => {
       active = false
+      if (controller) {
+        try {
+          controller.abort()
+        } catch {
+          // Ignore abort cleanup errors
+        }
+      }
     }
   }, [fetcher, refreshToken])
 

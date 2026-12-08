@@ -13,19 +13,11 @@ vi.mock('../services/api', async (importOriginal) => {
     getAlerts: vi.fn(),
     acknowledgeAlert: vi.fn(),
     resolveOfflineAlert: vi.fn(),
-    getFloorPlans: vi.fn(),
-    uploadFloorPlan: vi.fn(),
-    updateFloorPlan: vi.fn(),
-    replaceFloorPlanImage: vi.fn(),
-    fetchFloorPlanImageBlob: vi.fn(),
-    saveCameraPlacement: vi.fn(),
-    removeCameraPlacement: vi.fn(),
     getCameras: vi.fn(),
     getFacilities: vi.fn(),
     getUsers: vi.fn(),
     getTimelinePersons: vi.fn(),
     getPersonTimeline: vi.fn(),
-    getPersonTimelineMap: vi.fn(),
     getPersonReport: vi.fn(),
     getCameraReport: vi.fn(),
     getDateReport: vi.fn(),
@@ -39,18 +31,15 @@ vi.mock('../services/api', async (importOriginal) => {
   }
 })
 
-const APPROVED_LEGEND = 'Numbers show the order of sightings, not a route. Gaps are unknown.'
 const FORBIDDEN_PHASE9_WORD_RE =
   /(\b(accuracy|detection rate|success rate|identified|match found|match confidence|certified|route|travelled|moved to|heading|current location|currently at|next camera|predicted|tracked person)\b|%)/i
 
 function assertCleanLanguage(container) {
   const raw = container?.textContent || ''
-  const cleaned = raw.replaceAll(APPROVED_LEGEND, '')
-  expect(cleaned).not.toMatch(FORBIDDEN_PHASE9_WORD_RE)
+  expect(raw).not.toMatch(FORBIDDEN_PHASE9_WORD_RE)
 }
 
 function seedDefaultMocks() {
-  api.fetchFloorPlanImageBlob.mockResolvedValue(new Blob([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], { type: 'image/png' }))
   api.fetchDetectionEvidenceBlob.mockResolvedValue(new Blob([new Uint8Array([0xff, 0xd8])], { type: 'image/jpeg' }))
   api.fetchPersonImageBlob.mockResolvedValue(new Blob([new Uint8Array([0xff, 0xd8])], { type: 'image/jpeg' }))
 
@@ -75,7 +64,7 @@ function seedDefaultMocks() {
       facility: { id: 1, name: 'Station Alpha', facility_type: 'railway_station' },
       location: { id: 10, name: 'Concourse', type: 'zone', path: 'Station Alpha / Concourse' },
       source: { protocol: 'UPLOAD', sample_fps: 2.0, max_frame_side: 960 },
-      placement: { status: 'placed', floor_plan_id: 5, floor_plan_name: 'Concourse Map', x_norm: 0.25, y_norm: 0.4 },
+      has_live_stream: false,
     },
     {
       id: 2,
@@ -88,7 +77,7 @@ function seedDefaultMocks() {
       facility: { id: 1, name: 'Station Alpha', facility_type: 'railway_station' },
       location: { id: 10, name: 'Concourse', type: 'zone', path: 'Station Alpha / Concourse' },
       source: { protocol: 'UPLOAD', sample_fps: 2.0, max_frame_side: 960 },
-      placement: { status: 'unplaced' },
+      has_live_stream: false,
     },
     {
       id: 3,
@@ -101,7 +90,7 @@ function seedDefaultMocks() {
       facility: { id: 1, name: 'Station Alpha', facility_type: 'railway_station' },
       location: { id: 10, name: 'Concourse', type: 'zone', path: 'Station Alpha / Concourse' },
       source: { protocol: 'UPLOAD', sample_fps: 2.0, max_frame_side: 960 },
-      placement: { status: 'stale', floor_plan_id: 9, floor_plan_name: 'Old Plan', reason: 'location changed' },
+      has_live_stream: false,
     },
   ])
 
@@ -239,56 +228,6 @@ function seedDefaultMocks() {
     totals: { placed_total: 5, time_unknown_count: 1, verified: 2, pending: 2, rejected: 1 },
   })
 
-  api.getFloorPlans.mockResolvedValue({
-    plans: [
-      {
-        id: 5,
-        facility_id: 1,
-        facility_name: 'Station Alpha',
-        location_id: 10,
-        location_name: 'Concourse',
-        location_path: 'Station Alpha / Concourse',
-        name: 'Concourse Map',
-        width_px: 1200,
-        height_px: 800,
-        sort_order: 0,
-        is_active: true,
-        image_url: '/api/floor-plans/5/image',
-        marker_count: 1,
-        markers: [
-          {
-            camera_id: 1,
-            camera_code: 'CAM-01',
-            name: 'Gate North',
-            status: 'online',
-            x_norm: 0.25,
-            y_norm: 0.4,
-            note: 'Pillar A',
-          },
-        ],
-      },
-    ],
-    unplaced_cameras: [
-      {
-        camera_id: 2,
-        camera_code: 'CAM-02',
-        name: 'Gate South',
-        location_path: 'Station Alpha / Concourse',
-        placement_status: 'unplaced',
-        eligible_floor_plan_ids: [5],
-      },
-    ],
-    stale_placements: [
-      {
-        camera_id: 3,
-        camera_code: 'CAM-03',
-        name: 'Escalator',
-        floor_plan_name: 'Old Plan',
-        reason: 'location changed',
-      },
-    ],
-  })
-
   api.getTimelinePersons.mockResolvedValue({
     items: [{ person_id: 7, case_ref: 'CASE-P9', display_name: 'Priya Nair', case_type: 'missing_adult', status: 'active', total_events: 2 }],
     total: 1,
@@ -315,64 +254,6 @@ function seedDefaultMocks() {
     gaps: [],
     unplaced_events: [],
     camera_records: [],
-  })
-  api.getPersonTimelineMap.mockResolvedValue({
-    person: { person_id: 7, case_ref: 'CASE-P9' },
-    timezone: 'UTC',
-    policy: 'confirmed_and_pending',
-    legend: APPROVED_LEGEND,
-    disclaimer: 'Map disclaimer.',
-    plans: [
-      {
-        plan: { id: 5, name: 'Concourse Map', width_px: 1200, height_px: 800, image_url: '/api/floor-plans/5/image', visit_count: 2 },
-        markers: [
-          {
-            camera: { camera_id: 1, camera_code: 'CAM-01', camera_name: 'Gate North', location_path: 'Station Alpha / Concourse' },
-            x_norm: 0.25,
-            y_norm: 0.4,
-            has_first_sighting: true,
-            has_last_confirmed_sighting: true,
-            visits: [
-              {
-                visit_id: 'v1',
-                order: 1,
-                first_time_local: '2026-12-01 10:00 UTC',
-                last_time_local: '2026-12-01 10:01 UTC',
-                best_similarity_score: 0.81,
-                status_counts: { verified: 1, pending: 0, rejected: 0 },
-                thumbnail_detection_id: 501,
-                sighting_count: 1,
-                is_first_sighting: true,
-                is_last_confirmed_sighting: false,
-              },
-              {
-                visit_id: 'v2',
-                order: 3,
-                first_time_local: '2026-12-01 10:12 UTC',
-                last_time_local: '2026-12-01 10:12 UTC',
-                best_similarity_score: 0.79,
-                status_counts: { verified: 1, pending: 0, rejected: 0 },
-                thumbnail_detection_id: 501,
-                sighting_count: 1,
-                is_first_sighting: false,
-                is_last_confirmed_sighting: true,
-              },
-            ],
-          },
-        ],
-      },
-      {
-        plan: { id: 6, name: 'Platform 1 Map', width_px: 1000, height_px: 600, image_url: '/api/floor-plans/6/image', visit_count: 0 },
-        markers: [],
-      },
-    ],
-    unplaced_cameras: [
-      { camera: { camera_id: 2, camera_code: 'CAM-02', location_path: 'Station Alpha / Concourse' }, reason: 'unplaced', visits: [{ order: 2 }] },
-    ],
-    stale_placements: [
-      { camera: { camera_id: 3, camera_code: 'CAM-03', location_path: 'Station Alpha / Concourse' }, reason: 'location changed', visits: [] },
-    ],
-    unplaced_events: [{ id: 502, camera_code_snapshot: 'CAM-02', timestamp_source: 'unknown' }],
   })
 
   api.getPersonReport.mockResolvedValue({
@@ -509,13 +390,13 @@ describe('Phase 9 UI: Live Dashboard, Alerts & WS Bell, Floor Plans, Tracking Si
     }
   })
 
-  it('renders Live Dashboard with KPIs, timezone switcher, series toggle, compact floor plan, and clean language', async () => {
+  it('renders Live Dashboard with KPIs, timezone switcher, series toggle, and clean language without floor plan card', async () => {
     renderWithApp('/', OPERATOR_USER)
 
     await waitFor(() => {
       expect(screen.getByTestId('dashboard-calibration-chip')).toBeInTheDocument()
-      expect(screen.getByTestId('dashboard-compact-floorplan')).toBeInTheDocument()
     })
+    expect(screen.queryByTestId('dashboard-compact-floorplan')).not.toBeInTheDocument()
 
     expect(within(screen.getByRole('banner')).queryByText('DEMO DATA')).not.toBeInTheDocument()
     const cardsSection = screen.getByLabelText('Dashboard summary cards')
@@ -543,7 +424,7 @@ describe('Phase 9 UI: Live Dashboard, Alerts & WS Bell, Floor Plans, Tracking Si
   it('shows Navbar notification bell, denied browser notification warning, and handles Alerts triage + CAS conflict', async () => {
     window.Notification = { permission: 'denied', requestPermission: vi.fn().mockResolvedValue('denied') }
 
-    renderWithApp('/alerts', OPERATOR_USER)
+    renderWithApp('/alerts', { ...OPERATOR_USER, deployment_mode: 'operational', review_policy: 'required' })
 
     await waitFor(() => {
       expect(screen.getByTestId('alert-card-21')).toBeInTheDocument()
@@ -620,92 +501,6 @@ describe('Phase 9 UI: Live Dashboard, Alerts & WS Bell, Floor Plans, Tracking Si
     await waitFor(() => {
       expect(api.resolveOfflineAlert).toHaveBeenCalledWith(22, 'Replaced PoE switch port', expect.any(String))
     })
-
-    assertCleanLanguage(screen.getByRole('main'))
-  })
-
-  it('restricts Floor Plans to admin, validates upload, supports keyboard arrow placement, and shows placement status on /cameras', async () => {
-    renderWithApp('/floor-plans', OPERATOR_USER)
-    expect(screen.getByRole('heading', { name: 'Access denied' })).toBeInTheDocument()
-    expect(screen.queryByRole('link', { name: 'Floor Plans' })).not.toBeInTheDocument()
-    cleanup()
-
-    renderWithApp('/floor-plans', ADMIN_USER)
-    await waitFor(() => {
-      expect(screen.getByTestId('floorplan-placement-canvas')).toBeInTheDocument()
-    })
-
-    // Aspect ratio lock & keyboard arrow nudge placement
-    const canvas = screen.getByTestId('floorplan-placement-canvas')
-    expect(canvas.style.aspectRatio).toBe('1200 / 800')
-
-    // Pick unplaced CAM-02 and nudge via keyboard arrows from default center
-    fireEvent.change(screen.getByLabelText(/Camera to Place/i), { target: { value: '2' } })
-    canvas.focus()
-    fireEvent.keyDown(canvas, { key: 'ArrowRight' })
-    expect(screen.getByTestId('draft-coords-readout')).toHaveTextContent('x=0.5200, y=0.5000')
-    fireEvent.keyDown(canvas, { key: 'ArrowDown', shiftKey: true })
-    expect(screen.getByTestId('draft-coords-readout')).toHaveTextContent('x=0.5200, y=0.5020')
-
-    api.saveCameraPlacement.mockResolvedValue({ camera_id: 2, floor_plan_id: 5, x_norm: 0.52, y_norm: 0.502 })
-    fireEvent.click(screen.getByTestId('save-placement-button'))
-    await waitFor(() => {
-      expect(api.saveCameraPlacement).toHaveBeenCalledWith(2, {
-        floor_plan_id: 5,
-        x_norm: 0.52,
-        y_norm: 0.502,
-        note: null,
-      })
-    })
-
-    // Validate client-side rejection of invalid floor plan file extension
-    const fileInput = screen.getByLabelText(/Floor Plan Image/i)
-    const badFile = new File(['hello'], 'notes.txt', { type: 'text/plain' })
-    fireEvent.change(fileInput, { target: { files: [badFile] } })
-    expect(screen.getByText(/Unsupported file type\. Upload a PNG or JPEG floor-plan image only\./i)).toBeInTheDocument()
-
-    assertCleanLanguage(screen.getByRole('main'))
-    cleanup()
-
-    // Verify Placement column on Camera Management page
-    renderWithApp('/cameras', ADMIN_USER)
-    await waitFor(() => {
-      expect(screen.getByText('Placed on Concourse Map')).toBeInTheDocument()
-      expect(screen.getByText('Unplaced')).toBeInTheDocument()
-      expect(screen.getByText('Needs re-placement')).toBeInTheDocument()
-    })
-  })
-
-  it('renders Tracking Sighting Map with numbered order markers, exact non-route legend, and ZERO route SVGs', async () => {
-    renderWithApp('/tracking', OPERATOR_USER)
-
-    await waitFor(() => {
-      expect(screen.getByTestId('tracking-map-summary-card')).toBeInTheDocument()
-    })
-    expect(screen.queryByTestId('phase9-map-placeholder')).not.toBeInTheDocument()
-
-    fireEvent.click(screen.getByRole('tab', { name: /Sighting Map/i }))
-    await waitFor(() => {
-      expect(screen.getByTestId('sighting-map-canvas')).toBeInTheDocument()
-    })
-
-    expect(screen.getByTestId('sighting-map-legend')).toHaveTextContent(APPROVED_LEGEND)
-
-    const mapCanvas = screen.getByTestId('sighting-map-canvas')
-    expect(mapCanvas.style.aspectRatio).toBe('1200 / 800')
-    expect(mapCanvas.querySelector('svg line')).toBeNull()
-    expect(mapCanvas.querySelector('svg path')).toBeNull()
-    expect(mapCanvas.querySelector('svg polyline')).toBeNull()
-
-    // Click marker CAM-01 showing #1, 3 -> opens marker visits drawer
-    const markerBtn = screen.getByTestId('map-marker-CAM-01')
-    expect(markerBtn).toHaveTextContent('#1, 3')
-    fireEvent.click(markerBtn)
-    await waitFor(() => {
-      expect(screen.getByTestId('selected-marker-panel')).toBeInTheDocument()
-    })
-    expect(screen.getByText(/Sighting #1/i)).toBeInTheDocument()
-    expect(screen.getByText(/Sighting #3/i)).toBeInTheDocument()
 
     assertCleanLanguage(screen.getByRole('main'))
   })
@@ -790,7 +585,7 @@ describe('Phase 9 UI: Live Dashboard, Alerts & WS Bell, Floor Plans, Tracking Si
     expect(screen.getByTestId('dashboard-calibration-chip')).toHaveTextContent('Calibration: NOT CALIBRATED')
     cleanup()
 
-    for (const route of ['/alerts', '/floor-plans', '/tracking', '/reports']) {
+    for (const route of ['/alerts', '/tracking', '/reports']) {
       renderWithApp(route, ADMIN_USER)
       await waitFor(() => {
         expect(screen.getByRole('main')).toBeInTheDocument()
@@ -832,61 +627,6 @@ describe('Phase 9 UI: Live Dashboard, Alerts & WS Bell, Floor Plans, Tracking Si
     await waitFor(() => {
       expect(window.localStorage.getItem('publivex_notify_desktop')).toBe('true')
     })
-  })
-
-  it('handles Floor Plans click/drag normalized coordinates and renders stale & unplaced panels', async () => {
-    renderWithApp('/floor-plans', ADMIN_USER)
-    await waitFor(() => {
-      expect(screen.getByTestId('floorplan-placement-canvas')).toBeInTheDocument()
-    })
-
-    expect(screen.getAllByText(/CAM-02/).length).toBeGreaterThan(0)
-    expect(screen.getAllByText(/CAM-03/).length).toBeGreaterThan(0)
-
-    fireEvent.change(screen.getByLabelText(/Camera to Place/i), { target: { value: '2' } })
-    const canvas = screen.getByTestId('floorplan-placement-canvas')
-    canvas.getBoundingClientRect = () => ({ left: 100, top: 50, width: 1000, height: 500, right: 1100, bottom: 550 })
-
-    fireEvent.pointerDown(canvas, { clientX: 300, clientY: 150 })
-    fireEvent.pointerMove(canvas, { clientX: 600, clientY: 300 })
-    fireEvent.pointerUp(canvas)
-
-    expect(screen.getByTestId('draft-coords-readout')).toHaveTextContent('x=0.5000, y=0.5000')
-    fireEvent.click(screen.getByTestId('save-placement-button'))
-    await waitFor(() => {
-      expect(api.saveCameraPlacement).toHaveBeenCalledWith(
-        2,
-        expect.objectContaining({ floor_plan_id: 5, x_norm: 0.5, y_norm: 0.5 }),
-      )
-    })
-    assertCleanLanguage(screen.getByRole('main'))
-  })
-
-  it('verifies Tracking Sighting Map percentage coordinates, container aspect ratio, plan switcher counts, and unplaced/stale panels', async () => {
-    renderWithApp('/tracking', OPERATOR_USER)
-    await waitFor(() => {
-      expect(screen.getByRole('tab', { name: /Sighting Map/i })).toBeInTheDocument()
-    })
-    fireEvent.click(screen.getByRole('tab', { name: /Sighting Map/i }))
-    await waitFor(() => {
-      expect(screen.getByTestId('sighting-map-canvas')).toBeInTheDocument()
-    })
-
-    const mapCanvas = screen.getByTestId('sighting-map-canvas')
-    expect(mapCanvas.style.aspectRatio).toBe('1200 / 800')
-    const markerBtn = screen.getByTestId('map-marker-CAM-01')
-    expect(markerBtn.style.left).toBe('25%')
-    expect(markerBtn.style.top).toBe('40%')
-    expect(mapCanvas.querySelectorAll('svg line, svg path, svg polyline').length).toBe(0)
-
-    expect(screen.getAllByText(/Platform 1 Map/).length).toBeGreaterThan(0)
-    expect(screen.getAllByText(/CAM-02/).length).toBeGreaterThan(0)
-    expect(screen.getAllByText(/CAM-03/).length).toBeGreaterThan(0)
-    fireEvent.click(screen.getByRole('button', { name: /Platform 1 Map/i }))
-    await waitFor(() => {
-      expect(screen.getByTestId('sighting-map-canvas').style.aspectRatio).toBe('1000 / 600')
-    })
-    assertCleanLanguage(screen.getByRole('main'))
   })
 
   it('exercises Reports filters/timezone and Admin PDF export with Include Names & Photos warnings', async () => {

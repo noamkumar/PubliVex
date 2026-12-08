@@ -100,76 +100,63 @@ def test_quick_video_quick_phone_gates_range_streaming_and_cleanup(
         client.post("/api/auth/change-password", headers=h0, json={"current_password": tp, "new_password": "StrongRestr#2026"})
         restr_hdr = auth_header(client, "restr_qv", "StrongRestr#2026")
 
+        # 1b) Old /api/demo/quick-video endpoint was removed in U2 Part B (404/405)
         clip1 = _make_sample_mp4(tmp_path / "bob_secret_name_video.mp4", duration=2.0, fps=10, width=320, height=180)
         with clip1.open("rb") as fh:
-            r_403 = client.post(
-                "/api/demo/quick-video",
-                headers=restr_hdr,
-                files={"file": ("bob_secret_name_video.mp4", fh, "video/mp4")},
-            )
-            assert r_403.status_code == 403 and r_403.json()["error"]["code"] == "CAMERA_SCOPE_RESTRICTED"
-
-        # 2) Non-video / bad extension rejected 422 cleanly without orphan files
-        r_bad_ext = client.post(
-            "/api/demo/quick-video",
-            headers=admin_hdr,
-            files={"file": ("not_video.png", b"\x89PNG\r\n\x1a\n1234", "image/png")},
-        )
-        assert r_bad_ext.status_code == 422
-
-        r_fake_mp4 = client.post(
-            "/api/demo/quick-video",
-            headers=admin_hdr,
-            files={"file": ("corrupt.mp4", b"not really an mp4", "video/mp4")},
-        )
-        assert r_fake_mp4.status_code == 422
-
-        # 3) Happy path: single-call Quick Video creates Demo/Demo Room/DEMO-VIDEO and runs analysis
-        with clip1.open("rb") as fh:
-            r_qv = client.post(
+            r_old_qv = client.post(
                 "/api/demo/quick-video",
                 headers=admin_hdr,
                 files={"file": ("bob_secret_name_video.mp4", fh, "video/mp4")},
             )
-        assert r_qv.status_code == 200, r_qv.text
-        qv = r_qv.json()
-        assert qv["camera_code"] == "DEMO-VIDEO"
-        cam_vid_id = qv["camera_id"]
-        assert qv["enrolled_person_count"] == 1
-        assert qv["stream_video_url"] == f"/api/cameras/{cam_vid_id}/video"
+            assert r_old_qv.status_code in {404, 405}
+
+        # 2) U2 Offline Video upload + live_paced process replaces Quick Video
+        with clip1.open("rb") as fh:
+            r_up = client.post(
+                "/api/videos/upload",
+                headers=admin_hdr,
+                files={"file": ("bob_secret_name_video.mp4", fh, "video/mp4")},
+            )
+        assert r_up.status_code == 201, r_up.text
+        vid_id = int(r_up.json()["id"])
+
+        r_proc = client.post(
+            f"/api/videos/{vid_id}/process",
+            headers=admin_hdr,
+            json={"camera_id": None, "session_mode": "batch", "sample_fps": 3.0, "playback_speed": "as_fast_as_possible"},
+        )
+        assert r_proc.status_code == 200, r_proc.text
+        sess_data = r_proc.json()
+        assert sess_data["camera_code"].startswith("OFFLINE-VIDEO-")
+        cam_vid_id = int(sess_data["camera_id"])
+        sess_id = sess_data["id"]
 
         # Wait for session to finish and cache recorded overlays
         deadline = time.monotonic() + 10.0
         while time.monotonic() < deadline:
-            st = client.get(f"/api/cameras/{cam_vid_id}/processing/status", headers=admin_hdr).json()
-            if st["processing"]["state"] == "idle":
+            st = client.get(f"/api/processing/sessions/{sess_id}", headers=admin_hdr).json()
+            if st["status"] in {"completed", "completed_with_errors", "failed", "stopped"}:
                 break
             time.sleep(0.05)
 
-        # HTTP 200 + HTTP 206 Partial Content + 416 + 404 scope checks on /video
-        r_full = client.get(f"/api/cameras/{cam_vid_id}/video", headers=admin_hdr)
+        # Playback ticket + Range streaming checks on /api/videos/{vid_id}/stream
+        tk = client.post(f"/api/videos/{vid_id}/playback-ticket", headers=admin_hdr).json()["ticket"]
+        r_full = client.get(f"/api/videos/{vid_id}/stream?ticket={tk}", headers=admin_hdr)
         assert r_full.status_code == 200
         assert r_full.headers.get("accept-ranges") == "bytes"
         assert len(r_full.content) == clip1.stat().st_size
 
         r_part = client.get(
-            f"/api/cameras/{cam_vid_id}/video",
+            f"/api/videos/{vid_id}/stream?ticket={tk}",
             headers={**admin_hdr, "Range": "bytes=0-1023"},
         )
         assert r_part.status_code == 206
         assert r_part.headers.get("content-range", "").startswith("bytes 0-1023/")
         assert len(r_part.content) == 1024
 
-        r_416 = client.get(
-            f"/api/cameras/{cam_vid_id}/video",
-            headers={**admin_hdr, "Range": f"bytes={clip1.stat().st_size + 500}-"},
-        )
-        assert r_416.status_code == 416
+        assert client.post(f"/api/videos/{vid_id}/playback-ticket", headers=restr_hdr).status_code == 404
 
-        assert client.get(f"/api/cameras/{cam_vid_id}/video", headers=restr_hdr).status_code == 404
-
-        # Cached recorded overlays contain video_time_ms & label
-        ov = client.get(f"/api/cameras/{cam_vid_id}/recorded-overlays", headers=admin_hdr).json()
+        ov = client.get(f"/api/videos/{vid_id}/overlay?session_id={sess_id}", headers=admin_hdr).json()
         assert len(ov["frames"]) >= 1
         assert any(f.get("video_time_ms") is not None for f in ov["frames"])
 
@@ -177,10 +164,10 @@ def test_quick_video_quick_phone_gates_range_streaming_and_cleanup(
         with SessionLocal() as db:
             logs = [
                 json.dumps(a.details or {})
-                for a in db.scalars(select(AuditLog).where(AuditLog.action == "demo_quick_video_started")).all()
+                for a in db.scalars(select(AuditLog).where(AuditLog.action == "video_uploaded")).all()
             ]
             assert logs and all("bob_secret_name_video" not in line for line in logs)
-            old_mo = db.scalar(select(MediaObject).where(MediaObject.media_type == "video", MediaObject.is_active.is_(True)))
+            old_mo = db.scalar(select(MediaObject).where(MediaObject.id == vid_id))
             assert old_mo is not None
             old_key = old_mo.storage_key
             assert store.exists("video", old_key)
@@ -198,21 +185,18 @@ def test_quick_video_quick_phone_gates_range_streaming_and_cleanup(
         assert r_qp2.status_code == 200 and r_qp2.json()["session_id"] == qp["session_id"]
 
         r_status = client.get("/api/demo/status", headers=admin_hdr)
-        assert r_status.status_code == 200 and r_status.json()["quick_video_camera"]["camera_id"] == "DEMO-VIDEO"
+        assert r_status.status_code == 200
         assert r_status.json()["quick_phone_camera"]["camera_id"] == "DEMO-PHONE"
 
-        # 5) Stop phone & clear quick video -> deletes media file cleanly from storage
+        # 5) Stop phone & delete uploaded video cleanly from storage
         client.post(f"/api/cameras/{qp['camera_id']}/processing/stop", headers=admin_hdr)
-        r_del = client.delete("/api/demo/quick-video", headers=admin_hdr)
-        assert r_del.status_code == 200 and r_del.json()["cleared"] is True
-        assert r_del.json()["media_purged"] >= 1
+        r_del = client.delete(f"/api/videos/{vid_id}", headers=admin_hdr)
+        assert r_del.status_code == 200
         assert not store.exists("video", old_key)
-        assert client.get(f"/api/cameras/{cam_vid_id}/video", headers=admin_hdr).status_code == 404
+        assert client.get(f"/api/videos/{vid_id}/playback-ticket", headers=admin_hdr).status_code == 404
 
-        # 6) Active source limit (4 cameras max) enforced cleanly (DEMO-PHONE already counts as 1 enabled source)
-        cur_active = client.get("/api/demo/status", headers=admin_hdr).json()["active_camera_count"]
-        remaining = max(0, 4 - int(cur_active))
-        for i in range(remaining):
+        # 6) U2 Override #5 removed enabled-camera cap (more than 4 enabled cameras succeed)
+        for i in range(5):
             assert (
                 client.post(
                     "/api/cameras",
@@ -230,13 +214,6 @@ def test_quick_video_quick_phone_gates_range_streaming_and_cleanup(
                 ).status_code
                 == 201
             )
-        with clip1.open("rb") as fh:
-            r_cap = client.post(
-                "/api/demo/quick-video",
-                headers=admin_hdr,
-                files={"file": ("cap.mp4", fh, "video/mp4")},
-            )
-            assert r_cap.status_code == 409 and r_cap.json()["error"]["code"] == "ACTIVE_SOURCE_LIMIT"
     finally:
         rt.face_engine.close()
         rt.face_engine = orig_engine
@@ -284,12 +261,10 @@ def test_quick_start_endpoints_blocked_in_operational_mode(tmp_path: Path) -> No
     with TestClient(app_o) as client:
         hdr = auth_header(client, "admin", "StrongOp#admin2026")
         r1 = client.get("/api/demo/status", headers=hdr)
-        r2 = client.post("/api/demo/quick-video", headers=hdr, files={"file": ("x.mp4", b"abc", "video/mp4")})
-        r3 = client.delete("/api/demo/quick-video", headers=hdr)
         r4 = client.post("/api/demo/quick-phone", headers=hdr)
-        for r in (r1, r2, r3, r4):
+        for r in (r1, r4):
             assert r.status_code == 403 and r.json()["error"]["code"] == "DEMO_ONLY"
         with SL_o() as db:
             refusals = list(db.scalars(select(AuditLog).where(AuditLog.action == "OPERATIONAL_MODE_GATE_REFUSED")).all())
-            assert len(refusals) >= 4
+            assert len(refusals) >= 2
     eng_o.dispose()

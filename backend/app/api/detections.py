@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+from types import SimpleNamespace
 
-from fastapi import APIRouter, Depends, Query, Response
+from fastapi import APIRouter, Depends, Query, Request, Response
 from sqlalchemy.orm import Session
 
 from app.auth.access import CameraScope, get_camera_scope, require_permission
@@ -27,6 +28,7 @@ def list_detections(
     q: str | None = Query(default=None, max_length=120),
     person: str | None = Query(default=None, max_length=100),
     camera_id: int | None = Query(default=None),
+    source: str | None = Query(default=None),
     date_from: str | None = Query(default=None),
     date_to: str | None = Query(default=None),
     min_score: float | None = Query(default=None, ge=-1.0, le=1.0),
@@ -35,18 +37,20 @@ def list_detections(
     session_id: str | None = Query(default=None, max_length=64),
     ambiguous: bool | None = Query(default=None),
     uncertain: bool | None = Query(default=None),
-    sort: str = Query(default="newest", pattern="^(newest|score_desc|uncertain_first)$"),
+    sort: str = Query(default="newest", pattern="^(newest|oldest|score_desc|uncertain_first)$"),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=50),
     _current_user: User = Depends(get_current_user),
     scope: CameraScope = Depends(get_camera_scope),
     db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
 ) -> DetectionListResponse:
     return detection_service.list_detections_sync(
         db,
         q=q,
         person=person,
         camera_id=camera_id,
+        source=source,
         date_from=date_from,
         date_to=date_to,
         min_score=min_score,
@@ -59,6 +63,7 @@ def list_detections(
         page=page,
         page_size=page_size,
         scope=scope,
+        settings=settings,
     )
 
 
@@ -90,37 +95,53 @@ def get_detection_detail(
     settings: Settings = Depends(get_settings),
 ) -> DetectionDetailOut:
     return detection_service.get_detection_detail_sync(
-        db, detection_id, storage_backend=settings.STORAGE_BACKEND, scope=scope
+        db, detection_id, storage_backend=settings.STORAGE_BACKEND, scope=scope, settings=settings
     )
 
 
 @router.get("/api/detections/{detection_id}/evidence")
 async def get_detection_evidence(
+    request: Request,
     detection_id: int,
+    max_side: int | None = Query(default=None, ge=32, le=1024),
     current_user: User = Depends(require_permission("biometric_view")),
     scope: CameraScope = Depends(get_camera_scope),
+    db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
     runtime: MobileRuntime = Depends(get_mobile_runtime),
 ) -> Response:
-    def _run() -> bytes:
-        with runtime.session_factory() as db:
-            return detection_service.get_decrypted_detection_evidence_sync(
-                db,
+    from app.services.thumb_cache import etag_matches  # noqa: PLC0415
+
+    if_none_match = request.headers.get("if-none-match")
+    actor_ref = SimpleNamespace(
+        id=int(current_user.id),
+        username=str(current_user.username),
+        role=str(current_user.role),
+    )
+    if db.in_transaction():
+        db.rollback()
+    db.close()
+
+    def _run() -> tuple[bytes, str]:
+        with runtime.session_factory() as thread_db:
+            return detection_service.get_cached_detection_evidence_sync(
+                thread_db,
                 detection_id=detection_id,
-                actor=current_user,
+                actor=actor_ref,
                 settings=settings,
                 scope=scope,
+                max_side=max_side,
             )
 
-    jpeg_bytes = await asyncio.to_thread(_run)
-    return Response(
-        content=jpeg_bytes,
-        media_type="image/jpeg",
-        headers={
-            "Cache-Control": "no-store",
-            "X-Content-Type-Options": "nosniff",
-        },
-    )
+    jpeg_bytes, etag = await asyncio.to_thread(_run)
+    hdrs = {
+        "Cache-Control": "no-store",
+        "ETag": etag,
+        "X-Content-Type-Options": "nosniff",
+    }
+    if etag_matches(if_none_match, etag):
+        return Response(status_code=304, headers=hdrs)
+    return Response(content=jpeg_bytes, media_type="image/jpeg", headers=hdrs)
 
 
 @router.post("/api/detections/{detection_id}/review", response_model=DetectionDetailOut)
@@ -130,6 +151,7 @@ async def review_detection(
     current_user: User = Depends(require_permission("review")),
     scope: CameraScope = Depends(get_camera_scope),
     db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
     runtime: MobileRuntime = Depends(get_mobile_runtime),
 ) -> DetectionDetailOut:
     out = await asyncio.to_thread(
@@ -139,16 +161,21 @@ async def review_detection(
         payload=payload,
         actor=current_user,
         scope=scope,
+        settings=settings,
     )
     if getattr(runtime, "status_hub", None) is not None:
+        from app.models.detection import Detection
         from app.models.retention import Alert
         from app.services import alert_service
         from sqlalchemy import select
+        from sqlalchemy.orm import joinedload
 
         def _build_ws_for_det() -> dict | None:
             with runtime.session_factory() as s_read:
                 al = s_read.scalar(
-                    select(Alert).where(
+                    select(Alert)
+                    .options(joinedload(Alert.detection).joinedload(Detection.processing_session))
+                    .where(
                         Alert.alert_type == "potential_match",
                         Alert.detection_id == detection_id,
                     )

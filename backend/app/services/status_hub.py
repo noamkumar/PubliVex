@@ -314,9 +314,10 @@ class StatusHub:
     async def broadcast_notification(self, payload: dict[str, Any]) -> None:
         """Push generic non-PII notification payload to camera-scoped /ws/notifications subscribers."""
         cam_id = self._extract_payload_camera_id(payload)
+        is_global_registry_event = payload.get("type") in {"person_deleted", "person_updated"}
         slow_ids: list[str] = []
         for sub_id, sub in list(self._notification_subscribers.items()):
-            if sub.allowed_camera_ids is not None:
+            if sub.allowed_camera_ids is not None and not is_global_registry_event:
                 if cam_id is None or cam_id not in sub.allowed_camera_ids:
                     continue
             try:

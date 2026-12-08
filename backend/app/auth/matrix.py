@@ -118,23 +118,15 @@ ROUTE_POLICIES: dict[tuple[str, str], RouteAuthPolicy] = {
         "admin_only",
         note="Update live frame overlay display settings",
     ),
+    ("POST", "/api/settings/reextract-embeddings"): RouteAuthPolicy(
+        "admin_only",
+        note="Re-extract active reference face embeddings with currently configured recognition model",
+    ),
     # Demo Quick Start (demo mode only; 403 DEMO_ONLY in operational mode)
     ("GET", "/api/demo/status"): RouteAuthPolicy(
         "any_auth",
         camera_scoped="yes",
         note="Demo Quick Start status, enrolled counts, and LAN phone URLs (403 DEMO_ONLY in operational)",
-    ),
-    ("POST", "/api/demo/quick-video"): RouteAuthPolicy(
-        "any_auth",
-        permission="processing_control",
-        camera_scoped="yes",
-        note="Upload demo video and launch DEMO-VIDEO analysis in one step (requires scope=all; demo only)",
-    ),
-    ("DELETE", "/api/demo/quick-video"): RouteAuthPolicy(
-        "any_auth",
-        permission="processing_control",
-        camera_scoped="yes",
-        note="Stop DEMO-VIDEO processing and delete demo video media (requires scope=all; demo only)",
     ),
     ("POST", "/api/demo/quick-phone"): RouteAuthPolicy(
         "any_auth",
@@ -166,12 +158,13 @@ ROUTE_POLICIES: dict[tuple[str, str], RouteAuthPolicy] = {
     ("PATCH", "/api/cameras/{camera_id}/clock"): RouteAuthPolicy("admin_only"),
     ("POST", "/api/cameras/{camera_id}/enable"): RouteAuthPolicy("admin_only"),
     ("POST", "/api/cameras/{camera_id}/disable"): RouteAuthPolicy("admin_only"),
+    ("GET", "/api/cameras/{camera_id}/delete-preview"): RouteAuthPolicy("admin_only"),
+    ("DELETE", "/api/cameras/{camera_id}"): RouteAuthPolicy("admin_only"),
+    ("POST", "/api/cameras/{camera_id}/erase"): RouteAuthPolicy("admin_only"),
     ("POST", "/api/cameras/{camera_id}/test"): RouteAuthPolicy("admin_only"),
     ("POST", "/api/cameras/{camera_id}/source-upload"): RouteAuthPolicy("admin_only"),
     ("GET", "/api/cameras/{camera_id}/operators"): RouteAuthPolicy("admin_only"),
     ("PUT", "/api/cameras/{camera_id}/operators"): RouteAuthPolicy("admin_only"),
-    ("PUT", "/api/cameras/{camera_id}/placement"): RouteAuthPolicy("admin_only"),
-    ("DELETE", "/api/cameras/{camera_id}/placement"): RouteAuthPolicy("admin_only"),
     ("POST", "/api/cameras/{camera_id}/release-stream"): RouteAuthPolicy("admin_only"),
     ("GET", "/api/cameras/{camera_id}/video"): RouteAuthPolicy(
         "any_auth",
@@ -186,7 +179,60 @@ ROUTE_POLICIES: dict[tuple[str, str], RouteAuthPolicy] = {
     # Monitor & Stream Controls
     ("POST", "/api/cameras/{camera_id}/viewer/offer"): RouteAuthPolicy("any_auth", camera_scoped="yes"),
     ("POST", "/api/cameras/{camera_id}/viewer/stop"): RouteAuthPolicy("any_auth", camera_scoped="yes"),
+    # Video Processing Library & Ticketed Playback
+    ("GET", "/api/videos"): RouteAuthPolicy("any_auth", camera_scoped="yes"),
+    ("POST", "/api/videos/upload"): RouteAuthPolicy(
+        "any_auth",
+        permission="processing_control",
+        camera_scoped="yes",
+        note="Upload and probe recorded video file into Video Processing library",
+    ),
+    ("PATCH", "/api/videos/{media_id}"): RouteAuthPolicy(
+        "any_auth",
+        permission="processing_control",
+        camera_scoped="yes",
+    ),
+    ("DELETE", "/api/videos/{media_id}"): RouteAuthPolicy(
+        "any_auth",
+        permission="processing_control",
+        camera_scoped="yes",
+    ),
+    ("POST", "/api/videos/{media_id}/select-active"): RouteAuthPolicy(
+        "any_auth",
+        permission="processing_control",
+        camera_scoped="yes",
+    ),
+    ("POST", "/api/videos/{media_id}/time-overlay/detect"): RouteAuthPolicy(
+        "any_auth",
+        permission="processing_control",
+        camera_scoped="yes",
+        note="Detect and verify on-screen CCTV clock overlay using RapidOCR",
+    ),
+    ("POST", "/api/videos/{media_id}/process"): RouteAuthPolicy(
+        "any_auth",
+        permission="processing_control",
+        camera_scoped="yes",
+    ),
+    ("POST", "/api/videos/{media_id}/playback-ticket"): RouteAuthPolicy(
+        "any_auth",
+        camera_scoped="yes",
+        note="Mints short-lived JWT playback ticket bound to user + auth_session + media_id",
+    ),
+    ("GET", "/api/videos/{media_id}/stream"): RouteAuthPolicy(
+        "media_ticket",
+        camera_scoped="yes",
+        note="HTTP Range video streaming authenticated via short-lived ?ticket= or Bearer JWT",
+    ),
+    ("GET", "/api/videos/{media_id}/overlay"): RouteAuthPolicy(
+        "any_auth",
+        camera_scoped="yes",
+        note="Persisted DetectionSample replay boxes gated by biometric_view and live_overlay settings",
+    ),
     # Mobile Camera Upload & Handshake
+    ("GET", "/api/mobile/config"): RouteAuthPolicy(
+        "any_auth",
+        note="Returns mobile WebRTC availability, ICE server config, and video constraints",
+    ),
     ("GET", "/api/mobile/cameras"): RouteAuthPolicy("any_auth", camera_scoped="yes"),
     ("POST", "/api/cameras/{camera_id}/mobile/offer"): RouteAuthPolicy("any_auth", camera_scoped="yes"),
     ("POST", "/api/cameras/{camera_id}/mobile/stop"): RouteAuthPolicy("any_auth", camera_scoped="yes"),
@@ -208,6 +254,11 @@ ROUTE_POLICIES: dict[tuple[str, str], RouteAuthPolicy] = {
     ("GET", "/api/processing/status"): RouteAuthPolicy("any_auth", camera_scoped="yes"),
     ("GET", "/api/processing/sessions"): RouteAuthPolicy("any_auth", camera_scoped="yes"),
     ("GET", "/api/processing/sessions/{session_id}"): RouteAuthPolicy("any_auth", camera_scoped="yes"),
+    ("POST", "/api/processing/sessions/{session_id}/stop"): RouteAuthPolicy(
+        "any_auth",
+        permission="processing_control",
+        camera_scoped="yes",
+    ),
     # Enrolled Persons & Biometrics
     ("POST", "/api/face-analysis"): RouteAuthPolicy("any_auth", permission="enroll"),
     ("GET", "/api/persons"): RouteAuthPolicy(
@@ -217,6 +268,12 @@ ROUTE_POLICIES: dict[tuple[str, str], RouteAuthPolicy] = {
     ("POST", "/api/persons"): RouteAuthPolicy("any_auth", permission="enroll"),
     ("POST", "/api/persons/register"): RouteAuthPolicy("any_auth", permission="enroll"),
     ("POST", "/api/persons/{person_id}/enroll"): RouteAuthPolicy("any_auth", permission="enroll"),
+    ("GET", "/api/persons/{person_id}/embeddings"): RouteAuthPolicy("any_auth", permission="biometric_view"),
+    ("POST", "/api/persons/{person_id}/embeddings"): RouteAuthPolicy("any_auth", permission="enroll"),
+    ("DELETE", "/api/persons/{person_id}/embeddings/{embedding_id}"): RouteAuthPolicy("any_auth", permission="enroll"),
+    ("GET", "/api/persons/{person_id}/embeddings/{embedding_id}/image"): RouteAuthPolicy(
+        "any_auth", permission="biometric_view"
+    ),
     ("GET", "/api/persons/{person_id}"): RouteAuthPolicy(
         "any_auth",
         note="Returns person profile metadata without image bytes or embedding vectors",
@@ -227,6 +284,16 @@ ROUTE_POLICIES: dict[tuple[str, str], RouteAuthPolicy] = {
     ("GET", "/api/persons/{person_id}/reference-image"): RouteAuthPolicy("any_auth", permission="biometric_view"),
     ("GET", "/api/persons/{person_id}/thumbnail"): RouteAuthPolicy("any_auth", permission="biometric_view"),
     ("POST", "/api/face-engine/warmup"): RouteAuthPolicy("admin_only"),
+    ("GET", "/api/persons/{person_id}/delete-preview"): RouteAuthPolicy(
+        "any_auth",
+        permission="enroll",
+        note="Preview person deletion impact (demo allows enroll permission; operational requires admin)",
+    ),
+    ("DELETE", "/api/persons/{person_id}"): RouteAuthPolicy(
+        "any_auth",
+        permission="enroll",
+        note="Remove enrolled person or recognition data in demo mode only (403 in operational mode)",
+    ),
     ("GET", "/api/persons/{person_id}/erase/preview"): RouteAuthPolicy("admin_only"),
     ("POST", "/api/persons/{person_id}/erase"): RouteAuthPolicy("admin_only"),
     # Detections & Human Review
@@ -244,20 +311,10 @@ ROUTE_POLICIES: dict[tuple[str, str], RouteAuthPolicy] = {
         permission="review",
         camera_scoped="yes",
     ),
-    # Timeline & Sighting Map
+    # Timeline
     ("GET", "/api/timeline/persons"): RouteAuthPolicy("any_auth", camera_scoped="yes"),
     ("GET", "/api/persons/{person_id}/timeline"): RouteAuthPolicy("any_auth", camera_scoped="yes"),
-    ("GET", "/api/persons/{person_id}/timeline/map"): RouteAuthPolicy("any_auth", camera_scoped="yes"),
     ("GET", "/api/timeline/cameras"): RouteAuthPolicy("any_auth", camera_scoped="yes"),
-    # Floor Plans
-    ("GET", "/api/floor-plans"): RouteAuthPolicy("any_auth", camera_scoped="facility_cameras"),
-    ("POST", "/api/floor-plans"): RouteAuthPolicy("admin_only"),
-    ("PATCH", "/api/floor-plans/{plan_id}"): RouteAuthPolicy("admin_only"),
-    ("PUT", "/api/floor-plans/{plan_id}/image"): RouteAuthPolicy("admin_only"),
-    ("DELETE", "/api/floor-plans/{plan_id}"): RouteAuthPolicy("admin_only"),
-    ("GET", "/api/floor-plans/{plan_id}/image"): RouteAuthPolicy("any_auth", camera_scoped="facility_cameras"),
-    ("PUT", "/api/floor-plans/{plan_id}/placements/{camera_id}"): RouteAuthPolicy("admin_only"),
-    ("DELETE", "/api/floor-plans/{plan_id}/placements/{camera_id}"): RouteAuthPolicy("admin_only"),
     # Alerts & Notifications
     ("GET", "/api/alerts/summary"): RouteAuthPolicy("any_auth", camera_scoped="yes"),
     ("GET", "/api/alerts"): RouteAuthPolicy("any_auth", camera_scoped="yes"),
@@ -270,7 +327,9 @@ ROUTE_POLICIES: dict[tuple[str, str], RouteAuthPolicy] = {
     ),
     ("POST", "/api/alerts/{alert_id}/resolve"): RouteAuthPolicy("any_auth", camera_scoped="yes"),
     # Dashboard & Reports
+    ("GET", "/api/dashboard/bootstrap"): RouteAuthPolicy("any_auth", camera_scoped="yes"),
     ("GET", "/api/dashboard/summary"): RouteAuthPolicy("any_auth", camera_scoped="yes"),
+    ("GET", "/api/dashboard/latest-detections"): RouteAuthPolicy("any_auth", camera_scoped="yes"),
     ("GET", "/api/dashboard/series"): RouteAuthPolicy("any_auth", camera_scoped="yes"),
     ("GET", "/api/reports/person"): RouteAuthPolicy("any_auth", camera_scoped="yes"),
     ("GET", "/api/reports/camera"): RouteAuthPolicy("any_auth", camera_scoped="yes"),
@@ -357,6 +416,7 @@ def inspect_app_routes(app: FastAPI) -> list[dict[str, Any]]:
         has_admin = any(c is require_admin for c in dep_calls)
         has_auth = any(c in {get_current_user, get_current_auth} for c in dep_calls)
         has_pw_change_auth = any(c is get_current_auth_for_password_flow for c in dep_calls)
+        has_media_ticket_auth = any(bool(getattr(c, "_is_media_ticket_auth", False)) for c in dep_calls)
         has_scope_dep = any(c is get_camera_scope for c in dep_calls)
         perm_set = sorted(
             {
@@ -378,6 +438,8 @@ def inspect_app_routes(app: FastAPI) -> list[dict[str, Any]]:
                 detected_auth = "allow_pw_change"
             elif has_auth:
                 detected_auth = "any_auth"
+            elif has_media_ticket_auth:
+                detected_auth = "media_ticket"
             elif method == "WS":
                 detected_auth = "ws_ticket"
             else:
@@ -418,6 +480,9 @@ def verify_route_policies(app: FastAPI) -> list[str]:
         elif pol.auth == "any_auth":
             if row["detected_auth"] not in {"any_auth", "allow_pw_change"}:
                 errors.append(f"{key[0]} {key[1]} expected any_auth, got {row['detected_auth']}")
+        elif pol.auth == "media_ticket":
+            if row["detected_auth"] != "media_ticket":
+                errors.append(f"{key[0]} {key[1]} expected media_ticket, got {row['detected_auth']}")
         elif pol.auth == "public":
             if row["detected_auth"] != "public":
                 errors.append(f"{key[0]} {key[1]} expected public, got {row['detected_auth']}")

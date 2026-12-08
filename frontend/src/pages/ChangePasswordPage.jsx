@@ -1,9 +1,10 @@
 import { useState } from 'react'
-import { useNavigate } from 'react-router-dom'
+import { useLocation, useNavigate } from 'react-router-dom'
 import { KeyRound, LogOut, ShieldCheck } from 'lucide-react'
 import { FormField } from '../components/FormField'
 import { useAuth } from '../hooks/useAuth'
 import { useToast } from '../hooks/useToast'
+import { resolveSafeRedirectTarget } from '../utils/validators'
 
 function utf8ByteLength(str) {
   try {
@@ -17,6 +18,8 @@ export function ChangePasswordPage() {
   const { user, changePassword, logout } = useAuth()
   const { addToast } = useToast()
   const navigate = useNavigate()
+  const location = useLocation()
+  const returnTarget = resolveSafeRedirectTarget(location.state?.from, '/')
 
   const [currentPassword, setCurrentPassword] = useState('')
   const [newPassword, setNewPassword] = useState('')
@@ -53,7 +56,7 @@ export function ChangePasswordPage() {
     try {
       await changePassword(currentPassword, newPassword)
       addToast('Password updated. Active session unlocked.', 'success')
-      navigate('/', { replace: true })
+      navigate(returnTarget, { replace: true })
     } catch (err) {
       setError(err?.message || 'Failed to update password.')
     } finally {

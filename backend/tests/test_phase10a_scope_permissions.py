@@ -21,7 +21,6 @@ from app.models.biometric import FaceEmbedding, Person
 from app.models.camera import Camera, MediaObject
 from app.models.detection import Detection
 from app.models.facility import Facility, Location
-from app.models.floor_plan import FloorPlan
 from app.models.processing import ProcessingSession
 from app.models.retention import Alert
 from app.models.user import ALL_USER_PERMISSIONS, User, UserCameraAccess, UserPermission
@@ -96,16 +95,6 @@ def test_camera_scope_and_granular_biometric_permissions_end_to_end(tmp_path: Pa
 
         # Floor plans on both facilities
         admin = db.scalar(select(User).where(User.username == "admin"))
-        fp1_stored = store.put_bytes("floor_plan", b"png1", ext="png")
-        fp2_stored = store.put_bytes("floor_plan", b"png2", ext="png")
-        fp1_m = MediaObject(storage_key=fp1_stored.storage_key, media_type="floor_plan", mime_type="image/png", size_bytes=4, checksum=fp1_stored.checksum, is_encrypted=False, is_active=True)
-        fp2_m = MediaObject(storage_key=fp2_stored.storage_key, media_type="floor_plan", mime_type="image/png", size_bytes=4, checksum=fp2_stored.checksum, is_encrypted=False, is_active=True)
-        db.add_all([fp1_m, fp2_m])
-        db.flush()
-        fp1 = FloorPlan(facility_id=fac1.id, location_id=loc1.id, name="Plan Fac1", media_id=fp1_m.id, width_px=800, height_px=600, is_active=True, created_by=admin.id)
-        fp2 = FloorPlan(facility_id=fac2.id, location_id=loc2.id, name="Plan Fac2", media_id=fp2_m.id, width_px=800, height_px=600, is_active=True, created_by=admin.id)
-        db.add_all([fp1, fp2])
-        db.flush()
 
         # Enrolled person with encrypted reference face & detections on Cam 1 and Cam 2
         ref_stored = store.put_bytes("reference_face", encrypt_biometric_bytes(jpg, settings), ext="bin")
@@ -258,8 +247,6 @@ def test_camera_scope_and_granular_biometric_permissions_end_to_end(tmp_path: Pa
             "fac2": fac2.id,
             "cam1": cam1.id,
             "cam2": cam2.id,
-            "fp1": fp1.id,
-            "fp2": fp2.id,
             "person": person.id,
             "det1": det1.id,
             "det2": det2.id,
@@ -306,11 +293,9 @@ def test_camera_scope_and_granular_biometric_permissions_end_to_end(tmp_path: Pa
             assert client.post(f"/api/alerts/{ids['al2']}/acknowledge", headers=hdr_perm, json={}).status_code == 404
             assert client.get("/api/alerts/summary", headers=hdr_perm).json()["open_total"] == 1
 
-            # Facilities & Floor Plans scoped
+            # Facilities scoped (Floor Plans removed in U3)
             assert [f["id"] for f in client.get("/api/facilities", headers=hdr_perm).json()] == [ids["fac1"]]
             assert client.get(f"/api/facilities/{ids['fac2']}/locations", headers=hdr_perm).status_code == 404
-            assert [p["id"] for p in client.get("/api/floor-plans", headers=hdr_perm).json()["plans"]] == [ids["fp1"]]
-            assert client.get(f"/api/floor-plans/{ids['fp2']}/image", headers=hdr_perm).status_code == 404
 
             # Timeline & Map scoped + camera_scope_notice without hidden counts
             tl = client.get(f"/api/persons/{ids['person']}/timeline?status_filter=all", headers=hdr_perm).json()
@@ -337,7 +322,6 @@ def test_camera_scope_and_granular_biometric_permissions_end_to_end(tmp_path: Pa
                 ("GET", f"/api/alerts/{ids['al1']}", f"/api/alerts/{ids['al2']}", "/api/alerts/999999", None),
                 ("POST", f"/api/alerts/{ids['al1']}/resolve", f"/api/alerts/{ids['al2']}/resolve", "/api/alerts/999999/resolve", {"note": "resolved cleanly"}),
                 ("GET", "/api/processing/sessions/sess_allow", "/api/processing/sessions/sess_hide", "/api/processing/sessions/sess_nonexistent", None),
-                ("GET", f"/api/floor-plans/{ids['fp1']}/image", f"/api/floor-plans/{ids['fp2']}/image", "/api/floor-plans/999999/image", None),
             ):
                 r_alw = client.request(scoped_method, allow_url, headers=hdr_perm, json=body)
                 r_hid = client.request(scoped_method, hide_url, headers=hdr_perm, json=body)
@@ -355,7 +339,6 @@ def test_camera_scope_and_granular_biometric_permissions_end_to_end(tmp_path: Pa
             assert client.get("/api/detections/review-stats", headers=hdr_perm).status_code == 200
             assert [c["camera_id"] for c in client.get("/api/timeline/cameras", headers=hdr_perm).json()["items"]] == [ids["cam1"]]
             assert client.get("/api/timeline/persons", headers=hdr_perm).status_code == 200
-            assert len(client.get(f"/api/persons/{ids['person']}/timeline/map", headers=hdr_perm).json()["plans"]) == 1
             assert client.get("/api/reports/person", headers=hdr_perm).status_code == 200
             assert client.get("/api/reports/date", headers=hdr_perm).status_code == 200
             assert client.get("/api/reports/first-last", headers=hdr_perm).status_code == 200

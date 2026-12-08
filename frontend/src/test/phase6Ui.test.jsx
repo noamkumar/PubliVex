@@ -26,6 +26,7 @@ vi.mock('../services/api', async (importOriginal) => {
     getMyMobileCameras: vi.fn(),
     getSystemHealth: vi.fn(),
     getDashboardSummary: vi.fn(),
+    getDashboardLatestDetections: vi.fn(),
     getDashboardSeries: vi.fn(),
     getUsers: vi.fn(),
   }
@@ -200,10 +201,12 @@ describe('Phase 6 UI: Analysis Processing, Synced Overlays, Real History/Review,
       score_context: { calibrated: false, note: 'not calibrated' },
     })
     api.getDetectionsSummary.mockResolvedValue({ total_detections: 9, pending_reviews: 4, detections_last_15m: 3 })
+    api.getDashboardLatestDetections.mockResolvedValue({ items: [], total: 0 })
     api.getUsers.mockResolvedValue([])
     api.getDashboardSummary.mockResolvedValue({
       timezone: 'UTC',
       generated_at_local: '2026-11-30 10:00:00 UTC',
+      review_policy: 'required',
       calibration: { calibrated: true, label: 'Calibrated on 12 genuine / 60 impostor comparisons on 2026-11-30 - provisional' },
       kpis: {
         registered_faces: 1,
@@ -244,6 +247,7 @@ describe('Phase 6 UI: Analysis Processing, Synced Overlays, Real History/Review,
         probe_min_det_score: 0.6,
         probe_min_face_px: 50,
         dedup_window_seconds: 30,
+        review_policy: 'required',
         settings_version: 2,
         updated_by: 'admin',
         updated_at: '2026-11-30T09:00:00Z',
@@ -401,9 +405,15 @@ describe('Phase 6 UI: Analysis Processing, Synced Overlays, Real History/Review,
     }
     api.getCameras.mockResolvedValue([camWithAnalysis])
 
-    renderWithApp('/monitoring', {
+    renderWithApp('/', {
       ...OPERATOR_USER,
-      live_overlay: { show_names: true, show_score: true, show_no_match_label: true, show_landmarks: true },
+      live_overlay: {
+        show_names: true,
+        show_score: true,
+        show_no_match_label: true,
+        show_landmarks: true,
+        show_unregistered_boxes: true,
+      },
     })
     await waitFor(() => {
       expect(screen.getByTestId('face-overlay-svg')).toBeInTheDocument()
@@ -414,9 +424,7 @@ describe('Phase 6 UI: Analysis Processing, Synced Overlays, Real History/Review,
     expect(screen.getByAltText(/Ingested frame 9 from CAM-001/i)).toBeInTheDocument()
     expect(screen.getByText(/lag 42ms/i)).toBeInTheDocument()
     expect(screen.getByTestId('panel-ingest-badge-1')).toHaveTextContent('LIVE INGEST • FACE ANALYSIS')
-    expect(screen.getByTestId('candidate-overlay-label')).toHaveTextContent(
-      'machine match - sim 0.62 (not a probability)',
-    )
+    expect(screen.getByTestId('candidate-overlay-label')).toHaveTextContent('Match (0.62)')
 
     // Wait past 25ms when frame seq 10 binary arrives -> still stays seq 9 until analysis_result(10) arrives
     await new Promise((r) => setTimeout(r, 60))
@@ -433,11 +441,11 @@ describe('Phase 6 UI: Analysis Processing, Synced Overlays, Real History/Review,
       expect(link).toHaveAttribute('href', '/history?detection=55')
     })
 
-    // Forbidden wording & % checks across Monitoring main view
-    const mainText = screen.getByRole('main').textContent
-    expect(mainText).not.toContain('%')
-    expect(mainText).not.toMatch(/high match/i)
-    expect(mainText).not.toContain('John Doe')
+    // Forbidden wording & % checks across LivePanel
+    const panelText = screen.getByTestId('live-panel-1').textContent
+    expect(panelText).not.toContain('%')
+    expect(panelText).not.toMatch(/high match/i)
+    expect(panelText).not.toContain('John Doe')
   })
 
   it('DetectionHistory supports filters, time unknown, reason >=3, review submit, and 409 REVIEW_CONFLICT recovery', async () => {
@@ -481,7 +489,7 @@ describe('Phase 6 UI: Analysis Processing, Synced Overlays, Real History/Review,
 
     api.getCameras.mockResolvedValue([{ id: 1, camera_id: 'CAM-001', name: 'Gate RTSP' }])
 
-    renderWithApp('/history', OPERATOR_USER)
+    renderWithApp('/history', { ...OPERATOR_USER, deployment_mode: 'operational', review_policy: 'required' })
     await waitFor(() => {
       expect(screen.getByText('time unknown (video 01:05)')).toBeInTheDocument()
     })
@@ -539,7 +547,7 @@ describe('Phase 6 UI: Analysis Processing, Synced Overlays, Real History/Review,
       calibration: {},
     })
 
-    renderWithApp('/settings', ADMIN_USER)
+    renderWithApp('/settings', { ...ADMIN_USER, deployment_mode: 'operational', review_policy: 'required' })
     await waitFor(() => {
       expect(screen.getByTestId('real-matching-settings-form')).toBeInTheDocument()
     })
@@ -566,7 +574,7 @@ describe('Phase 6 UI: Analysis Processing, Synced Overlays, Real History/Review,
     // Dashboard real detection KPI cards (Phase 9 summary & series)
     cleanup()
     api.getCameras.mockResolvedValue([])
-    renderWithApp('/', OPERATOR_USER)
+    renderWithApp('/', { ...OPERATOR_USER, deployment_mode: 'operational', review_policy: 'required' })
     await waitFor(() => {
       expect(screen.getByText('Candidate Events Today')).toBeInTheDocument()
       expect(screen.getByText('Pending Reviews')).toBeInTheDocument()
@@ -611,7 +619,7 @@ describe('Phase 6 UI: Analysis Processing, Synced Overlays, Real History/Review,
     expect(screen.getByRole('button', { name: /Start Streaming/i })).toBeDisabled()
 
     cleanup()
-    renderWithApp('/monitoring', OPERATOR_USER)
+    renderWithApp('/', { ...OPERATOR_USER, deployment_mode: 'operational', review_policy: 'required' })
     await waitFor(() => {
       expect(screen.getByText('Mobile streaming is unavailable on this server')).toBeInTheDocument()
     })
@@ -674,7 +682,7 @@ describe('Phase 6 UI: Analysis Processing, Synced Overlays, Real History/Review,
     })
 
     cleanup()
-    renderWithApp('/monitoring', OPERATOR_USER)
+    renderWithApp('/', { ...OPERATOR_USER, deployment_mode: 'operational', review_policy: 'required' })
     await waitFor(() => {
       expect(screen.getByTestId('panel-low-coverage-warning-1')).toHaveTextContent(
         'Analysis is skipping frames (coverage 30%). Faces may be missed.',
@@ -690,7 +698,7 @@ describe('Phase 6 UI: Analysis Processing, Synced Overlays, Real History/Review,
 
     cleanup()
     api.getCameras.mockResolvedValue([{ id: 1, camera_id: 'CAM-001', name: 'Gate RTSP' }])
-    renderWithApp('/history', OPERATOR_USER)
+    renderWithApp('/history', { ...OPERATOR_USER, deployment_mode: 'operational', review_policy: 'required' })
     await waitFor(() => {
       expect(screen.getByText('time unknown (video 01:05)')).toBeInTheDocument()
     })

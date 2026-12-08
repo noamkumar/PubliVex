@@ -395,23 +395,37 @@ def record_login_failure(
     return None
 
 
-def validate_session_token(
-    db: Session,
-    token: str,
-    settings: Settings,
+def create_video_playback_ticket(
     *,
-    allow_pwd_change_only: bool = False,
-) -> tuple[User, AuthSession]:
-    payload = decode_access_token(token, settings)
-    user_id_raw = payload.get("sub")
-    jti = str(payload.get("jti") or "")
-    try:
-        user_id = int(user_id_raw)
-    except (TypeError, ValueError) as exc:
-        raise AppError(401, "INVALID_TOKEN", "Malformed authentication token.") from exc
-    if not jti:
-        raise AppError(401, "INVALID_TOKEN", "Authentication token is missing session identifier.")
+    user_id: int,
+    auth_session_id: str,
+    media_id: int,
+    settings: Settings,
+) -> tuple[str, int]:
+    now = utc_now()
+    ttl_seconds = max(60, int(settings.VIDEO_PLAYBACK_TICKET_MINUTES) * 60)
+    exp = now + timedelta(seconds=ttl_seconds)
+    payload = {
+        "typ": "video_playback",
+        "sub": str(user_id),
+        "jti": str(auth_session_id),
+        "mid": int(media_id),
+        "iat": int(now.timestamp()),
+        "exp": int(exp.timestamp()),
+    }
+    token = jwt.encode(payload, settings.JWT_SECRET, algorithm="HS256")
+    return token, ttl_seconds
 
+
+def _load_active_session_pair(
+    db: Session,
+    *,
+    user_id: int,
+    jti: str,
+    settings: Settings,
+    allow_pwd_change_only: bool = False,
+    pwd_change_only_claim: bool = False,
+) -> tuple[User, AuthSession]:
     user = db.scalar(select(User).where(User.id == user_id))
     auth_sess = db.scalar(
         select(AuthSession).where(AuthSession.id == jti, AuthSession.user_id == user_id)
@@ -465,13 +479,45 @@ def validate_session_token(
         )
         raise AppError(401, "SESSION_IDLE_TIMEOUT", "Authentication session timed out due to inactivity.")
 
-    if (user.must_change_password or bool(payload.get("pwd_change_only"))) and not allow_pwd_change_only:
+    if (user.must_change_password or pwd_change_only_claim) and not allow_pwd_change_only:
         raise AppError(
             403,
             "PASSWORD_CHANGE_REQUIRED",
             "Password change is required before accessing application endpoints.",
         )
 
+    return user, auth_sess
+
+
+def validate_session_token(
+    db: Session,
+    token: str,
+    settings: Settings,
+    *,
+    allow_pwd_change_only: bool = False,
+) -> tuple[User, AuthSession]:
+    payload = decode_access_token(token, settings)
+    if payload.get("typ") not in (None, "access"):
+        raise AppError(401, "INVALID_TOKEN", "Unsupported authentication token type.")
+    user_id_raw = payload.get("sub")
+    jti = str(payload.get("jti") or "")
+    try:
+        user_id = int(user_id_raw)
+    except (TypeError, ValueError) as exc:
+        raise AppError(401, "INVALID_TOKEN", "Malformed authentication token.") from exc
+    if not jti:
+        raise AppError(401, "INVALID_TOKEN", "Authentication token is missing session identifier.")
+
+    user, auth_sess = _load_active_session_pair(
+        db,
+        user_id=user_id,
+        jti=jti,
+        settings=settings,
+        allow_pwd_change_only=allow_pwd_change_only,
+        pwd_change_only_claim=bool(payload.get("pwd_change_only")),
+    )
+
+    now = utc_now()
     # Throttle last_seen_at updates to at most once every 60 seconds and write under
     # BEGIN IMMEDIATE with retry so concurrent SPA requests never hit SQLite lock upgrades.
     if (now - ensure_utc(auth_sess.last_seen_at)).total_seconds() >= 60.0:
@@ -484,6 +530,36 @@ def validate_session_token(
         auth_sess.last_seen_at = now
 
     return user, auth_sess
+
+
+def validate_video_playback_ticket(
+    db: Session,
+    ticket: str,
+    *,
+    media_id: int,
+    settings: Settings,
+) -> tuple[User, AuthSession]:
+    payload = decode_access_token(ticket, settings)
+    if payload.get("typ") != "video_playback":
+        raise AppError(401, "INVALID_TICKET", "Invalid video playback ticket.")
+    try:
+        ticket_media_id = int(payload.get("mid"))
+        user_id = int(payload.get("sub"))
+    except (TypeError, ValueError) as exc:
+        raise AppError(401, "INVALID_TICKET", "Malformed video playback ticket.") from exc
+    if ticket_media_id != int(media_id):
+        raise AppError(403, "TICKET_MEDIA_MISMATCH", "Playback ticket is not bound to this video.")
+    jti = str(payload.get("jti") or "")
+    if not jti:
+        raise AppError(401, "INVALID_TICKET", "Playback ticket is missing session identifier.")
+    return _load_active_session_pair(
+        db,
+        user_id=user_id,
+        jti=jti,
+        settings=settings,
+        allow_pwd_change_only=False,
+        pwd_change_only_claim=False,
+    )
 
 
 def is_session_active_sync(

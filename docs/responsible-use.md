@@ -13,8 +13,8 @@ PubliVex is an investigative aid tool designed to assist authorized staff in rev
 ### Demonstration Mode (`DEPLOYMENT_MODE=demo`)
 Intended solely for training, local evaluation, and testing with consenting participants in controlled environments.
 - Displays a persistent UI banner: `DEMONSTRATION MODE - use only with consenting participants. Review is optional here; names shown are machine matches.`
-- Defaults `review_policy` to `optional` so authorized viewers (`biometric_view`) can preview live enrolled names in video boxes alongside the panel notice `Names are machine matches from enrolled faces, not human-verified. Matching has not been validated (demo).`
-- Enables **Quick Start Demo** (`DEMO-VIDEO` and `DEMO-PHONE`) and CLI helpers (`demo-prepare`, `sample-floorplans --create-locations`), while `review_status` in SQLite always stays `pending` unless a human explicitly verifies or rejects an event.
+- Defaults `review_policy` to `off` (hiding review controls by default while keeping `review_status` in SQLite `pending` unless explicitly reviewed) so authorized viewers (`biometric_view`) can preview live enrolled names in video boxes alongside the panel notice.
+- Enables CLI demo staging (`demo-prepare`) without generating spatial maps.
 - Must **not** be used on live public footage or real investigative case data without formal operational governance.
 
 ### Operational Mode (`DEPLOYMENT_MODE=operational`)
@@ -28,7 +28,7 @@ Required when deploying PubliVex for authorized institutional operations.
   - The configuration security checker (`python -m app.cli security-check`) reports any `FAIL`.
 - **Facility Authorization Records:** No camera processing session may start in `operational` mode unless the camera's facility has an **active** authorization record (`purpose`, `legal_basis_ref`, `authorizing_organization`, explicit UTC `valid_from` and `valid_until`, max duration 365 days).
 - **Automatic Enforcement:** If a facility's authorization record expires or is revoked, running camera processing sessions for that facility are stopped within 60 seconds (or immediately on revocation) with reason `authorization_ended`, and this event is recorded in the audit log.
-- **Demo Seeding Disabled:** `python -m app.cli demo-prepare` and `sample-floorplans create --create-locations` are refused and audited when `DEPLOYMENT_MODE=operational`.
+- **Demo Seeding Disabled:** `python -m app.cli demo-prepare` is refused and audited when `DEPLOYMENT_MODE=operational`.
 
 ## Data Protection & Erasure
 

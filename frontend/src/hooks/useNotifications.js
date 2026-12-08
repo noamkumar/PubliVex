@@ -2,6 +2,7 @@ import { createContext, createElement, useCallback, useContext, useEffect, useMe
 import { useToast } from './useToast'
 import { getAlertsSummary, getStoredToken } from '../services/api'
 import { connectAuthenticatedWs } from '../services/ws'
+import { clearAllPersonRefPhotos, evictPersonRefPhoto } from '../utils/personRefPhotoCache'
 
 const SOUND_STORAGE_KEY = 'publivex_notify_sound'
 const DESKTOP_STORAGE_KEY = 'publivex_notify_desktop'
@@ -52,6 +53,9 @@ export function NotificationsProvider({ children, enabled = true }) {
   const [liveDetections, setLiveDetections] = useState([])
   const [wsConnected, setWsConnected] = useState(false)
   const [lastCameraStatusEvent, setLastCameraStatusEvent] = useState(null)
+  const [lastPersonEvent, setLastPersonEvent] = useState(null)
+  const [detectionEventSeq, setDetectionEventSeq] = useState(0)
+  const [lastDetectionEvent, setLastDetectionEvent] = useState(null)
 
   const [soundEnabled, setSoundEnabledState] = useState(() => {
     try {
@@ -181,12 +185,75 @@ export function NotificationsProvider({ children, enabled = true }) {
 
     const scheduleReconnect = () => {
       if (cancelled || retryTimer) return
-      const delay = Math.min(15000, 1000 * 2 ** attempt)
+      const jitter = Math.floor(Math.random() * 200)
+      const delay = Math.min(15000, 1000 * 2 ** attempt + jitter)
       attempt += 1
       retryTimer = setTimeout(() => {
         retryTimer = null
         connect()
       }, delay)
+    }
+
+    const onMsg = (msg) => {
+      if (cancelled || !msg) return
+      if (msg.type === 'snapshot') {
+        if (msg.summary) setSummary(msg.summary)
+        if (Array.isArray(msg.latest_alerts)) setLatestAlerts(msg.latest_alerts.slice(0, 10))
+      } else if (msg.type === 'alert_created' && msg.alert) {
+        const al = msg.alert
+        setLatestAlerts((prev) => [al, ...prev.filter((x) => x.id !== al.id)].slice(0, 10))
+        refreshSummary()
+        const suppressLiveToast = Boolean(
+          al.suppress_live_toast || String(al.source_mode || '').toUpperCase() === 'RECORDED',
+        )
+        if (!suppressLiveToast) {
+          const label = al.alert_type === 'camera_offline' ? 'Camera offline alert' : 'Potential match alert'
+          addToast(`${label} on ${al.camera_code || 'camera'} (${al.priority || 'normal'})`, al.priority === 'elevated' ? 'warning' : 'info')
+          if (soundRef.current) playSubtleBeep()
+          if (
+            desktopRef.current &&
+            typeof window.Notification === 'function' &&
+            window.Notification.permission === 'granted'
+          ) {
+            const { title, body } = buildGenericDesktopNotificationText(al)
+            try {
+              new window.Notification(title, { body })
+            } catch {
+              // Ignore desktop API errors
+            }
+          }
+        }
+      } else if (msg.type === 'alert_updated' && msg.alert) {
+        const al = msg.alert
+        setLatestAlerts((prev) => {
+          const rest = prev.filter((x) => x.id !== al.id)
+          return [al, ...rest].slice(0, 10)
+        })
+        refreshSummary()
+      } else if (msg.type === 'detection_created' || msg.type === 'detection_updated') {
+        const enriched = { ...msg, receivedAt: Date.now() }
+        setLiveDetections((prev) => [enriched, ...prev.filter((x) => x.detection_id !== msg.detection_id)].slice(0, 20))
+        setLastDetectionEvent(enriched)
+        setDetectionEventSeq((s) => s + 1)
+      } else if (msg.type === 'person_deleted' || msg.type === 'person_updated') {
+        const ev = { ...msg, receivedAt: Date.now() }
+        setLastPersonEvent(ev)
+        if (msg.person_id != null) {
+          evictPersonRefPhoto(msg.person_id)
+        } else {
+          clearAllPersonRefPhotos()
+        }
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('publivex:person-biometric-removed', { detail: msg }))
+        }
+        if (msg.type === 'person_deleted' && msg.person_id != null) {
+          setLiveDetections((prev) => prev.filter((x) => x.person_id !== msg.person_id))
+          setLatestAlerts((prev) => prev.filter((al) => al.person_id !== msg.person_id))
+          refreshSummary()
+        }
+      } else if (msg.type === 'camera_status') {
+        setLastCameraStatusEvent(msg)
+      }
     }
 
     const connect = async () => {
@@ -205,43 +272,7 @@ export function NotificationsProvider({ children, enabled = true }) {
               }
             }, 25000)
           },
-          onMessage: (msg) => {
-            if (cancelled || !msg) return
-            if (msg.type === 'snapshot') {
-              if (msg.summary) setSummary(msg.summary)
-              if (Array.isArray(msg.latest_alerts)) setLatestAlerts(msg.latest_alerts.slice(0, 10))
-            } else if (msg.type === 'alert_created' && msg.alert) {
-              const al = msg.alert
-              setLatestAlerts((prev) => [al, ...prev.filter((x) => x.id !== al.id)].slice(0, 10))
-              refreshSummary()
-              const label = al.alert_type === 'camera_offline' ? 'Camera offline alert' : 'Potential match alert'
-              addToast(`${label} on ${al.camera_code || 'camera'} (${al.priority || 'normal'})`, al.priority === 'elevated' ? 'warning' : 'info')
-              if (soundRef.current) playSubtleBeep()
-              if (
-                desktopRef.current &&
-                typeof window.Notification === 'function' &&
-                window.Notification.permission === 'granted'
-              ) {
-                const { title, body } = buildGenericDesktopNotificationText(al)
-                try {
-                  new window.Notification(title, { body })
-                } catch {
-                  // Ignore desktop API errors
-                }
-              }
-            } else if (msg.type === 'alert_updated' && msg.alert) {
-              const al = msg.alert
-              setLatestAlerts((prev) => {
-                const rest = prev.filter((x) => x.id !== al.id)
-                return [al, ...rest].slice(0, 10)
-              })
-              refreshSummary()
-            } else if (msg.type === 'detection_created') {
-              setLiveDetections((prev) => [msg, ...prev.filter((x) => x.detection_id !== msg.detection_id)].slice(0, 10))
-            } else if (msg.type === 'camera_status') {
-              setLastCameraStatusEvent(msg)
-            }
-          },
+          onMessage: onMsg,
           onClose: () => {
             if (cancelled) return
             setWsConnected(false)
@@ -297,6 +328,9 @@ export function NotificationsProvider({ children, enabled = true }) {
       liveDetections,
       wsConnected,
       lastCameraStatusEvent,
+      lastPersonEvent,
+      detectionEventSeq,
+      lastDetectionEvent,
       soundEnabled,
       setSoundEnabled,
       desktopEnabled,
@@ -310,6 +344,9 @@ export function NotificationsProvider({ children, enabled = true }) {
       liveDetections,
       wsConnected,
       lastCameraStatusEvent,
+      lastPersonEvent,
+      detectionEventSeq,
+      lastDetectionEvent,
       soundEnabled,
       setSoundEnabled,
       desktopEnabled,
@@ -337,6 +374,9 @@ export function useNotifications() {
     liveDetections: [],
     wsConnected: false,
     lastCameraStatusEvent: null,
+    lastPersonEvent: null,
+    detectionEventSeq: 0,
+    lastDetectionEvent: null,
     soundEnabled: false,
     setSoundEnabled: () => {},
     desktopEnabled: false,

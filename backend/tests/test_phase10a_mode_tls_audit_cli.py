@@ -224,7 +224,7 @@ def test_operational_mode_gates_authorization_crud_and_cli_refusal(tmp_path: Pat
             assert ended == 1
             assert fake_sm.stopped == [(cam_id, "authorization_ended")]
 
-            # CLI demo-prepare and sample-floorplans --create-locations refused in operational mode
+            # CLI demo-prepare refused in operational mode
             monkeypatch.setenv("DEPLOYMENT_MODE", "operational")
             monkeypatch.setenv("DATABASE_URL", settings.DATABASE_URL)
             monkeypatch.setenv("JWT_SECRET", settings.JWT_SECRET)
@@ -234,10 +234,9 @@ def test_operational_mode_gates_authorization_crud_and_cli_refusal(tmp_path: Pat
 
             get_settings.cache_clear()
             assert app_cli.main(["demo-prepare"]) == 1
-            assert app_cli.main(["sample-floorplans", "create", "--out", str(tmp_path / "sfp"), "--create-locations"]) == 1
             with SL() as db:
                 refusals = [a for a in db.scalars(select(AuditLog)).all() if a.action == "OPERATIONAL_MODE_GATE_REFUSED"]
-                assert len(refusals) >= 2
+                assert len(refusals) >= 1
     finally:
         from app.config import get_settings
 
@@ -1056,45 +1055,6 @@ def test_table_driven_sensitive_actions_audit_and_log_hygiene(tmp_path: Path, mo
                 lambda: client.patch(f"/api/cameras/{state['cam_id']}/clock", headers=adm_hdr, json={"clock_offset_seconds": 30}).status_code,
             )
             _step_run(
-                "floor_plan_created",
-                admin_id,
-                lambda: (
-                    state.__setitem__(
-                        "fp_id",
-                        client.post(
-                            "/api/floor-plans",
-                            headers=adm_hdr,
-                            data={"facility_id": str(fac_id), "location_id": str(loc_id), "name": "Audit Map", "sort_order": "0"},
-                            files={"file": ("plan.png", _png_bytes((600, 400)), "image/png")},
-                        ).json()["id"],
-                    )
-                    or 201
-                ),
-            )
-            _step_run(
-                "floor_plan_image_replaced",
-                admin_id,
-                lambda: client.put(
-                    f"/api/floor-plans/{state['fp_id']}/image",
-                    headers=adm_hdr,
-                    files={"file": ("plan2.png", _png_bytes((640, 420)), "image/png")},
-                ).status_code,
-            )
-            _step_run(
-                "floor_plan_updated",
-                admin_id,
-                lambda: client.patch(f"/api/floor-plans/{state['fp_id']}", headers=adm_hdr, json={"name": "Audit Map v2"}).status_code,
-            )
-            _step_run(
-                "camera_placed",
-                admin_id,
-                lambda: client.put(
-                    f"/api/cameras/{state['cam_id']}/placement",
-                    headers=adm_hdr,
-                    json={"floor_plan_id": state["fp_id"], "x_norm": 0.4, "y_norm": 0.6},
-                ).status_code,
-            )
-            _step_run(
                 "person_created",
                 admin_id,
                 lambda: (
@@ -1155,6 +1115,9 @@ def test_table_driven_sensitive_actions_audit_and_log_hygiene(tmp_path: Path, mo
                 admin_id,
                 lambda: client.get(f"/api/detections/{det_id}/evidence", headers=adm_hdr).status_code,
             )
+            assert client.patch(
+                "/api/settings/review-policy", headers=adm_hdr, json={"review_policy": "required"}
+            ).status_code == 200
             _step_run(
                 "detection_review",
                 admin_id,
@@ -1265,6 +1228,47 @@ def test_table_driven_sensitive_actions_audit_and_log_hygiene(tmp_path: Path, mo
                     json={"sample_fps": 3.0},
                 ).status_code,
             )
+
+            def _do_camera_delete() -> int:
+                del_cam = client.post(
+                    "/api/cameras",
+                    headers=adm_hdr,
+                    json={
+                        "camera_code": "CAM-AUD-DEL",
+                        "name": "Delete Audit Cam",
+                        "source_type": "CCTV",
+                        "facility_id": fac_id,
+                        "location_id": loc_id,
+                        "is_enabled": False,
+                    },
+                ).json()["id"]
+                return client.delete(f"/api/cameras/{del_cam}", headers=adm_hdr).status_code
+
+            def _do_camera_erase() -> int:
+                er_cam = client.post(
+                    "/api/cameras",
+                    headers=adm_hdr,
+                    json={
+                        "camera_code": "CAM-AUD-ER",
+                        "name": "Erase Audit Cam",
+                        "source_type": "CCTV",
+                        "facility_id": fac_id,
+                        "location_id": loc_id,
+                        "is_enabled": False,
+                    },
+                ).json()["id"]
+                return client.post(
+                    f"/api/cameras/{er_cam}/erase",
+                    headers=adm_hdr,
+                    json={
+                        "confirm_camera_code": "CAM-AUD-ER",
+                        "reason_category": "test_data",
+                        "reason": pii_note,
+                    },
+                ).status_code
+
+            _step_run("camera_deleted", admin_id, _do_camera_delete)
+            _step_run("camera_erased", admin_id, _do_camera_erase)
             _step_run("backup_created", None, _do_backup_create)
             assert _do_backup_restore() == 200
             restored_eng = build_engine(f"sqlite:///{(tmp_path / 'restored_audit.db').as_posix()}", settings=settings)

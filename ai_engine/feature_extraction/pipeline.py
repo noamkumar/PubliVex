@@ -416,6 +416,21 @@ def _align_and_extract_safe(
         return None, None, str(exc) or "Failed extracting facial feature vector."
 
 
+def _norm_box_iou(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> float:
+    ix1 = max(a[0], b[0])
+    iy1 = max(a[1], b[1])
+    ix2 = min(a[2], b[2])
+    iy2 = min(a[3], b[3])
+    iw = max(0.0, ix2 - ix1)
+    ih = max(0.0, iy2 - iy1)
+    inter = iw * ih
+    if inter <= 0.0:
+        return 0.0
+    area_a = max(1e-9, (a[2] - a[0]) * (a[3] - a[1]))
+    area_b = max(1e-9, (b[2] - b[0]) * (b[3] - b[1]))
+    return inter / max(1e-9, area_a + area_b - inter)
+
+
 def run_frame_analysis(
     *,
     bgr_image: np.ndarray,
@@ -424,9 +439,11 @@ def run_frame_analysis(
     model_meta: dict[str, Any],
     det_size: int | None = None,
     max_faces: int = 20,
+    reid_skip_boxes: list[tuple[float, float, float, float]] | None = None,
 ) -> dict[str, Any]:
-    """Run multi-face detection + alignment + embedding extraction on a frame without enrollment rejections."""
+    """Run multi-face detection + alignment + selective embedding extraction on a frame."""
     import inspect
+    import math
 
     height, width = int(bgr_image.shape[0]), int(bgr_image.shape[1])
     t0 = time.perf_counter()
@@ -442,14 +459,39 @@ def run_frame_analysis(
     faces_skipped_cap = max(0, len(sorted_faces) - len(kept_faces))
     expected_dim = int(model_meta["dimension"])
 
+    # Determine which faces are well-separated from all other faces and match a Re-ID skip hint
+    norm_boxes_list: list[tuple[float, float, float, float]] = [
+        (
+            max(0.0, min(1.0, float(f.bbox[0]) / max(width, 1))),
+            max(0.0, min(1.0, float(f.bbox[1]) / max(height, 1))),
+            max(0.0, min(1.0, float(f.bbox[2]) / max(width, 1))),
+            max(0.0, min(1.0, float(f.bbox[3]) / max(height, 1))),
+        )
+        for f in kept_faces
+    ]
+    unsafe_reid: set[int] = set()
+    if reid_skip_boxes and len(norm_boxes_list) >= 2:
+        for i in range(len(norm_boxes_list)):
+            bi = norm_boxes_list[i]
+            cxi = (bi[0] + bi[2]) * 0.5
+            cyi = (bi[1] + bi[3]) * 0.5
+            for j in range(i + 1, len(norm_boxes_list)):
+                bj = norm_boxes_list[j]
+                cxj = (bj[0] + bj[2]) * 0.5
+                cyj = (bj[1] + bj[3]) * 0.5
+                if _norm_box_iou(bi, bj) > 0.10 or math.hypot(cxi - cxj, cyi - cyj) < 0.22:
+                    unsafe_reid.add(i)
+                    unsafe_reid.add(j)
+
     t_embed_start = time.perf_counter()
     face_results: list[dict[str, Any]] = []
-    for face in kept_faces:
+    for f_idx, face in enumerate(kept_faces):
         x1, y1, x2, y2 = face.bbox
         border_touch = bool(x1 <= 1.0 or y1 <= 1.0 or x2 >= (width - 2.0) or y2 >= (height - 2.0))
+        nb = norm_boxes_list[f_idx]
         bbox_norm = {
-            "x": round(max(0.0, min(1.0, x1 / max(width, 1))), 6),
-            "y": round(max(0.0, min(1.0, y1 / max(height, 1))), 6),
+            "x": round(nb[0], 6),
+            "y": round(nb[1], 6),
             "w": round(max(0.0, min(1.0, (x2 - x1) / max(width, 1))), 6),
             "h": round(max(0.0, min(1.0, (y2 - y1) / max(height, 1))), 6),
         }
@@ -461,16 +503,23 @@ def run_frame_analysis(
             }
             for pt in face.landmarks
         ]
+        should_skip = False
+        if reid_skip_boxes and f_idx not in unsafe_reid and len(reid_skip_boxes) > 0:
+            for sbox in reid_skip_boxes:
+                if _norm_box_iou(nb, sbox) >= 0.45:
+                    should_skip = True
+                    break
+
         _aligned_bgr, vector, embed_error = _align_and_extract_safe(
             bgr_image=bgr_image,
             primary=face,
             recognizer=recognizer,
             expected_dim=expected_dim,
-            skip_embedding=False,
+            skip_embedding=should_skip,
         )
         emb_bytes: bytes | None = (
             vector.astype("<f4", copy=False).tobytes()
-            if vector is not None and embed_error is None
+            if (not should_skip) and vector is not None and embed_error is None
             else None
         )
         face_results.append(
@@ -483,7 +532,8 @@ def run_frame_analysis(
                 "face_px": round(float(face.face_px), 2),
                 "border_touch": border_touch,
                 "embedding_bytes": emb_bytes,
-                "embedding_error": embed_error,
+                "embedding_error": None if should_skip else embed_error,
+                "embedding_skipped_reid": bool(should_skip),
             }
         )
     t_embed_ms = round((time.perf_counter() - t_embed_start) * 1000.0, 2)

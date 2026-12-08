@@ -29,6 +29,7 @@ class FramePacket:
     read_at: datetime | None = None
     received_at: datetime | None = None
     sampled_mono: float | None = None
+    session_mode: Literal["batch", "live_paced"] = "batch"
 
     def __post_init__(self) -> None:
         if self.captured_at.tzinfo is None:

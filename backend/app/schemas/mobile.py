@@ -67,6 +67,8 @@ class MobileOfferResponse(BaseModel):
     ice_servers: list[IceServerOut] = Field(default_factory=list)
     resumed: bool = False
     reconnect_count: int = 0
+    processing_session_id: str | None = None
+    processing_status: str | None = None
 
 
 class MobileStopRequest(BaseModel):
@@ -79,6 +81,16 @@ class MobileStopResponse(BaseModel):
     stopped: bool
     status: str
     message: str
+
+
+class MobileConfigOut(BaseModel):
+    webrtc_available: bool
+    webrtc_error: str | None = None
+    ice_servers: list[IceServerOut] = Field(default_factory=list)
+    max_width: int
+    max_height: int
+    max_fps: int
+    video_only: bool = True
 
 
 class ViewerOfferRequest(BaseModel):

@@ -12,7 +12,6 @@ vi.mock('../services/api', async (importOriginal) => {
     getProcessingSessions: vi.fn(),
     getTimelinePersons: vi.fn(),
     getPersonTimeline: vi.fn(),
-    getPersonTimelineMap: vi.fn(),
     getDetectionDetail: vi.fn(),
     reviewRealDetection: vi.fn(),
     updateCameraClock: vi.fn(),
@@ -348,22 +347,10 @@ describe('Phase 7 UI: Cross-Camera Sighting Timeline, Camera Clock Offset & Byte
     })
     api.getProcessingSessions.mockResolvedValue([])
     api.getPersonTimeline.mockResolvedValue(makeTimelinePayload())
-    api.getPersonTimelineMap.mockResolvedValue({
-      person: makeTimelinePayload().person,
-      timezone: 'UTC',
-      policy: 'confirmed_and_pending',
-      legend: 'Numbers show the order of sightings, not a route. Gaps are unknown.',
-      disclaimer: makeTimelinePayload().disclaimer,
-      plans: [],
-      unplaced_cameras: [],
-      stale_placements: [],
-      unplaced_events: [],
-      warnings: [],
-    })
   })
 
   it('renders Phase 7 chronological timeline with clock offsets, gaps, unplaced events, by-camera records, and zero forbidden words or route SVGs', async () => {
-    renderWithApp('/tracking', OPERATOR_USER)
+    renderWithApp('/tracking', { ...OPERATOR_USER, deployment_mode: 'operational', review_policy: 'required' })
 
     await waitFor(() => {
       expect(screen.getByTestId('timeline-order-uncertainty-banner')).toBeInTheDocument()
@@ -403,11 +390,12 @@ describe('Phase 7 UI: Cross-Camera Sighting Timeline, Camera Clock Offset & Byte
     expect(screen.getByTestId('timeline-unplaced-section')).toBeInTheDocument()
     expect(screen.getByText(/time unknown \(video 00:45\)/i)).toBeInTheDocument()
 
-    // Phase 9 spatial summary replaces Phase 7 placeholder without route SVG polylines or canvas
-    const summaryCard = screen.getByTestId('tracking-map-summary-card')
-    expect(summaryCard).toHaveTextContent('Spatial Floor & Area Sighting Map')
-    expect(summaryCard.querySelector('svg polyline')).toBeNull()
-    expect(summaryCard.querySelector('canvas')).toBeNull()
+    // U3: Floor-plan summary card and Sighting Map removed; Within-Camera Track Policy remains cleanly
+    expect(screen.queryByTestId('tracking-map-summary-card')).not.toBeInTheDocument()
+    expect(screen.queryByRole('tab', { name: /Sighting Map/i })).not.toBeInTheDocument()
+    expect(screen.getByText('Within-Camera Track Policy')).toBeInTheDocument()
+    expect(screen.getByRole('main').querySelector('svg polyline')).toBeNull()
+    expect(screen.getByRole('main').querySelector('canvas')).toBeNull()
 
     // Switch to By-Camera Records tab
     fireEvent.click(screen.getByRole('tab', { name: /By-Camera Records/i }))
@@ -458,7 +446,7 @@ describe('Phase 7 UI: Cross-Camera Sighting Timeline, Camera Clock Offset & Byte
       score_context: { calibrated: false, note: 'not calibrated' },
     })
 
-    renderWithApp('/tracking', OPERATOR_USER)
+    renderWithApp('/tracking', { ...OPERATOR_USER, deployment_mode: 'operational', review_policy: 'required' })
 
     await waitFor(() => {
       expect(screen.getByTestId('kpi-last-confirmed')).toHaveTextContent('None confirmed yet')
@@ -547,7 +535,7 @@ describe('Phase 7 UI: Cross-Camera Sighting Timeline, Camera Clock Offset & Byte
     base.visits[0].current_camera_location_path = 'Central Station / South Wing'
     api.getPersonTimeline.mockResolvedValue(base)
 
-    renderWithApp('/tracking', OPERATOR_USER)
+    renderWithApp('/tracking', { ...OPERATOR_USER, deployment_mode: 'operational', review_policy: 'required' })
     await waitFor(() => {
       expect(screen.getByTestId('timeline-truncated-banner')).toHaveTextContent('TIMELINE_MAX_EVENTS=1000')
       expect(screen.getByTestId('timeline-same-person-overlap-banner')).toBeInTheDocument()

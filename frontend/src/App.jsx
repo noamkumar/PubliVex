@@ -1,28 +1,44 @@
-import { BrowserRouter, Route, Routes } from 'react-router-dom'
+import { Suspense, lazy } from 'react'
+import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom'
+import { QueryClientProvider } from '@tanstack/react-query'
+import { LoadingSpinner } from './components/LoadingSpinner'
 import { ProtectedRoute } from './components/ProtectedRoute'
 import { AuthProvider } from './context/AuthContext'
 import { ToastProvider } from './context/ToastContext'
 import { MainLayout } from './layouts/MainLayout'
-import { AlertsPage } from './pages/AlertsPage'
-import { CameraManagementPage } from './pages/CameraManagementPage'
-import { ChangePasswordPage } from './pages/ChangePasswordPage'
 import { DashboardPage } from './pages/DashboardPage'
-import { DetectionHistoryPage } from './pages/DetectionHistoryPage'
-import { FaceRegistrationPage } from './pages/FaceRegistrationPage'
-import { FloorPlansPage } from './pages/FloorPlansPage'
 import { LoginPage } from './pages/LoginPage'
-import { MobileCameraPage } from './pages/MobileCamera'
-import { MonitoringPage } from './pages/MonitoringPage'
 import { NotFoundPage } from './pages/NotFoundPage'
-import { ProcessingPage } from './pages/ProcessingPage'
-import { RegisteredFacesPage } from './pages/RegisteredFacesPage'
-import { ReportsPage } from './pages/ReportsPage'
-import { SettingsPage } from './pages/SettingsPage'
-import { TrackingPage } from './pages/TrackingPage'
+import { appQueryClient } from './utils/queryClient'
+
+const AlertsPage = lazy(() => import('./pages/AlertsPage').then((m) => ({ default: m.AlertsPage })))
+const CameraManagementPage = lazy(() =>
+  import('./pages/CameraManagementPage').then((m) => ({ default: m.CameraManagementPage })),
+)
+const ChangePasswordPage = lazy(() =>
+  import('./pages/ChangePasswordPage').then((m) => ({ default: m.ChangePasswordPage })),
+)
+const DetectionHistoryPage = lazy(() =>
+  import('./pages/DetectionHistoryPage').then((m) => ({ default: m.DetectionHistoryPage })),
+)
+const FaceRegistrationPage = lazy(() =>
+  import('./pages/FaceRegistrationPage').then((m) => ({ default: m.FaceRegistrationPage })),
+)
+const MobileCameraPage = lazy(() => import('./pages/MobileCamera').then((m) => ({ default: m.MobileCameraPage })))
+const RegisteredFacesPage = lazy(() =>
+  import('./pages/RegisteredFacesPage').then((m) => ({ default: m.RegisteredFacesPage })),
+)
+const ReportsPage = lazy(() => import('./pages/ReportsPage').then((m) => ({ default: m.ReportsPage })))
+const SettingsPage = lazy(() => import('./pages/SettingsPage').then((m) => ({ default: m.SettingsPage })))
+const TrackingPage = lazy(() => import('./pages/TrackingPage').then((m) => ({ default: m.TrackingPage })))
+const VideoProcessingPage = lazy(() =>
+  import('./pages/VideoProcessingPage').then((m) => ({ default: m.VideoProcessingPage })),
+)
 
 export function AppRoutes() {
   return (
-    <Routes>
+    <Suspense fallback={<LoadingSpinner label="Loading page..." />}>
+      <Routes>
       <Route path="/login" element={<LoginPage />} />
       <Route
         path="/change-password"
@@ -41,8 +57,9 @@ export function AppRoutes() {
         }
       >
         <Route path="/" element={<DashboardPage />} />
-        <Route path="/monitoring" element={<MonitoringPage />} />
-        <Route path="/processing" element={<ProcessingPage />} />
+        <Route path="/monitoring" element={<Navigate to="/" replace />} />
+        <Route path="/video-processing" element={<VideoProcessingPage />} />
+        <Route path="/processing" element={<Navigate to="/video-processing" replace />} />
         <Route path="/mobile-camera" element={<MobileCameraPage />} />
         <Route path="/register" element={<FaceRegistrationPage />} />
         <Route path="/faces" element={<RegisteredFacesPage />} />
@@ -59,14 +76,6 @@ export function AppRoutes() {
           }
         />
         <Route
-          path="/floor-plans"
-          element={
-            <ProtectedRoute allowedRoles={['admin']}>
-              <FloorPlansPage />
-            </ProtectedRoute>
-          }
-        />
-        <Route
           path="/settings"
           element={
             <ProtectedRoute allowedRoles={['admin']}>
@@ -77,18 +86,21 @@ export function AppRoutes() {
       </Route>
 
       <Route path="*" element={<NotFoundPage />} />
-    </Routes>
+      </Routes>
+    </Suspense>
   )
 }
 
 export default function App() {
   return (
-    <BrowserRouter>
-      <ToastProvider>
-        <AuthProvider>
-          <AppRoutes />
-        </AuthProvider>
-      </ToastProvider>
-    </BrowserRouter>
+    <QueryClientProvider client={appQueryClient}>
+      <BrowserRouter>
+        <ToastProvider>
+          <AuthProvider>
+            <AppRoutes />
+          </AuthProvider>
+        </ToastProvider>
+      </BrowserRouter>
+    </QueryClientProvider>
   )
 }

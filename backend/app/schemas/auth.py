@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -19,7 +19,7 @@ class CameraScopeSummary(BaseModel):
 class AuthorizationMeSummary(BaseModel):
     deployment_mode: Literal["demo", "operational"]
     demo_banner_text: str | None = None
-    review_policy: Literal["required", "optional"] = "optional"
+    review_policy: Literal["off", "required", "optional"] = "off"
     active_facility_count: int = 0
     active_authorization_ref: str | None = None
     valid_until: str | None = None
@@ -35,13 +35,19 @@ class UserSummary(BaseModel):
     camera_scope: CameraScopeSummary | None = None
     must_change_password: bool = False
     deployment_mode: Literal["demo", "operational"] = "demo"
-    review_policy: Literal["required", "optional"] = "optional"
-    live_overlay: dict[str, bool] = Field(
+    review_policy: Literal["off", "required", "optional"] = "off"
+    live_overlay: dict[str, Any] = Field(
         default_factory=lambda: {
             "show_names": True,
-            "show_score": True,
-            "show_no_match_label": True,
+            "uncertain_shows_name": True,
+            "show_score": False,
+            "show_no_match_label": False,
             "show_landmarks": False,
+            "overlay_style": "reference",
+            "name_bar_size": "standard",
+            "show_unregistered_boxes": False,
+            "show_case_type_tag": False,
+            "snapshot_draw_box": False,
         }
     )
     authorization: AuthorizationMeSummary | None = None

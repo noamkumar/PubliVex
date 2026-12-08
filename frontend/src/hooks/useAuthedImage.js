@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { fetchDetectionEvidenceBlob, fetchFloorPlanImageBlob, fetchPersonImageBlob } from '../services/api'
+import { fetchDetectionEvidenceBlob, fetchPersonImageBlob } from '../services/api'
 
 function useBlobLoader(requestKey, loaderFn, defaultError) {
   const [state, setState] = useState({ key: null, src: '', error: '' })
@@ -52,8 +52,8 @@ function useBlobLoader(requestKey, loaderFn, defaultError) {
  * Fetches an authenticated biometric image (reference photo or 128px thumbnail) via
  * Authorization header and revokes its ObjectURL cleanly on cleanup.
  */
-export function useAuthedImage(personId, variant = 'thumbnail', enabled = true) {
-  const requestKey = enabled && personId ? `person:${personId}:${variant}` : null
+export function useAuthedImage(personId, variant = 'thumbnail', enabled = true, embeddingId = null) {
+  const requestKey = enabled && personId ? `person:${personId}:${variant}:${embeddingId || 'primary'}` : null
   const [loaderFn] = useState(() => null)
   void loaderFn
 
@@ -62,7 +62,11 @@ export function useAuthedImage(personId, variant = 'thumbnail', enabled = true) 
     if (!requestKey) return undefined
     let cancelled = false
     let activeObjectUrl = ''
-    fetchPersonImageBlob(personId, variant)
+    const blobPromise =
+      embeddingId != null
+        ? fetchPersonImageBlob(personId, variant, embeddingId)
+        : fetchPersonImageBlob(personId, variant)
+    blobPromise
       .then((blob) => {
         const nextUrl = URL.createObjectURL(blob)
         if (cancelled) {
@@ -80,7 +84,7 @@ export function useAuthedImage(personId, variant = 'thumbnail', enabled = true) 
       cancelled = true
       if (activeObjectUrl) URL.revokeObjectURL(activeObjectUrl)
     }
-  }, [personId, variant, requestKey])
+  }, [personId, variant, embeddingId, requestKey])
 
   if (!requestKey) return { src: '', loading: false, error: '' }
   if (state.key !== requestKey) return { src: '', loading: true, error: '' }
@@ -91,15 +95,20 @@ export function useAuthedImage(personId, variant = 'thumbnail', enabled = true) 
  * Fetches an authenticated encrypted evidence crop image (/api/detections/{id}/evidence)
  * with Cache-Control: no-store and clean ObjectURL revocation.
  */
-export function useAuthedEvidenceImage(detectionId, versionKey = '', enabled = true) {
-  const requestKey = enabled && detectionId ? `det:${detectionId}:${versionKey}` : null
+export function useAuthedEvidenceImage(detectionId, versionKey = '', enabled = true, maxSide = null) {
+  const requestKey = enabled && detectionId ? `det:${detectionId}:${versionKey}:${maxSide || 'full'}` : null
   const [state, setState] = useState({ key: null, src: '', error: '' })
 
   useEffect(() => {
     if (!requestKey) return undefined
     let cancelled = false
     let activeObjectUrl = ''
-    fetchDetectionEvidenceBlob(detectionId)
+    const controller = maxSide != null && typeof AbortController === 'function' ? new AbortController() : null
+    const promise =
+      maxSide != null
+        ? fetchDetectionEvidenceBlob(detectionId, { maxSide, signal: controller?.signal })
+        : fetchDetectionEvidenceBlob(detectionId)
+    promise
       .then((blob) => {
         const nextUrl = URL.createObjectURL(blob)
         if (cancelled) {
@@ -110,51 +119,21 @@ export function useAuthedEvidenceImage(detectionId, versionKey = '', enabled = t
         setState({ key: requestKey, src: nextUrl, error: '' })
       })
       .catch((err) => {
-        if (cancelled) return
+        if (cancelled || err?.name === 'AbortError' || controller?.signal?.aborted) return
         setState({ key: requestKey, src: '', error: err?.message || 'Unable to load evidence image.' })
       })
     return () => {
       cancelled = true
-      if (activeObjectUrl) URL.revokeObjectURL(activeObjectUrl)
-    }
-  }, [detectionId, requestKey])
-
-  if (!requestKey) return { src: '', loading: false, error: '' }
-  if (state.key !== requestKey) return { src: '', loading: true, error: '' }
-  return { src: state.src, loading: false, error: state.error }
-}
-
-/**
- * Fetches an authenticated floor-plan image (/api/floor-plans/{id}/image)
- * via Bearer token (Cache-Control: no-store) and revokes its ObjectURL on unmount.
- */
-export function useAuthedFloorPlanImage(planId, versionKey = '', enabled = true) {
-  const requestKey = enabled && planId ? `fp:${planId}:${versionKey}` : null
-  const [state, setState] = useState({ key: null, src: '', error: '' })
-
-  useEffect(() => {
-    if (!requestKey) return undefined
-    let cancelled = false
-    let activeObjectUrl = ''
-    fetchFloorPlanImageBlob(planId)
-      .then((blob) => {
-        const nextUrl = URL.createObjectURL(blob)
-        if (cancelled) {
-          URL.revokeObjectURL(nextUrl)
-          return
+      if (controller) {
+        try {
+          controller.abort()
+        } catch {
+          // Ignore abort errors
         }
-        activeObjectUrl = nextUrl
-        setState({ key: requestKey, src: nextUrl, error: '' })
-      })
-      .catch((err) => {
-        if (cancelled) return
-        setState({ key: requestKey, src: '', error: err?.message || 'Unable to load floor plan image.' })
-      })
-    return () => {
-      cancelled = true
+      }
       if (activeObjectUrl) URL.revokeObjectURL(activeObjectUrl)
     }
-  }, [planId, requestKey])
+  }, [detectionId, maxSide, requestKey])
 
   if (!requestKey) return { src: '', loading: false, error: '' }
   if (state.key !== requestKey) return { src: '', loading: true, error: '' }

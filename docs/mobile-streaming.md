@@ -1,8 +1,8 @@
-# Mobile Camera WebRTC Live Streaming (Phase 3–6)
+# Mobile Camera WebRTC Live Streaming (Phase 3–Update Pass U1)
 
 ## Overview
 
-Phase 3 enables authorized operators to stream live **video-only** feeds from a smartphone browser (`/mobile-camera`) to registered `MOBILE + LIVE` cameras in PubliVex, terminate and track those feeds inside the FastAPI backend via `aiortc` (`PyAV`), and relay decoded video to desktop operators on **Live Monitoring** (`/monitoring`). In Phase 5–6, active `MOBILE + LIVE` streams also feed normalized `FramePacket` frames through `MobileSlotSampler` into `FrameBus` / `AnalysisScheduler` for live face matching.
+Phase 3 enables authorized operators to stream live **video-only** feeds from a smartphone browser (`/mobile-camera`) to registered `MOBILE + LIVE` cameras in PubliVex, terminate and track those feeds inside the FastAPI backend via `aiortc` (`PyAV`), and relay decoded video to desktop operators on the **Dashboard Live Panels** (`/`, where `/monitoring` now redirects cleanly). MediaMTX is used only as an optional test RTSP server for CCTV streams and does **not** carry mobile WebRTC streams. In Phase 5–10+, active `MOBILE + LIVE` streams also feed normalized `FramePacket` frames through `MobileSlotSampler` into `FrameBus` / `AnalysisScheduler` for live face matching.
 
 ---
 
@@ -14,7 +14,7 @@ If native PyAV (`av`) or `aiortc` libraries fail to load (for example blocked DL
 1. FastAPI startup, authentication, camera registry, **CCTV (`LIVE` / `RECORDED`)**, **`MOBILE + RECORDED` uploads**, face enrollment, and **Phase 6 face matching** continue to start and operate normally.
 2. `GET /api/system/health` reports `mobile_gateway.aiortc_importable: false` and a concise, single-line sanitized `mobile_gateway.error` string.
 3. WebRTC/mobile-live signaling and start endpoints (`POST /api/cameras/{id}/mobile/offer`, `POST /api/cameras/{id}/viewer/offer`, and `POST /api/cameras/{id}/processing/start` for `MOBILE + LIVE`) fail closed with **HTTP 503** (`code: "WEBRTC_UNAVAILABLE"`).
-4. Both `/mobile-camera` and `MOBILE + LIVE` panels on `/monitoring` check `/api/system/health` (and handle HTTP 503) to display **"Mobile streaming is unavailable on this server"** cleanly.
+4. Both `/mobile-camera` and `MOBILE + LIVE` panels on the **Dashboard** (`/`) check `/api/system/health` (and handle HTTP 503) to display **"Mobile streaming is unavailable on this server"** cleanly.
 
 To verify whether `av` and `aiortc` load cleanly in `PubliVex\backend`:
 
@@ -43,11 +43,11 @@ Backend (Single Uvicorn Worker, in-memory WebRTC gateway)
   ├─ SessionGuard (re-verifies DB active user + camera assignment + enabled state every 10s)
   └─ StatusHub (/ws/status with single-use tickets, 2s coalesced FPS stats, bounded queues)
 
-Desktop Browser (/monitoring)
-  ├─ Subscribes to /ws/status
+Desktop Browser (Dashboard `/`, 4 LivePanels)
+  ├─ Subscribes to /ws/status (WebSocket Origin check honours request origin, PUBLIC_FRONTEND_URL, and CORS_ORIGINS)
   ├─ Attaches recvonly RTCPeerConnection via POST /api/cameras/{id}/viewer/offer
   └─ Verifies actual decoded frame advancement (requestVideoFrameCallback + getStats)
-       before showing the green LIVE badge
+       before showing the green LIVE badge and real-time /ws/frames/{camera_id} boxes
 ```
 
 ### Key State Machine (`idle -> connecting -> connected -> reconnecting -> ended`)
@@ -60,17 +60,21 @@ Desktop Browser (/monitoring)
 
 ---
 
-## Single-Worker Constraint
+## Single-Worker Constraint & `app.serve`
 
-Active WebRTC peer connections, `LatestFrameSlot` objects, WebSocket tickets, and viewer relays live in memory inside a single ASGI process.
+Active WebRTC peer connections, `LatestFrameSlot` objects, WebSocket tickets, child ingest workers, and viewer relays live inside a single server process.
 
-Always run Uvicorn with `--workers 1`:
+Always launch the backend via **`python -m app.serve`** with a single worker (`--workers 1`). **`python -m app.serve --reload` is explicitly refused**, and **never use `uvicorn --reload`** for streaming, WebRTC, or video processing work:
 
 ```powershell
-uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 1
+# Production / built SPA (TLS on PORT=8443 by default):
+.\.venv\Scripts\python.exe -m app.serve
+
+# Vite-dev mode (backend loopback-only without TLS; expose only Vite port 5173):
+.\.venv\Scripts\python.exe -m app.serve --host 127.0.0.1 --port 8000 --allow-missing-static
 ```
 
-If `WEB_CONCURRENCY`, `UVICORN_WORKERS`, or `--workers` exceeds `1`, PubliVex logs a startup warning because peer connections and WebSocket tickets cannot be shared across OS worker processes in Phase 3.
+If `WEB_CONCURRENCY`, `UVICORN_WORKERS`, or `--workers` exceeds `1`, `app.serve` refuses to start (and `app.main` logs a warning) because peer connections and WebSocket tickets cannot be shared across OS worker processes. For Vite dev, configure backend `HOST=127.0.0.1` and `PORT=8000` without TLS and expose **only** the Vite HTTPS port (`5173`).
 
 ---
 
@@ -81,9 +85,11 @@ Browsers block `navigator.mediaDevices.getUserMedia` on non-localhost plain HTTP
 1. Place your local development TLS key and certificate at:
    - `frontend/certs/key.pem`
    - `frontend/certs/cert.pem`
-   *(or pass `HTTPS_KEY_FILE` / `HTTPS_CERT_FILE` in environment variables; Vite falls back to HTTP with a warning if missing).*
+   *(or run `.\deploy\demo.ps1 -Https` / pass `HTTPS_KEY_FILE` / `HTTPS_CERT_FILE` in environment variables; Vite falls back to HTTP with a warning if missing).*
 2. Certificate files are gitignored (`frontend/certs/`, `*.pem`, `*.key`). Never commit private keys.
-3. Include the HTTPS LAN origin (for example `https://192.168.1.50:5173`) in `CORS_ORIGINS` inside `backend/.env` so WebSocket Origin validation accepts connections from your phone and desktop LAN address.
+3. Include the HTTPS LAN origin (for example `https://10.250.27.51:5173` or `https://10.250.27.51:8443`) in `CORS_ORIGINS` (and optionally set `PUBLIC_FRONTEND_URL`) inside `backend/.env` so QR links open the reachable HTTPS LAN address and WebSocket Origin validation accepts connections from your phone.
+4. QR links (`GET /api/mobile/config`, `POST /api/demo/quick-phone`) point directly to `/mobile-camera?camera=<CODE>` using `PUBLIC_FRONTEND_URL` when set or the browser/request LAN host automatically (never localhost unless requested locally). Unauthenticated scans redirect through `/login?next=%2Fmobile-camera%3Fcamera%3D...` and return to `/mobile-camera?camera=<CODE>` immediately after sign-in.
+5. On `/mobile-camera`, follow the two-step readiness checklist: tap **Enable Camera** first to inspect your preview cleanly, then tap **Start Streaming**.
 
 ---
 

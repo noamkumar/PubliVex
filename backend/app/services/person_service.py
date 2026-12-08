@@ -37,16 +37,21 @@ from app.database.base import to_utc_iso, utc_now
 from app.errors import AppError
 from app.models.biometric import FaceEmbedding, Person
 from app.models.camera import MediaObject
+from app.models.detection import Detection
 from app.models.user import User
 from app.schemas.biometric import (
     PersonCreateRequest,
+    PersonDeletePreviewOut,
+    PersonDeleteResponse,
     PersonDetailOut,
+    PersonEmbeddingOut,
     PersonListItemOut,
     PersonListResponse,
     PersonModelSummaryOut,
     PersonUpdateRequest,
 )
 from app.services.audit_service import record_audit_log
+from app.services.retention_service import purge_pending_media_sync
 from app.services.biometric_crypto import (
     decrypt_biometric_bytes,
     decrypt_embedding_vector,
@@ -97,11 +102,38 @@ def derive_enrollment_status(
     return "unknown (engine not loaded)"
 
 
+def _get_active_embeddings(person: Person) -> list[FaceEmbedding]:
+    return sorted(
+        [emb for emb in (person.embeddings or []) if emb.is_active],
+        key=lambda e: int(e.id or 0),
+        reverse=True,
+    )
+
+
 def _get_active_embedding(person: Person) -> FaceEmbedding | None:
-    for emb in person.embeddings or []:
-        if emb.is_active:
-            return emb
-    return None
+    embs = _get_active_embeddings(person)
+    return embs[0] if embs else None
+
+
+def serialize_person_embedding(emb: FaceEmbedding) -> PersonEmbeddingOut:
+    q = emb.quality_json or {}
+    return PersonEmbeddingOut(
+        id=int(emb.id),
+        person_id=int(emb.person_id),
+        model_name=str(emb.model_name),
+        model_version=str(emb.model_version),
+        dimension=int(emb.dimension),
+        detector_name=str(emb.detector_name),
+        detector_version=str(emb.detector_version),
+        det_score=float(emb.det_score),
+        face_px=q.get("face_px"),
+        bbox=emb.bbox_json,
+        checks=list(q.get("checks") or []),
+        warnings=list(q.get("warnings") or []),
+        has_image=bool(emb.source_media is not None and emb.source_media.is_active),
+        is_active=bool(emb.is_active),
+        created_at=to_utc_iso(emb.created_at) or "",
+    )
 
 
 def serialize_person_list_item(
@@ -110,8 +142,9 @@ def serialize_person_list_item(
     engine_status: dict[str, Any],
     settings: Settings,
 ) -> PersonListItemOut:
-    active_emb = _get_active_embedding(person)
-    has_ref = bool(active_emb and active_emb.source_media and active_emb.source_media.is_active)
+    active_embs = _get_active_embeddings(person)
+    active_emb = active_embs[0] if active_embs else None
+    has_ref = any(bool(e.source_media and e.source_media.is_active) for e in active_embs)
     model_out = (
         PersonModelSummaryOut(
             name=active_emb.model_name,
@@ -131,6 +164,7 @@ def serialize_person_list_item(
         created_at=to_utc_iso(person.created_at) or "",
         created_by=person.creator.username if person.creator else "",
         has_reference_image=has_ref,
+        active_photo_count=len(active_embs),
         model=model_out,
     )
 
@@ -142,8 +176,9 @@ def serialize_person_detail(
     settings: Settings,
 ) -> PersonDetailOut:
     embeddings = list(person.embeddings or [])
-    active_emb = _get_active_embedding(person)
-    has_ref = bool(active_emb and active_emb.source_media and active_emb.source_media.is_active)
+    active_embs = _get_active_embeddings(person)
+    active_emb = active_embs[0] if active_embs else None
+    has_ref = any(bool(e.source_media and e.source_media.is_active) for e in active_embs)
     replace_count = sum(1 for emb in embeddings if not emb.is_active)
 
     quality = (active_emb.quality_json or {}) if active_emb is not None else {}
@@ -159,6 +194,9 @@ def serialize_person_detail(
         updated_at=to_utc_iso(person.updated_at) or "",
         created_by=person.creator.username if person.creator else "",
         has_reference_image=has_ref,
+        active_photo_count=len(active_embs),
+        max_reference_photos=int(settings.MAX_REFERENCE_PHOTOS),
+        embeddings=[serialize_person_embedding(e) for e in active_embs],
         model=(
             PersonModelSummaryOut(
                 name=active_emb.model_name,
@@ -434,6 +472,9 @@ def create_person_profile_only(
         )
         db.commit()
 
+    from app.services.thumb_cache import get_thumb_cache  # noqa: PLC0415
+
+    get_thumb_cache().evict_person(person.id)
     return get_person_detail(db, person.id, settings=settings, face_engine=face_engine)
 
 
@@ -451,6 +492,7 @@ def register_or_enroll_sync(
     target_person_id: int | None = None,
     replace: bool = False,
     replace_reason: str | None = None,
+    add_photo: bool = False,
 ) -> tuple[PersonDetailOut, dict[str, Any]]:
     """Run server-side analysis, enforce rules, encrypt assets atomically, and persist."""
     if not rate_limiter.allow(actor.id, "face"):
@@ -487,30 +529,9 @@ def register_or_enroll_sync(
                 "PERSON_INACTIVE",
                 "Cannot enroll or re-enroll an inactive person profile. Reactivate the profile first.",
             )
-        current_active = _get_active_embedding(existing_person)
-        if current_active is not None:
-            if not replace:
-                _record_rejection(db, user_id=actor.id, person_id=existing_person.id, code="ALREADY_ENROLLED")
-                raise AppError(
-                    409,
-                    "ALREADY_ENROLLED",
-                    "This person already has an active face embedding. Confirm replacement to re-enroll.",
-                )
-            clean_reason = (replace_reason or "").strip()
-            if len(clean_reason) < 5:
-                _record_rejection(
-                    db,
-                    user_id=actor.id,
-                    person_id=existing_person.id,
-                    code="REPLACE_REASON_REQUIRED",
-                )
-                raise AppError(
-                    422,
-                    "REPLACE_REASON_REQUIRED",
-                    "Replacing an existing face embedding requires a reason of at least 5 characters.",
-                    {"replace_reason": "Provide a replacement reason (min 5 characters)."},
-                )
-            if current_active.source_media and current_active.source_media.checksum == processed.sha256:
+        active_embs = _get_active_embeddings(existing_person)
+        if active_embs:
+            if any(e.source_media and e.source_media.checksum == processed.sha256 for e in active_embs):
                 _record_rejection(
                     db,
                     user_id=actor.id,
@@ -520,8 +541,43 @@ def register_or_enroll_sync(
                 raise AppError(
                     409,
                     "SAME_IMAGE_AS_CURRENT",
-                    "Uploaded photo matches the current active reference photo; upload a different photo to re-enroll.",
+                    "Uploaded photo matches an active reference photo for this person; upload a different photo.",
                 )
+            if add_photo:
+                if len(active_embs) >= int(settings.MAX_REFERENCE_PHOTOS):
+                    _record_rejection(
+                        db,
+                        user_id=actor.id,
+                        person_id=existing_person.id,
+                        code="REFERENCE_PHOTO_LIMIT",
+                    )
+                    raise AppError(
+                        409,
+                        "REFERENCE_PHOTO_LIMIT",
+                        f"Maximum of {settings.MAX_REFERENCE_PHOTOS} active reference photos reached for this person.",
+                    )
+            else:
+                if not replace:
+                    _record_rejection(db, user_id=actor.id, person_id=existing_person.id, code="ALREADY_ENROLLED")
+                    raise AppError(
+                        409,
+                        "ALREADY_ENROLLED",
+                        "This person already has an active face embedding. Confirm replacement to re-enroll.",
+                    )
+                clean_reason = (replace_reason or "").strip()
+                if len(clean_reason) < 5:
+                    _record_rejection(
+                        db,
+                        user_id=actor.id,
+                        person_id=existing_person.id,
+                        code="REPLACE_REASON_REQUIRED",
+                    )
+                    raise AppError(
+                        422,
+                        "REPLACE_REASON_REQUIRED",
+                        "Replacing an existing face embedding requires a reason of at least 5 characters.",
+                        {"replace_reason": "Provide a replacement reason (min 5 characters)."},
+                    )
 
     # Re-run full analysis on the server (never trust client-side pre-analysis)
     thresholds = build_quality_thresholds(settings)
@@ -625,17 +681,26 @@ def register_or_enroll_sync(
                 person = _load_person_or_404(db, target_person_id)
                 if person.status != "active":
                     raise AppError(409, "PERSON_INACTIVE", "Person profile is inactive.")
-                old_emb = _get_active_embedding(person)
-                if old_emb is not None:
-                    if not replace:
-                        raise AppError(409, "ALREADY_ENROLLED", "Person already has an active embedding.")
-                    was_reenrollment = True
-                    replaced_old_embedding_id = old_emb.id
-                    old_emb.is_active = False
-                    old_emb.deactivated_at = now
-                    old_emb.deactivated_reason = "replaced"
-                    if old_emb.source_media:
-                        old_emb.source_media.is_active = False
+                active_embs = _get_active_embeddings(person)
+                if active_embs:
+                    if add_photo:
+                        if len(active_embs) >= int(settings.MAX_REFERENCE_PHOTOS):
+                            raise AppError(
+                                409,
+                                "REFERENCE_PHOTO_LIMIT",
+                                f"Maximum of {settings.MAX_REFERENCE_PHOTOS} active reference photos reached.",
+                            )
+                    else:
+                        if not replace:
+                            raise AppError(409, "ALREADY_ENROLLED", "Person already has an active embedding.")
+                        was_reenrollment = True
+                        replaced_old_embedding_id = active_embs[0].id
+                        for old_emb in active_embs:
+                            old_emb.is_active = False
+                            old_emb.deactivated_at = now
+                            old_emb.deactivated_reason = "replaced"
+                            if old_emb.source_media:
+                                old_emb.source_media.is_active = False
                 person.updated_at = now
 
             persisted_person_id = person.id
@@ -716,7 +781,7 @@ def register_or_enroll_sync(
                 record_audit_log(
                     db,
                     user_id=actor.id,
-                    action="person_enrolled",
+                    action="person_photo_added" if add_photo else "person_enrolled",
                     entity_type="person",
                     entity_id=person.id,
                     details={
@@ -911,6 +976,9 @@ def update_person_sync(
             )
         db.commit()
 
+    from app.services.thumb_cache import get_thumb_cache  # noqa: PLC0415
+
+    get_thumb_cache().evict_person(person.id)
     return get_person_detail(db, person.id, settings=settings, face_engine=face_engine)
 
 
@@ -941,35 +1009,227 @@ def set_person_status_sync(
             },
         )
         db.commit()
+    from app.services.thumb_cache import get_thumb_cache  # noqa: PLC0415
+
+    get_thumb_cache().evict_person(person.id)
     return get_person_detail(db, person.id, settings=settings, face_engine=face_engine)
 
 
-def get_decrypted_reference_image_sync(
+def list_person_embeddings_sync(db: Session, *, person_id: int) -> list[PersonEmbeddingOut]:
+    person = _load_person_or_404(db, person_id)
+    return [serialize_person_embedding(e) for e in _get_active_embeddings(person)]
+
+
+def remove_person_embedding_sync(
+    db: Session,
+    *,
+    person_id: int,
+    embedding_id: int,
+    reason: str | None,
+    actor: User,
+    settings: Settings,
+    face_engine: FaceEngineClient,
+) -> PersonDetailOut:
+    removed_media_id: int | None = None
+    with _person_write_lock, immediate_transaction(db, auto_commit=False):
+        person = _load_person_or_404(db, person_id)
+        target = next((e for e in (person.embeddings or []) if int(e.id) == int(embedding_id)), None)
+        if target is None:
+            raise AppError(404, "EMBEDDING_NOT_FOUND", "Reference photo not found for this person.")
+        now = utc_now()
+        if target.source_media is not None:
+            removed_media_id = int(target.source_media.id)
+            target.source_media.is_active = False
+            target.source_media.delete_state = "pending"
+            target.source_media.deleted_at = now
+            target.source_media.purge_reason = "removed_reference"
+        case_ref_val = person.case_ref
+        emb_id_val = int(target.id)
+        if target in person.embeddings:
+            person.embeddings.remove(target)
+        db.delete(target)
+        person.updated_at = now
+        record_audit_log(
+            db,
+            user_id=actor.id,
+            action="person_photo_removed",
+            entity_type="person",
+            entity_id=person.id,
+            details={
+                "case_ref": case_ref_val,
+                "embedding_id": emb_id_val,
+            },
+        )
+        db.commit()
+        db.expire_all()
+    if removed_media_id is not None:
+        purge_res = purge_pending_media_sync(db, build_media_store(settings), media_ids=[removed_media_id])
+        if int(purge_res.get("failed") or 0) > 0:
+            logger.warning(
+                "Pending reference file deletion failed for person_id=%s media_id=%s; flagged delete_state='failed' for retention retry",
+                person_id,
+                removed_media_id,
+            )
+    from app.services.thumb_cache import get_thumb_cache  # noqa: PLC0415
+
+    get_thumb_cache().evict_person(person_id)
+    return get_person_detail(db, person_id, settings=settings, face_engine=face_engine)
+
+
+def remove_person_recognition_sync(
+    db: Session,
+    *,
+    person_id: int,
+    actor: User,
+    settings: Settings,
+    face_engine: FaceEngineClient,
+) -> PersonDeleteResponse:
+    """Remove all enrolled reference photos & embeddings while preserving profile and detection history."""
+    removed_media_ids: list[int] = []
+    removed_embs = 0
+    dets_count = 0
+    with _person_write_lock, immediate_transaction(db, auto_commit=False):
+        person = _load_person_or_404(db, person_id)
+        now = utc_now()
+        for emb in list(person.embeddings or []):
+            removed_embs += 1
+            if emb.source_media is not None:
+                removed_media_ids.append(int(emb.source_media.id))
+                emb.source_media.is_active = False
+                emb.source_media.delete_state = "pending"
+                emb.source_media.deleted_at = now
+                emb.source_media.purge_reason = "removed_recognition"
+            if emb in person.embeddings:
+                person.embeddings.remove(emb)
+            db.delete(emb)
+        person.updated_at = now
+        dets_count = int(
+            db.scalar(select(func.count(Detection.id)).where(Detection.person_id == person.id)) or 0
+        )
+        record_audit_log(
+            db,
+            user_id=actor.id,
+            action="person_removed_recognition",
+            entity_type="person",
+            entity_id=person.id,
+            details={
+                "embeddings_deleted": removed_embs,
+                "media_marked": len(removed_media_ids),
+                "detections_kept": dets_count,
+            },
+        )
+        db.commit()
+        db.expire_all()
+
+    purged_media = 0
+    if removed_media_ids:
+        purge_res = purge_pending_media_sync(db, build_media_store(settings), media_ids=removed_media_ids)
+        purged_media = int(purge_res.get("purged") or 0)
+        if int(purge_res.get("failed") or 0) > 0:
+            logger.warning(
+                "Pending reference file deletion failed during recognition removal person_id=%s failed=%s; flagged delete_state='failed' for retention retry",
+                person_id,
+                int(purge_res.get("failed") or 0),
+            )
+    from app.services.thumb_cache import get_thumb_cache  # noqa: PLC0415
+
+    get_thumb_cache().evict_person(person_id)
+    detail = get_person_detail(db, person_id, settings=settings, face_engine=face_engine)
+    return PersonDeleteResponse(
+        person_id=int(person_id),
+        mode="recognition_only",
+        person_deleted=False,
+        erasure_ref=None,
+        embeddings_deleted=removed_embs,
+        media_purged=purged_media,
+        detections_deleted=0,
+        samples_deleted=0,
+        enrollment_status=detail.enrollment_status,
+        audit_action="person_removed_recognition",
+    )
+
+
+def get_cached_reference_image_sync(
     db: Session,
     *,
     person_id: int,
     actor: User,
     settings: Settings,
     audit_view: bool,
-) -> bytes:
+    embedding_id: int | None = None,
+    max_px: int | None = None,
+) -> tuple[bytes, str]:
+    from app.services.thumb_cache import get_thumb_cache  # noqa: PLC0415
+
     person = _load_person_or_404(db, person_id)
-    active_emb = _get_active_embedding(person)
+    if embedding_id is not None:
+        active_emb = next(
+            (e for e in _get_active_embeddings(person) if int(e.id) == int(embedding_id)),
+            None,
+        )
+    else:
+        active_emb = _get_active_embedding(person)
     if active_emb is None or active_emb.source_media is None or not active_emb.source_media.is_active:
         raise AppError(404, "REFERENCE_IMAGE_NOT_FOUND", "No active reference image for this person.")
 
+    p_id = int(person.id)
+    emb_id = int(active_emb.id)
+    media_id = int(active_emb.source_media_id)
+    case_ref_val = person.case_ref
+    storage_key = active_emb.source_media.storage_key
+    size_key = int(max_px) if max_px is not None else 0
     store = build_media_store(settings)
-    try:
-        enc_bytes = store.get_bytes("reference_face", active_emb.source_media.storage_key)
-    except (FileNotFoundError, InvalidStorageKeyError, MediaStorageError) as exc:
-        raise AppError(404, "MEDIA_MISSING", "Encrypted reference image file is missing from storage.") from exc
+    storage_ns = str(settings.STORAGE_ROOT)
 
-    plaintext_jpeg = decrypt_biometric_bytes(enc_bytes, settings)
+    tcache = get_thumb_cache()
+    tcache.configure_mb(getattr(settings, "THUMB_CACHE_MB", 64))
+    cache_key = (storage_ns, "ref", p_id, emb_id, media_id, storage_key, size_key)
+    cached = tcache.get(cache_key)
+    if cached is not None and not store.exists("reference_face", storage_key):
+        tcache.evict_person(p_id)
+        cached = None
+    if cached is None:
+        base_key = (storage_ns, "ref", p_id, emb_id, media_id, storage_key, 0)
+        base_cached = tcache.get(base_key) if size_key > 0 else None
+        if base_cached is not None and not store.exists("reference_face", storage_key):
+            tcache.evict_person(p_id)
+            base_cached = None
+        if base_cached is not None:
+            plaintext_full = base_cached[0]
+        else:
+            try:
+                enc_bytes = store.get_bytes("reference_face", storage_key)
+            except (FileNotFoundError, InvalidStorageKeyError, MediaStorageError) as exc:
+                raise AppError(404, "MEDIA_MISSING", "Encrypted reference image file is missing from storage.") from exc
+            plaintext_full = decrypt_biometric_bytes(enc_bytes, settings)
+            tcache.put(
+                base_key,
+                plaintext_full,
+                person_id=p_id,
+                max_mb=getattr(settings, "THUMB_CACHE_MB", 64),
+            )
+        if size_key > 0:
+            payload_bytes = make_thumbnail_jpeg(plaintext_full, max_px=size_key)
+            etag = tcache.put(
+                cache_key,
+                payload_bytes,
+                person_id=p_id,
+                max_mb=getattr(settings, "THUMB_CACHE_MB", 64),
+            )
+        else:
+            payload_bytes = plaintext_full
+            fresh = tcache.get(cache_key)
+            if fresh is not None:
+                etag = fresh[1]
+            else:
+                import hashlib  # noqa: PLC0415
+
+                etag = f'"{hashlib.sha256(payload_bytes).hexdigest()[:16]}"'
+    else:
+        payload_bytes, etag = cached
 
     if audit_view:
         actor_id = int(actor.id)
-        p_id = int(person.id)
-        case_ref_val = person.case_ref
-        emb_id = int(active_emb.id)
 
         def _audit_ref_tx(session: Session) -> None:
             record_audit_log(
@@ -983,7 +1243,185 @@ def get_decrypted_reference_image_sync(
 
         write_with_retry(db, _audit_ref_tx, immediate=True)
 
-    return plaintext_jpeg
+    return payload_bytes, etag
+
+
+def get_decrypted_reference_image_sync(
+    db: Session,
+    *,
+    person_id: int,
+    actor: User,
+    settings: Settings,
+    audit_view: bool,
+    embedding_id: int | None = None,
+) -> bytes:
+    jpeg_bytes, _etag = get_cached_reference_image_sync(
+        db,
+        person_id=person_id,
+        actor=actor,
+        settings=settings,
+        audit_view=audit_view,
+        embedding_id=embedding_id,
+        max_px=None,
+    )
+    return jpeg_bytes
+
+
+def reextract_reference_embeddings_sync(
+    db: Session,
+    *,
+    settings: Settings,
+    face_engine: FaceEngineClient,
+    actor: User | None = None,
+    dry_run: bool = False,
+    progress_cb: Any = None,
+) -> dict[str, Any]:
+    """Re-extract active reference embeddings from encrypted source photos with the current model."""
+    from app.services.audit_service import record_audit_log  # noqa: PLC0415
+    from app.services.thumb_cache import get_thumb_cache  # noqa: PLC0415
+
+    active_embs = list(
+        db.scalars(
+            select(FaceEmbedding)
+            .options(joinedload(FaceEmbedding.source_media), joinedload(FaceEmbedding.person))
+            .where(FaceEmbedding.is_active.is_(True))
+            .order_by(FaceEmbedding.person_id.asc(), FaceEmbedding.id.asc())
+        ).all()
+    )
+    total = len(active_embs)
+    if dry_run:
+        eng_meta = face_engine.status()
+        return {
+            "dry_run": True,
+            "total": total,
+            "updated": 0,
+            "skipped": 0,
+            "failed": 0,
+            "model_name": eng_meta.get("model_name"),
+            "model_version": eng_meta.get("model_version"),
+            "dimension": eng_meta.get("dimension"),
+            "failures": [],
+        }
+
+    engine_meta = face_engine.warmup()
+    thresholds = build_quality_thresholds(settings)
+    store = build_media_store(settings)
+    updated = 0
+    skipped = 0
+    failed = 0
+    failures: list[dict[str, Any]] = []
+    actor_id = int(actor.id) if actor is not None else None
+
+    for idx, emb in enumerate(active_embs, start=1):
+        emb_id = int(emb.id)
+        person_id = int(emb.person_id)
+        media = emb.source_media
+        if (
+            media is None
+            or not media.is_active
+            or getattr(media, "delete_state", "active") != "active"
+        ):
+            skipped += 1
+            if progress_cb is not None:
+                progress_cb(idx, total)
+            continue
+
+        try:
+            enc_bytes = store.get_bytes("reference_face", media.storage_key)
+            plaintext_jpeg = decrypt_biometric_bytes(enc_bytes, settings)
+            with Image.open(io.BytesIO(plaintext_jpeg)) as img_obj:
+                rgb_arr = np.asarray(img_obj.convert("RGB"), dtype=np.uint8)
+            raw_result = face_engine.analyze_rgb(rgb_arr, thresholds)
+            emb_bytes = raw_result.get("embedding_bytes")
+            hard_failures = list(raw_result.get("hard_failures") or [])
+            res_meta = raw_result.get("engine") or engine_meta
+            dimension = int(res_meta.get("dimension") or engine_meta.get("dimension") or 512)
+            if hard_failures or not emb_bytes:
+                code = str(hard_failures[0]) if hard_failures else "EXTRACTION_NO_FACE"
+                raise AppError(422, code, "No valid face embedding could be extracted from stored reference photo.")
+            vec_arr = np.frombuffer(emb_bytes, dtype=np.float32)
+            clean_vec = validate_normalized_vector(vec_arr, expected_dim=dimension, name="reextract_embedding")
+            enc_vector = encrypt_embedding_vector(clean_vec.astype(np.float32).tobytes(), dimension, settings)
+            primary_face = raw_result.get("primary_face") or {}
+            checks = list(raw_result.get("checks") or [])
+            warnings = list(raw_result.get("warnings") or [])
+
+            def _apply_emb_tx(session: Session) -> None:
+                target = session.get(FaceEmbedding, emb_id)
+                if target is None or not target.is_active:
+                    return
+                target.vector_data = enc_vector
+                target.dimension = dimension
+                target.model_name = str(res_meta.get("model_name") or engine_meta.get("model_name") or "")
+                target.model_version = str(res_meta.get("model_version") or engine_meta.get("model_version") or "")
+                target.detector_name = str(res_meta.get("detector_name") or engine_meta.get("detector_name") or "")
+                target.detector_version = str(
+                    res_meta.get("detector_version") or engine_meta.get("detector_version") or ""
+                )
+                target.alignment_spec = str(res_meta.get("alignment_spec") or ALIGNMENT_SPEC)
+                target.embedding_normalization = str(
+                    res_meta.get("embedding_normalization") or EMBEDDING_NORMALIZATION
+                )
+                target.similarity_metric = str(res_meta.get("similarity_metric") or SIMILARITY_METRIC)
+                if primary_face.get("det_score") is not None:
+                    target.det_score = float(primary_face["det_score"])
+                if primary_face.get("bbox_norm") is not None:
+                    target.bbox_json = primary_face["bbox_norm"]
+                target.quality_json = {
+                    "checks": checks,
+                    "warnings": warnings,
+                    "face_px": primary_face.get("face_px"),
+                }
+                session.flush()
+
+            write_with_retry(db, _apply_emb_tx, immediate=True)
+            updated += 1
+        except (AppError, FaceEngineError, FileNotFoundError, InvalidStorageKeyError, MediaStorageError, OSError, ValueError) as exc:
+            failed += 1
+            err_code = getattr(exc, "code", None) or type(exc).__name__
+            failures.append({"embedding_id": emb_id, "person_id": person_id, "code": str(err_code)})
+            logger.warning(
+                "Reference photo re-extraction skipped embedding_id=%s person_id=%s code=%s",
+                emb_id,
+                person_id,
+                err_code,
+            )
+        if progress_cb is not None:
+            progress_cb(idx, total)
+
+    def _audit_reextract_tx(session: Session) -> None:
+        record_audit_log(
+            session,
+            user_id=actor_id,
+            action="models_reextracted",
+            entity_type="face_engine",
+            entity_id=str(engine_meta.get("model_version") or ""),
+            details={
+                "total": total,
+                "updated": updated,
+                "skipped": skipped,
+                "failed": failed,
+                "model_name": engine_meta.get("model_name"),
+                "model_version": engine_meta.get("model_version"),
+                "dimension": engine_meta.get("dimension"),
+            },
+        )
+
+    write_with_retry(db, _audit_reextract_tx, immediate=True)
+    if updated > 0:
+        get_thumb_cache().clear()
+
+    return {
+        "dry_run": False,
+        "total": total,
+        "updated": updated,
+        "skipped": skipped,
+        "failed": failed,
+        "model_name": engine_meta.get("model_name"),
+        "model_version": engine_meta.get("model_version"),
+        "dimension": engine_meta.get("dimension"),
+        "failures": failures[:20],
+    }
 
 
 def make_thumbnail_jpeg(jpeg_bytes: bytes, max_px: int = 128) -> bytes:

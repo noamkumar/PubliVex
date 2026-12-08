@@ -92,6 +92,7 @@ export class MobilePublisherController {
   constructor({
     cameraId,
     facingMode = 'environment',
+    iceServers = [],
     mediaDevices = typeof navigator !== 'undefined' ? navigator.mediaDevices : null,
     PeerConnection = typeof window !== 'undefined' ? window.RTCPeerConnection : globalThis.RTCPeerConnection,
     SessionDescription = typeof window !== 'undefined' ? window.RTCSessionDescription : globalThis.RTCSessionDescription,
@@ -102,6 +103,7 @@ export class MobilePublisherController {
   }) {
     this.cameraId = cameraId
     this.facingMode = facingMode
+    this.iceServers = Array.isArray(iceServers) ? iceServers : []
     this.mediaDevices = mediaDevices
     this.PeerConnection = PeerConnection
     this.SessionDescription = SessionDescription
@@ -216,7 +218,7 @@ export class MobilePublisherController {
     if (this.stopping) return
     await this._closePeerAndSocket()
 
-    const pc = new this.PeerConnection({ iceServers: [] })
+    const pc = new this.PeerConnection({ iceServers: this.iceServers })
     this.pc = pc
 
     const videoTracks = this.mediaStream?.getVideoTracks ? this.mediaStream.getVideoTracks() : []

@@ -44,6 +44,7 @@ def run_recorded_ingestion(
     recording_started_at: str | datetime | None = None,
     recording_time_unknown: bool = False,
     session_started_at: str | datetime | None = None,
+    session_mode: str = "batch",
     initial_credits: int = 8,
     poll_control: Callable[[float], list[dict[str, Any]]],
     emit: Callable[[dict[str, Any]], None],
@@ -232,15 +233,21 @@ def run_recorded_ingestion(
             if pts_ms + 1e-6 < next_sample_ms:
                 continue
 
-            # Sample hit: wait for credit ack if backpressure budget exhausted
-            while credits <= 0 and not stop_requested:
-                _drain_control(0.05)
+            eff_mode = "live_paced" if str(session_mode or "batch").strip().lower() == "live_paced" else "batch"
+            eff_speed = 1.0 if eff_mode == "live_paced" else float(playback_speed)
+
+            if eff_mode == "live_paced":
+                _drain_control(0.0)
+            else:
+                # Sample hit: wait for credit ack if backpressure budget exhausted
+                while credits <= 0 and not stop_requested:
+                    _drain_control(0.05)
             if stop_requested:
                 break
 
-            # Wall-clock pacing at playback_speed (>0); 0 means as fast as possible
-            if playback_speed > 0.0:
-                target_wall = wall_start + (pts_ms / 1000.0) / float(playback_speed)
+            # Wall-clock pacing at eff_speed (>0); 0 means as fast as possible
+            if eff_speed > 0.0:
+                target_wall = wall_start + (pts_ms / 1000.0) / float(eff_speed)
                 while not stop_requested:
                     remaining = target_wall - time.monotonic()
                     if remaining <= 0.0:
@@ -251,7 +258,8 @@ def run_recorded_ingestion(
 
             norm_bgr, w, h, orig_w, orig_h = normalize_bgr_frame(frame, max_side=max_frame_side)
             frames_sampled += 1
-            credits -= 1
+            if eff_mode == "batch":
+                credits -= 1
             captured_at = base_utc + timedelta(milliseconds=pts_ms)
             read_at_now = utc_now()
 
@@ -262,6 +270,7 @@ def run_recorded_ingestion(
                     "camera_code": camera_code,
                     "source_type": source_type,
                     "source_mode": source_mode,
+                    "session_mode": eff_mode,
                     "session_id": session_id,
                     "seq": frames_sampled,
                     "captured_at_iso": captured_at.isoformat(),

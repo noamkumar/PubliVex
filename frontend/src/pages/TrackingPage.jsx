@@ -1,18 +1,15 @@
-import { useCallback, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import {
   AlertTriangle,
   Camera,
   Clock,
-  Eye,
   History,
-  Layers,
   MapPin,
   ShieldAlert,
 } from 'lucide-react'
 import {
   DetectionDetailModal,
-  EvidenceThumbnail,
   ReferenceComparisonPhoto,
 } from '../components/DetectionDetailModal'
 import { EmptyState } from '../components/EmptyState'
@@ -21,17 +18,15 @@ import { LoadingSpinner } from '../components/LoadingSpinner'
 import { StatusBadge } from '../components/StatusBadge'
 import { Timeline } from '../components/Timeline'
 import { useAsyncData } from '../hooks/useAsyncData'
-import { useAuthedFloorPlanImage } from '../hooks/useAuthedImage'
+import { useAuth } from '../hooks/useAuth'
 import { useDetectionReviewModal } from '../hooks/useDetectionReviewModal'
+import { useNotifications } from '../hooks/useNotifications'
 import {
   getCameras,
   getPersonTimeline,
-  getPersonTimelineMap,
   getTimelinePersons,
 } from '../services/api'
 import { formatDateTime } from '../utils/formatters'
-
-const SIGHTING_MAP_LEGEND = 'Numbers show the order of sightings, not a route. Gaps are unknown.'
 
 function defaultBrowserTz() {
   try {
@@ -49,23 +44,14 @@ function toUtcRangeIso(dateStr, boundary) {
   return dt.toISOString()
 }
 
-function FloorPlanMapImage({ imageUrl, planName }) {
-  const { src, loading, error } = useAuthedFloorPlanImage(imageUrl)
-  if (src) {
-    return <img src={src} alt={planName} draggable={false} className="h-full w-full object-fill select-none" />
-  }
-  return (
-    <div className="flex h-full w-full items-center justify-center bg-slate-100 text-xs text-slate-500">
-      {loading ? 'Loading floor plan schematic...' : error || 'Floor plan image unavailable'}
-    </div>
-  )
-}
-
 export function TrackingPage() {
+  const { reviewPolicy: authReviewPolicy } = useAuth()
+  const { wsConnected, detectionEventSeq, lastPersonEvent } = useNotifications()
   const [searchParams, setSearchParams] = useSearchParams()
   const queryPersonId = searchParams.get('person') || ''
 
   const [personSearch, setPersonSearch] = useState('')
+  const [debouncedPersonSearch, setDebouncedPersonSearch] = useState('')
   const [withEventsOnly, setWithEventsOnly] = useState(false)
   const [selectedPersonId, setSelectedPersonId] = useState(queryPersonId)
   const [statusFilter, setStatusFilter] = useState('confirmed_and_pending')
@@ -74,8 +60,6 @@ export function TrackingPage() {
   const [toDate, setToDate] = useState('')
   const [tzName, setTzName] = useState(() => defaultBrowserTz())
   const [activeTab, setActiveTab] = useState('timeline')
-  const [selectedPlanId, setSelectedPlanId] = useState('')
-  const [selectedMarkerCamId, setSelectedMarkerCamId] = useState(null)
 
   const tzOptions = useMemo(() => {
     const browserTz = defaultBrowserTz()
@@ -100,9 +84,16 @@ export function TrackingPage() {
     reload: reloadMeta,
   } = useAsyncData(metaFetcher)
 
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setDebouncedPersonSearch(personSearch)
+    }, 250)
+    return () => clearTimeout(timer)
+  }, [personSearch])
+
   const filteredPersons = useMemo(() => {
     const items = metaData?.persons || []
-    const needle = personSearch.trim().toLowerCase()
+    const needle = debouncedPersonSearch.trim().toLowerCase()
     if (!needle) return items
     return items.filter(
       (p) =>
@@ -113,7 +104,7 @@ export function TrackingPage() {
           .toLowerCase()
           .includes(needle),
     )
-  }, [metaData, personSearch])
+  }, [metaData, debouncedPersonSearch])
 
   const effectiveSelectedPersonId = queryPersonId || selectedPersonId
   const activePersonId = useMemo(() => {
@@ -158,44 +149,22 @@ export function TrackingPage() {
     reload: reloadTimeline,
   } = useAsyncData(timelineFetcher)
 
-  const mapFetcher = useCallback(async () => {
-    if (!activePersonId) return null
-    return getPersonTimelineMap(activePersonId, {
-      status_filter: statusFilter,
-      camera_id: cameraFilter !== 'all' ? cameraFilter : '',
-      from_ts: toUtcRangeIso(fromDate, 'start'),
-      to_ts: toUtcRangeIso(toDate, 'end'),
-      tz: tzName,
-    })
-  }, [activePersonId, statusFilter, cameraFilter, fromDate, toDate, tzName])
-
-  const {
-    data: mapData,
-    loading: mapLoading,
-    error: mapError,
-    reload: reloadMap,
-  } = useAsyncData(mapFetcher)
+  useEffect(() => {
+    if (!detectionEventSeq && !lastPersonEvent) return undefined
+    const timer = setTimeout(() => {
+      reloadMeta()
+      if (activePersonId) {
+        reloadTimeline()
+      }
+    }, 250)
+    return () => clearTimeout(timer)
+  }, [detectionEventSeq, lastPersonEvent, activePersonId, reloadMeta, reloadTimeline])
 
   const reviewModal = useDetectionReviewModal(
     useCallback(async () => {
-      await Promise.all([reloadTimeline(), reloadMap(), reloadMeta()])
-    }, [reloadTimeline, reloadMap, reloadMeta]),
+      await Promise.all([reloadTimeline(), reloadMeta()])
+    }, [reloadTimeline, reloadMeta]),
   )
-
-  const mapPlans = useMemo(() => mapData?.plans || [], [mapData])
-  const activePlanEntry = useMemo(() => {
-    if (!mapPlans.length) return null
-    if (selectedPlanId) {
-      const hit = mapPlans.find((p) => String(p.plan?.id) === String(selectedPlanId))
-      if (hit) return hit
-    }
-    return mapPlans.find((p) => (p.markers || []).length > 0) || mapPlans[0]
-  }, [mapPlans, selectedPlanId])
-
-  const selectedMarker = useMemo(() => {
-    if (!activePlanEntry || selectedMarkerCamId === null) return null
-    return (activePlanEntry.markers || []).find((m) => m.camera?.camera_id === selectedMarkerCamId) || null
-  }, [activePlanEntry, selectedMarkerCamId])
 
   if (personsLoading && !metaData) return <LoadingSpinner label="Loading enrolled persons for timeline..." />
   if (personsError) return <ErrorState message={personsError} onRetry={reloadMeta} />
@@ -212,12 +181,12 @@ export function TrackingPage() {
     )
   }
 
+  const effReviewPolicy = timelineData?.review_policy || authReviewPolicy || 'off'
+  const reviewOff = effReviewPolicy === 'off'
   const selectedSummary =
     timelineData?.person ||
     persons.find((p) => String(p.person_id) === String(activePersonId)) ||
     null
-
-  const totalMappedMarkers = mapPlans.reduce((acc, p) => acc + (p.markers?.length || 0), 0)
 
   return (
     <div className="space-y-6">
@@ -227,7 +196,18 @@ export function TrackingPage() {
           <div className="flex items-start gap-2.5">
             <History className="h-5 w-5 text-sky-600 mt-0.5 shrink-0" />
             <div>
-              <h2 className="text-base font-semibold text-slate-900">Cross-Camera Sighting Timeline &amp; Map</h2>
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="text-base font-semibold text-slate-900">Cross-Camera Sighting Timeline</h2>
+                {wsConnected && (
+                  <span
+                    data-testid="tracking-live-badge"
+                    className="inline-flex items-center gap-1.5 rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-800"
+                  >
+                    <span className="h-2 w-2 rounded-full bg-emerald-500 animate-pulse motion-reduce:animate-none" />
+                    Live
+                  </span>
+                )}
+              </div>
               <p className="text-xs text-slate-500">
                 Chronological history of face-embedding candidate and confirmed sightings per enrolled person across
                 registered cameras. Gaps are labeled &ldquo;Unknown&rdquo;; within-camera local track IDs are never
@@ -272,21 +252,23 @@ export function TrackingPage() {
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3 border-t border-slate-100 pt-3">
-          <div>
-            <label htmlFor="tracking-status-filter" className="block text-xs font-medium text-slate-600 mb-1">
-              Review Policy Filter
-            </label>
-            <select
-              id="tracking-status-filter"
-              value={statusFilter}
-              onChange={(e) => setStatusFilter(e.target.value)}
-              className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-900 focus:border-sky-500 focus:outline-none"
-            >
-              <option value="confirmed_and_pending">Confirmed + Pending (Default)</option>
-              <option value="confirmed_only">Confirmed Only (Verified)</option>
-              <option value="all">All (incl. Rejected)</option>
-            </select>
-          </div>
+          {!reviewOff && (
+            <div>
+              <label htmlFor="tracking-status-filter" className="block text-xs font-medium text-slate-600 mb-1">
+                Review Policy Filter
+              </label>
+              <select
+                id="tracking-status-filter"
+                value={statusFilter}
+                onChange={(e) => setStatusFilter(e.target.value)}
+                className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-900 focus:border-sky-500 focus:outline-none"
+              >
+                <option value="confirmed_and_pending">Confirmed + Pending (Default)</option>
+                <option value="confirmed_only">Confirmed Only (Verified)</option>
+                <option value="all">All (incl. Rejected)</option>
+              </select>
+            </div>
+          )}
 
           <div>
             <label htmlFor="tracking-camera-filter" className="block text-xs font-medium text-slate-600 mb-1">
@@ -421,6 +403,9 @@ export function TrackingPage() {
                       )}
                     </p>
                     <p className="font-mono text-slate-700">{timelineData.first_sighting.camera_code_snapshot}</p>
+                    {timelineData.first_sighting.source_label && (
+                      <p className="text-[11px] font-medium text-slate-600">{timelineData.first_sighting.source_label}</p>
+                    )}
                     <p className="text-[11px] text-slate-500 truncate">
                       {timelineData.first_sighting.location_path_snapshot}
                     </p>
@@ -432,9 +417,35 @@ export function TrackingPage() {
 
               <div data-testid="kpi-last-confirmed" className="rounded-xl border border-slate-200 bg-white p-3.5 shadow-sm">
                 <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
-                  Last Confirmed Sighting
+                  {reviewOff ? 'Last Detected Sighting' : 'Last Confirmed Sighting'}
                 </p>
-                {timelineData.last_confirmed_sighting ? (
+                {reviewOff ? (
+                  timelineData.last_machine_matched_event ? (
+                    <div className="mt-1 space-y-0.5 text-xs">
+                      <p className="font-semibold text-slate-900">
+                        {formatDateTime(
+                          timelineData.last_machine_matched_event.adjusted_event_time ||
+                            timelineData.last_machine_matched_event.event_time,
+                        )}
+                      </p>
+                      <p className="font-mono text-slate-700">
+                        {timelineData.last_machine_matched_event.camera_code_snapshot}
+                      </p>
+                      {timelineData.last_machine_matched_event.source_label && (
+                        <p className="text-[11px] font-medium text-slate-600">
+                          {timelineData.last_machine_matched_event.source_label}
+                        </p>
+                      )}
+                      <p className="text-[11px] text-slate-500 truncate">
+                        {timelineData.last_machine_matched_event.location_path_snapshot}
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="mt-1 text-xs text-slate-500">
+                      <p className="font-medium text-slate-700">None detected yet</p>
+                    </div>
+                  )
+                ) : timelineData.last_confirmed_sighting ? (
                   <div className="mt-1 space-y-0.5 text-xs">
                     <p className="font-semibold text-emerald-800">
                       {formatDateTime(
@@ -445,13 +456,18 @@ export function TrackingPage() {
                     <p className="font-mono text-slate-700">
                       {timelineData.last_confirmed_sighting.camera_code_snapshot}
                     </p>
+                    {timelineData.last_confirmed_sighting.source_label && (
+                      <p className="text-[11px] font-medium text-slate-600">
+                        {timelineData.last_confirmed_sighting.source_label}
+                      </p>
+                    )}
                     <p className="text-[11px] text-slate-500 truncate">
                       {timelineData.last_confirmed_sighting.location_path_snapshot}
                     </p>
                   </div>
                 ) : (
                   <div className="mt-1 text-xs text-slate-500">
-                    {(timelineData.review_policy || 'required') === 'optional' &&
+                    {timelineData.review_policy === 'optional' &&
                     timelineData.total_matching_events > 0 ? (
                       <>
                         <p className="font-medium text-slate-700">
@@ -483,19 +499,32 @@ export function TrackingPage() {
               </div>
 
               <div className="rounded-xl border border-slate-200 bg-white p-3.5 shadow-sm">
-                <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">Review Breakdown</p>
-                <div className="mt-1 space-y-0.5 text-xs text-slate-700">
-                  <p>
-                    Verified: <strong className="font-mono text-emerald-700">{timelineData.confirmed_count}</strong>
-                  </p>
-                  <p>
-                    Pending: <strong className="font-mono text-amber-700">{timelineData.pending_count}</strong>
-                  </p>
-                  <p className="text-[11px] text-slate-500">
-                    Rejected: {timelineData.rejected_count}
-                    {timelineData.track_conflict_count > 0 ? ` • Conflicts: ${timelineData.track_conflict_count}` : ''}
-                  </p>
-                </div>
+                <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+                  {reviewOff ? 'Detected Events' : 'Review Breakdown'}
+                </p>
+                {reviewOff ? (
+                  <div className="mt-1 space-y-0.5 text-xs text-slate-700">
+                    <p>
+                      Detected: <strong className="font-mono text-slate-900">{timelineData.total_matching_events}</strong>
+                    </p>
+                    {timelineData.track_conflict_count > 0 && (
+                      <p className="text-[11px] text-slate-500">Conflicts: {timelineData.track_conflict_count}</p>
+                    )}
+                  </div>
+                ) : (
+                  <div className="mt-1 space-y-0.5 text-xs text-slate-700">
+                    <p>
+                      Verified: <strong className="font-mono text-emerald-700">{timelineData.confirmed_count}</strong>
+                    </p>
+                    <p>
+                      Pending: <strong className="font-mono text-amber-700">{timelineData.pending_count}</strong>
+                    </p>
+                    <p className="text-[11px] text-slate-500">
+                      Rejected: {timelineData.rejected_count}
+                      {timelineData.track_conflict_count > 0 ? ` • Conflicts: ${timelineData.track_conflict_count}` : ''}
+                    </p>
+                  </div>
+                )}
               </div>
 
               <div className="rounded-xl border border-slate-200 bg-white p-3.5 shadow-sm">
@@ -530,7 +559,7 @@ export function TrackingPage() {
               <AlertTriangle className="h-4 w-4 shrink-0 text-amber-700 mt-0.5" />
               <span>
                 Chronological order uncertainty: one or more sighting windows overlap across cameras after applying clock
-                offsets and uncertainty intervals. Review raw and adjusted timestamps below.
+                offsets and uncertainty intervals. Inspect raw and adjusted timestamps below.
               </span>
             </div>
           )}
@@ -543,7 +572,9 @@ export function TrackingPage() {
             >
               <AlertTriangle className="h-4 w-4 shrink-0 text-orange-700 mt-0.5" />
               <span>
-                Overlapping camera detections detected for the same profile across distinct cameras within uncertainty windows. Verify camera clock calibration and review candidate matches for possible false positive.
+                {reviewOff
+                  ? 'Overlapping camera detections detected for the same profile across distinct cameras within uncertainty windows. Check camera clock calibration and inspect candidate matches for possible false positive.'
+                  : 'Overlapping camera detections detected for the same profile across distinct cameras within uncertainty windows. Verify camera clock calibration and review candidate matches for possible false positive.'}
               </span>
             </div>
           )}
@@ -563,7 +594,7 @@ export function TrackingPage() {
           )}
 
           <div className="grid grid-cols-1 gap-6 xl:grid-cols-12">
-            {/* Main Timeline / By-Camera / Sighting Map Tabs */}
+            {/* Main Timeline / By-Camera Tabs */}
             <div className="xl:col-span-8 rounded-xl border border-slate-200 bg-white p-4 shadow-sm space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-3">
                 <div role="tablist" aria-label="Timeline views" className="flex flex-wrap gap-2">
@@ -593,23 +624,11 @@ export function TrackingPage() {
                   >
                     By-Camera Records ({timelineData.camera_records?.length ?? 0})
                   </button>
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={activeTab === 'map'}
-                    onClick={() => setActiveTab('map')}
-                    className={`rounded-lg px-3.5 py-1.5 text-xs sm:text-sm font-semibold transition-colors ${
-                      activeTab === 'map'
-                        ? 'bg-sky-600 text-white shadow-sm'
-                        : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
-                    }`}
-                  >
-                    Sighting Map ({totalMappedMarkers} placed)
-                  </button>
                 </div>
 
                 <span className="text-[11px] font-mono text-slate-500">
-                  {timelineData.person.case_ref} • {statusFilter}
+                  {timelineData.person.case_ref}
+                  {!reviewOff ? ` • ${statusFilter}` : ''}
                 </span>
               </div>
 
@@ -619,6 +638,7 @@ export function TrackingPage() {
                   gaps={timelineData.gaps}
                   unplacedEvents={timelineData.unplaced_events}
                   disclaimer={timelineData.disclaimer}
+                  reviewPolicy={effReviewPolicy}
                   onInspectDetection={reviewModal.openDetailModal}
                 />
               )}
@@ -641,6 +661,11 @@ export function TrackingPage() {
                             <Camera className="h-4 w-4 text-slate-500" />
                             <span className="font-mono text-xs font-bold text-slate-900">{rec.camera_code}</span>
                             <span className="text-sm font-semibold text-slate-900">{rec.camera_name}</span>
+                            {rec.source_label && (
+                              <span className="rounded bg-white border border-slate-200 px-1.5 py-0.5 text-[10px] font-medium text-slate-700">
+                                {rec.source_label}
+                              </span>
+                            )}
                             {rec.clock_offset_seconds !== 0 && (
                               <span className="inline-flex items-center gap-1 rounded bg-amber-100 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-amber-900">
                                 <Clock className="h-3 w-3" />
@@ -654,11 +679,18 @@ export function TrackingPage() {
                             {rec.location_path}
                           </p>
                           {rec.clock_note && <p className="text-[11px] text-slate-500">Clock note: {rec.clock_note}</p>}
-                          <p className="text-[11px] text-slate-500">
-                            Verified: <strong>{rec.verified_count}</strong> • Pending: <strong>{rec.pending_count}</strong> •
-                            Rejected: <strong>{rec.rejected_count}</strong>
-                            {rec.unplaced_count > 0 ? ` • Unplaced: ${rec.unplaced_count}` : ''}
-                          </p>
+                          {!reviewOff ? (
+                            <p className="text-[11px] text-slate-500">
+                              Verified: <strong>{rec.verified_count}</strong> • Pending: <strong>{rec.pending_count}</strong> •
+                              Rejected: <strong>{rec.rejected_count}</strong>
+                              {rec.unplaced_count > 0 ? ` • Unplaced: ${rec.unplaced_count}` : ''}
+                            </p>
+                          ) : (
+                            <p className="text-[11px] text-slate-500">
+                              Detected: <strong>{rec.event_count}</strong>
+                              {rec.unplaced_count > 0 ? ` • Unplaced: ${rec.unplaced_count}` : ''}
+                            </p>
+                          )}
                         </div>
 
                         <div className="text-right space-y-1 text-xs">
@@ -687,280 +719,16 @@ export function TrackingPage() {
                   )}
                 </div>
               )}
-
-              {activeTab === 'map' && (
-                <div data-testid="tracking-sighting-map-view" className="space-y-4">
-                  {/* Required Verbatim Non-Route Legend */}
-                  <div
-                    data-testid="sighting-map-legend"
-                    className="rounded-lg border border-sky-200 bg-sky-50 px-3.5 py-2.5 text-xs text-sky-950 space-y-1"
-                  >
-                    <p className="font-semibold">{mapData?.legend || SIGHTING_MAP_LEGEND}</p>
-                    <p className="text-[11px] text-sky-800">
-                      Numbered markers show chronological observation sequence at placed cameras only. Blue ring = First Sighting; Emerald ring = Last Confirmed Sighting.
-                    </p>
-                  </div>
-
-                  {mapLoading && !mapData ? (
-                    <LoadingSpinner label="Loading floor plan sighting map..." />
-                  ) : mapError ? (
-                    <ErrorState message={mapError} onRetry={reloadMap} />
-                  ) : (
-                    <>
-                      {mapPlans.length === 0 ? (
-                        <EmptyState
-                          title="No active floor plans configured"
-                          description="Administrators can upload floor plans and place cameras under Floor Plans."
-                        />
-                      ) : (
-                        <>
-                          {/* Plan Switcher */}
-                          <div className="flex flex-wrap gap-2" role="group" aria-label="Floor plan switcher">
-                            {mapPlans.map((entry) => {
-                              const p = entry.plan
-                              const active = activePlanEntry?.plan?.id === p.id
-                              return (
-                                <button
-                                  key={p.id}
-                                  type="button"
-                                  onClick={() => {
-                                    setSelectedPlanId(String(p.id))
-                                    setSelectedMarkerCamId(null)
-                                  }}
-                                  className={`rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors ${
-                                    active
-                                      ? 'border-sky-600 bg-sky-600 text-white'
-                                      : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
-                                  }`}
-                                >
-                                  {p.name} ({p.visit_count ?? 0} visits)
-                                </button>
-                              )
-                            })}
-                          </div>
-
-                          {/* Aspect-Ratio-Locked Sighting Map Container (No Lines/Routes) */}
-                          {activePlanEntry && (
-                            <div className="rounded-xl border border-slate-300 bg-slate-100 p-2">
-                              <div
-                                data-testid="sighting-map-canvas"
-                                style={{
-                                  aspectRatio: `${activePlanEntry.plan.width_px} / ${activePlanEntry.plan.height_px}`,
-                                }}
-                                className="relative w-full overflow-hidden rounded-lg bg-slate-200"
-                              >
-                                <FloorPlanMapImage
-                                  imageUrl={activePlanEntry.plan.image_url}
-                                  planName={activePlanEntry.plan.name}
-                                />
-
-                                {(activePlanEntry.markers || []).map((mk) => {
-                                  const orderLabel = (mk.visits || []).map((v) => v.order).join(', ')
-                                  const isSel = selectedMarkerCamId === mk.camera?.camera_id
-                                  const ringClass = mk.has_last_confirmed_sighting
-                                    ? 'ring-4 ring-emerald-400 border-emerald-900 bg-emerald-700 text-white'
-                                    : mk.has_first_sighting
-                                      ? 'ring-4 ring-sky-300 border-sky-900 bg-sky-700 text-white'
-                                      : 'ring-2 ring-amber-300 border-amber-900 bg-amber-600 text-white'
-
-                                  return (
-                                    <button
-                                      key={mk.camera?.camera_id}
-                                      type="button"
-                                      data-testid={`map-marker-${mk.camera?.camera_code}`}
-                                      onClick={() => setSelectedMarkerCamId(mk.camera?.camera_id)}
-                                      style={{ left: `${mk.x_norm * 100}%`, top: `${mk.y_norm * 100}%` }}
-                                      aria-label={`Camera ${mk.camera?.camera_code} sightings ${orderLabel}`}
-                                      className={`absolute -translate-x-1/2 -translate-y-1/2 flex flex-col items-center gap-0.5 rounded-lg border px-2 py-1 text-[10px] font-mono font-bold shadow-md transition-transform ${ringClass} ${
-                                        isSel ? 'scale-110 z-20' : 'z-10 hover:scale-105'
-                                      }`}
-                                    >
-                                      <span>#{orderLabel}</span>
-                                      <span className="text-[9px] opacity-90">{mk.camera?.camera_code}</span>
-                                    </button>
-                                  )
-                                })}
-                              </div>
-                            </div>
-                          )}
-
-                          {/* Selected Marker Visits Drawer/Panel */}
-                          {selectedMarker && (
-                            <div
-                              data-testid="selected-marker-panel"
-                              className="rounded-xl border border-sky-200 bg-sky-50/40 p-4 space-y-3"
-                            >
-                              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-sky-100 pb-2">
-                                <div>
-                                  <p className="text-sm font-bold text-slate-900">
-                                    {selectedMarker.camera?.camera_code} — {selectedMarker.camera?.camera_name}
-                                  </p>
-                                  <p className="text-xs text-slate-600">{selectedMarker.camera?.location_path}</p>
-                                </div>
-                                <button
-                                  type="button"
-                                  onClick={() => setSelectedMarkerCamId(null)}
-                                  className="rounded border border-slate-300 bg-white px-2 py-0.5 text-xs text-slate-700"
-                                >
-                                  Close
-                                </button>
-                              </div>
-
-                              <div className="space-y-2">
-                                {(selectedMarker.visits || []).map((v) => (
-                                  <div
-                                    key={v.visit_id || v.order}
-                                    className="rounded-lg border border-slate-200 bg-white p-3 flex flex-wrap items-center justify-between gap-3 text-xs"
-                                  >
-                                    <div className="flex items-center gap-3">
-                                      <EvidenceThumbnail
-                                        sizeClass="h-12 w-12"
-                                        row={{
-                                          id: v.thumbnail_detection_id,
-                                          sighting_count: v.sighting_count,
-                                          has_evidence: Boolean(v.thumbnail_detection_id),
-                                        }}
-                                      />
-                                      <div className="space-y-0.5">
-                                        <div className="flex flex-wrap items-center gap-1.5">
-                                          <span className="font-mono font-bold text-slate-900">Sighting #{v.order}</span>
-                                          {v.is_first_sighting && (
-                                            <span className="rounded bg-sky-100 px-1.5 py-0.5 text-[10px] font-semibold text-sky-900">
-                                              First Sighting
-                                            </span>
-                                          )}
-                                          {v.is_last_confirmed_sighting && (
-                                            <span className="rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-900">
-                                              Last Confirmed
-                                            </span>
-                                          )}
-                                        </div>
-                                        <p className="text-slate-700">
-                                          {v.first_time_local} — {v.last_time_local}
-                                        </p>
-                                        <p className="text-[11px] text-slate-500">
-                                          Score: {Number(v.best_similarity_score || 0).toFixed(4)} (not a probability) •
-                                          Verified: {v.status_counts?.verified ?? 0} • Pending:{' '}
-                                          {v.status_counts?.pending ?? 0} • Rejected: {v.status_counts?.rejected ?? 0}
-                                        </p>
-                                      </div>
-                                    </div>
-
-                                    {v.thumbnail_detection_id && (
-                                      <button
-                                        type="button"
-                                        onClick={() => reviewModal.openDetailModal(v.thumbnail_detection_id)}
-                                        className="inline-flex items-center gap-1 rounded-lg border border-sky-300 bg-sky-50 px-3 py-1.5 text-xs font-semibold text-sky-900 hover:bg-sky-100"
-                                      >
-                                        <Eye className="h-3.5 w-3.5" />
-                                        Inspect / Review
-                                      </button>
-                                    )}
-                                  </div>
-                                ))}
-                              </div>
-                            </div>
-                          )}
-                        </>
-                      )}
-
-                      {/* Unplaced Cameras, Stale Placements & Time-Unknown Events */}
-                      <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-                        <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 space-y-2">
-                          <h4 className="text-xs font-semibold text-slate-900">
-                            Unplaced Cameras in Timeline ({mapData?.unplaced_cameras?.length || 0})
-                          </h4>
-                          {(mapData?.unplaced_cameras || []).length === 0 ? (
-                            <p className="text-[11px] text-slate-500">All observed cameras are placed on active floor plans.</p>
-                          ) : (
-                            <ul className="space-y-1.5 text-xs">
-                              {mapData.unplaced_cameras.map((u) => (
-                                <li key={u.camera?.camera_id} className="rounded bg-white border border-slate-200 p-2">
-                                  <span className="font-mono font-semibold">{u.camera?.camera_code}</span> —{' '}
-                                  {u.camera?.location_path} ({u.visits?.length || 0} visits; {u.reason})
-                                </li>
-                              ))}
-                            </ul>
-                          )}
-                        </div>
-
-                        <div className="rounded-xl border border-amber-200 bg-amber-50/50 p-3 space-y-2">
-                          <h4 className="text-xs font-semibold text-amber-950">
-                            Stale Placements ({mapData?.stale_placements?.length || 0}) &amp; Time Unknown ({mapData?.unplaced_events?.length || 0})
-                          </h4>
-                          {(mapData?.stale_placements || []).map((s) => (
-                            <div key={s.camera?.camera_id} className="rounded bg-white border border-amber-200 p-2 text-xs">
-                              <span className="font-mono font-semibold text-amber-900">{s.camera?.camera_code}</span> —{' '}
-                              Needs re-placement ({s.reason})
-                            </div>
-                          ))}
-                          {(mapData?.unplaced_events || []).map((ev) => (
-                            <div
-                              key={ev.id}
-                              className="rounded bg-white border border-slate-200 p-2 text-xs flex items-center justify-between gap-2"
-                            >
-                              <span>
-                                <strong className="font-mono">{ev.camera_code_snapshot}</strong> • Time unknown (
-                                {ev.timestamp_source})
-                              </span>
-                              <button
-                                type="button"
-                                onClick={() => reviewModal.openDetailModal(ev.id)}
-                                className="text-[11px] font-semibold text-sky-700 hover:underline"
-                              >
-                                Inspect
-                              </button>
-                            </div>
-                          ))}
-                          {(mapData?.stale_placements?.length || 0) === 0 &&
-                            (mapData?.unplaced_events?.length || 0) === 0 && (
-                              <p className="text-[11px] text-slate-500">No stale placements or time-unknown events.</p>
-                            )}
-                        </div>
-                      </div>
-                    </>
-                  )}
-                </div>
-              )}
             </div>
 
-            {/* Right Sidebar: Floor Plan Coverage Summary & Within-Camera Track Policy */}
+            {/* Right Sidebar: Within-Camera Track Policy */}
             <aside className="xl:col-span-4 space-y-4">
-              <div
-                data-testid="tracking-map-summary-card"
-                className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm space-y-2.5"
-              >
-                <div className="flex items-center gap-2">
-                  <Layers className="h-4 w-4 text-sky-600" />
-                  <h3 className="text-sm font-semibold text-slate-900">Spatial Floor &amp; Area Sighting Map</h3>
-                </div>
-                <p className="text-xs leading-relaxed text-slate-600">{SIGHTING_MAP_LEGEND}</p>
-                <div className="text-xs text-slate-700 space-y-0.5 border-t border-slate-100 pt-2">
-                  <p>
-                    Placed camera nodes: <strong className="font-mono">{totalMappedMarkers}</strong>
-                  </p>
-                  <p>
-                    Unplaced observed cameras:{' '}
-                    <strong className="font-mono">{mapData?.unplaced_cameras?.length || 0}</strong>
-                  </p>
-                  <p>
-                    Stale placements: <strong className="font-mono">{mapData?.stale_placements?.length || 0}</strong>
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setActiveTab('map')}
-                  className="w-full rounded-lg border border-sky-300 bg-sky-50 px-3 py-1.5 text-xs font-semibold text-sky-900 hover:bg-sky-100"
-                >
-                  Open Sighting Map
-                </button>
-              </div>
-
               <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm space-y-3">
                 <h3 className="text-sm font-semibold text-slate-900">Within-Camera Track Policy</h3>
                 <p className="text-xs leading-relaxed text-slate-600">
                   ByteTrack maintains continuity strictly within a single camera and processing session. Cross-camera
-                  associations use enrolled CNN face embeddings and require human review verification.
+                  associations use enrolled CNN face embeddings
+                  {reviewOff ? ' and represent machine matches from enrolled faces.' : ' and require human review verification.'}
                 </p>
               </div>
             </aside>

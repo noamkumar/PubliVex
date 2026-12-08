@@ -48,6 +48,7 @@ def test_potential_match_alerts_lifecycle_cooldown_reconcile_and_concurrency(app
     settings = app_ctx["settings"]
     admin_hdr = auth_header(client, "admin", "admin123")
     op_hdr = auth_header(client, "operator", "operator123")
+    assert client.patch("/api/settings/review-policy", headers=admin_hdr, json={"review_policy": "required"}).status_code == 200
 
     assert client.get("/api/alerts").status_code == 401
     assert client.get("/api/alerts/summary").status_code == 401
@@ -560,6 +561,7 @@ def test_event_writer_alert_savepoint_failure_keeps_detection_and_reconcile_reco
     engine = app_ctx["engine"]
     client: TestClient = app_ctx["client"]
     admin_hdr = auth_header(client, "admin", "admin123")
+    assert client.patch("/api/settings/review-policy", headers=admin_hdr, json={"review_policy": "required"}).status_code == 200
     _, _, cam = _setup_site_and_camera(client, admin_hdr, code="CAM-SAVEPT")
 
     with SessionLocal() as db:

@@ -166,6 +166,7 @@ def test_synthetic_multicam_real_buffalo_l_e2e_tracking_and_timeline(app_ctx, tm
         assert any(cov["camera_code"] == "CAM-M3" for cov in tl_pre["gaps"][1]["camera_coverage"])
 
         # Human verify CAM-M1 and CAM-M4 candidates
+        assert client.patch("/api/settings/review-policy", headers=admin_hdr, json={"review_policy": "required"}).status_code == 200
         for code in ("CAM-M1", "CAM-M4"):
             ev = next(d for d in dets_a if d["camera_code_snapshot"] == code)
             rev = client.post(

@@ -12,7 +12,7 @@ All Phase 9 views render exclusively from persisted SQLite records, real runtime
 - **Dashboard Constraints**:
   - Zero fake accuracy/detection-rate/`%` widgets or static demo series.
   - Reuses `CameraPlayer.jsx` for the 4-panel wall (`publivex_dashboard_wall_cams` persisted in `localStorage`); never auto-starts processing or camera streams.
-  - Displays calibration status pill linking to `/settings`, processing coverage ratios as decimals (with `low_coverage_warning` flags), latest candidates (`EvidenceThumbnail` + `DetectionDetailModal`), recent alerts, and a compact operational-status floor plan (zero route lines or sighting markers).
+  - Displays calibration status pill linking to `/settings`, processing coverage ratios as decimals (with `low_coverage_warning` flags), latest candidates (`EvidenceThumbnail` + `DetectionDetailModal`), and recent alerts.
 
 ---
 

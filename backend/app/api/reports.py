@@ -5,8 +5,8 @@ from collections.abc import AsyncIterator
 import threading
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, Query
-from fastapi.responses import Response, StreamingResponse
+from fastapi import APIRouter, Depends, Query, Request
+from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
 from app.auth.access import check_user_permission
@@ -15,6 +15,7 @@ from app.errors import AppError
 from app.models.user import User
 from app.services import analytics_service, report_service
 from app.services.runtime import MobileRuntime, get_mobile_runtime
+from app.services.video_service import ShutdownAwareStreamingResponse
 
 router = APIRouter(prefix="/api/reports", tags=["reports"])
 _EXPORT_CONCURRENCY_LOCK = threading.Lock()
@@ -151,6 +152,7 @@ async def get_first_last_report(
 @router.post("/export")
 async def export_report(
     payload: ReportExportRequest,
+    request: Request,
     current_user: User = Depends(get_current_user),
     runtime: MobileRuntime = Depends(get_mobile_runtime),
 ) -> Response:
@@ -183,8 +185,18 @@ async def export_report(
         )
 
     if payload.format == "csv":
+        shutting_down = getattr(request.app.state, "shutting_down", None)
+        shutting_down_flag = getattr(request.app.state, "shutting_down_flag", None)
+
+        def _is_stopping() -> bool:
+            return bool(
+                (shutting_down is not None and shutting_down.is_set())
+                or (shutting_down_flag is not None and shutting_down_flag.is_set())
+                or runtime.is_shutting_down()
+            )
+
         try:
-            stream_iter, resp_headers = await asyncio.to_thread(
+            stream_iter, resp_headers = await runtime.run_blocking(
                 report_service.stream_csv_export,
                 session_factory=runtime.session_factory,
                 settings=runtime.settings,
@@ -203,22 +215,24 @@ async def export_report(
         async def _threaded_locked_csv() -> AsyncIterator[bytes]:
             it = iter(stream_iter)
             try:
-                while True:
-                    chunk = await asyncio.to_thread(next, it, _STREAM_END)
-                    if chunk is _STREAM_END:
+                while not _is_stopping():
+                    chunk = await runtime.run_blocking(next, it, _STREAM_END)
+                    if chunk is _STREAM_END or _is_stopping():
                         break
                     yield chunk  # type: ignore[misc]
             finally:
                 close_fn = getattr(it, "close", None)
                 if callable(close_fn):
                     try:
-                        await asyncio.to_thread(close_fn)
+                        await runtime.run_blocking(close_fn)
                     except Exception:
                         pass
                 _EXPORT_CONCURRENCY_LOCK.release()
 
-        return StreamingResponse(
+        return ShutdownAwareStreamingResponse(
             _threaded_locked_csv(),
+            shutting_down=shutting_down,
+            shutting_down_flag=shutting_down_flag,
             media_type="text/csv; charset=utf-8",
             headers=resp_headers,
         )

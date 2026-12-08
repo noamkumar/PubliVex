@@ -10,6 +10,7 @@ import {
 import { DataStoragePanel } from '../components/DataStoragePanel'
 import { DataTable } from '../components/DataTable'
 import { ErrorState } from '../components/ErrorState'
+import { FaceOverlay } from '../components/FaceOverlay'
 import { FormField } from '../components/FormField'
 import { LoadingSpinner } from '../components/LoadingSpinner'
 import { StatusBadge } from '../components/StatusBadge'
@@ -110,6 +111,9 @@ export function SettingsPage() {
   const [activeTab, setActiveTab] = useState('overview')
   const [warmingEngine, setWarmingEngine] = useState(false)
   const [warmupError, setWarmupError] = useState('')
+  const [reextracting, setReextracting] = useState(false)
+  const [reextractResult, setReextractResult] = useState(null)
+  const [reextractError, setReextractError] = useState('')
 
   const [matchingDraft, setMatchingDraft] = useState(null)
   const [matchingTouched, setMatchingTouched] = useState({})
@@ -126,23 +130,36 @@ export function SettingsPage() {
   const isOperationalMode = deploymentMode === 'operational'
   const liveMatching = data?.matchingRes?.settings || {}
   const calibration = data?.matchingRes?.calibration || {}
+  const availableProfiles = data?.matchingRes?.available_profiles || {
+    strict: { label: 'Strict', match_threshold: 0.55, ambiguity_margin: 0.05, uncertain_margin: 0.05, probe_min_det_score: 0.6, probe_min_face_px: 50, det_size: 640 },
+    balanced: { label: 'Balanced', match_threshold: 0.45, ambiguity_margin: 0.04, uncertain_margin: 0.05, probe_min_det_score: 0.5, probe_min_face_px: 40, det_size: 640 },
+    cctv_relaxed: { label: 'CCTV Relaxed', match_threshold: 0.36, ambiguity_margin: 0.03, uncertain_margin: 0.06, probe_min_det_score: 0.38, probe_min_face_px: 26, det_size: 960 },
+  }
   const matchingForm = matchingDraft ?? {
-    match_threshold: liveMatching.match_threshold ?? 0.55,
+    match_profile: liveMatching.match_profile ?? (isOperationalMode ? 'strict' : 'cctv_relaxed'),
+    match_threshold: liveMatching.match_threshold ?? (isOperationalMode ? 0.55 : 0.36),
     ambiguity_margin: liveMatching.ambiguity_margin ?? 0.05,
     uncertain_margin: liveMatching.uncertain_margin ?? 0.05,
     probe_min_det_score: liveMatching.probe_min_det_score ?? 0.6,
     probe_min_face_px: liveMatching.probe_min_face_px ?? 50,
     dedup_window_seconds: liveMatching.dedup_window_seconds ?? 30,
-    review_policy: liveMatching.review_policy ?? (isOperationalMode ? 'required' : 'optional'),
+    review_policy: liveMatching.review_policy ?? (isOperationalMode ? 'required' : 'off'),
   }
 
   const liveOverlayData = data?.overlayRes || {}
   const overlayForm = overlayDraft ?? {
     show_names: liveOverlayData.show_names ?? !isOperationalMode,
-    show_score: liveOverlayData.show_score ?? true,
-    show_no_match_label: liveOverlayData.show_no_match_label ?? !isOperationalMode,
+    uncertain_shows_name: liveOverlayData.uncertain_shows_name ?? !isOperationalMode,
+    show_score: liveOverlayData.show_score ?? false,
+    show_no_match_label: liveOverlayData.show_no_match_label ?? false,
     show_landmarks: liveOverlayData.show_landmarks ?? false,
+    overlay_style: liveOverlayData.overlay_style || 'reference',
+    name_bar_size: liveOverlayData.name_bar_size || 'standard',
+    show_unregistered_boxes: liveOverlayData.show_unregistered_boxes ?? false,
+    show_case_type_tag: liveOverlayData.show_case_type_tag ?? false,
+    snapshot_draw_box: liveOverlayData.snapshot_draw_box ?? false,
   }
+  const effReviewPolicy = liveMatching.review_policy ?? (isOperationalMode ? 'required' : 'off')
 
   const users = data?.users || []
   const reviewStats = data?.reviewStats || null
@@ -166,6 +183,7 @@ export function SettingsPage() {
     setSavingMatching(true)
     try {
       const payload = {
+        match_profile: matchingForm.match_profile || undefined,
         match_threshold: Number(matchingForm.match_threshold),
         ambiguity_margin: Number(matchingForm.ambiguity_margin),
         uncertain_margin: Number(matchingForm.uncertain_margin),
@@ -204,9 +222,15 @@ export function SettingsPage() {
     try {
       await saveFn({
         show_names: Boolean(overlayForm.show_names),
+        uncertain_shows_name: isOperationalMode ? false : Boolean(overlayForm.uncertain_shows_name),
         show_score: Boolean(overlayForm.show_score),
         show_no_match_label: Boolean(overlayForm.show_no_match_label),
         show_landmarks: Boolean(overlayForm.show_landmarks),
+        overlay_style: overlayForm.overlay_style || 'reference',
+        name_bar_size: overlayForm.name_bar_size || 'standard',
+        show_unregistered_boxes: Boolean(overlayForm.show_unregistered_boxes),
+        show_case_type_tag: Boolean(overlayForm.show_case_type_tag),
+        snapshot_draw_box: Boolean(overlayForm.snapshot_draw_box),
       })
       addToast('Saved live overlay display preferences.', 'success')
       setOverlayDraft(null)
@@ -236,8 +260,36 @@ export function SettingsPage() {
     }
   }
 
+  const handleReextractEmbeddings = async () => {
+    if (reextracting) return
+    setReextracting(true)
+    setReextractError('')
+    setReextractResult(null)
+    try {
+      const res =
+        Object.keys(api).includes('reextractReferenceEmbeddings') &&
+        typeof api.reextractReferenceEmbeddings === 'function'
+          ? await api.reextractReferenceEmbeddings()
+          : null
+      setReextractResult(res)
+      addToast(
+        `Re-extracted ${res?.updated ?? 0} of ${res?.total ?? 0} reference photos cleanly.`,
+        Number(res?.failed || 0) > 0 ? 'warning' : 'success',
+      )
+      await reload()
+    } catch (err) {
+      const msg = err?.message || 'Failed to re-extract reference photo features.'
+      setReextractError(msg)
+      addToast(msg, 'error')
+    } finally {
+      setReextracting(false)
+    }
+  }
+
   const faceEngine = data?.health?.face_engine || null
   const isCudaActive = Boolean(faceEngine?.providers_in_use?.includes('CUDAExecutionProvider'))
+  const isDirectMlActive = Boolean(faceEngine?.providers_in_use?.includes('DmlExecutionProvider'))
+  const activeDeviceLabel = isCudaActive ? 'CUDA GPU' : isDirectMlActive ? 'DirectML GPU' : 'CPU'
 
   const userColumns = [
     {
@@ -269,6 +321,7 @@ export function SettingsPage() {
       <div role="tablist" aria-label="Settings sections" className="flex flex-wrap gap-2 border-b border-slate-200 pb-3">
         {[
           { id: 'overview', label: 'Matching, Engine & Storage' },
+          { id: 'live-display', label: 'Live display' },
           { id: 'users', label: 'Users & Permissions' },
           { id: 'authorization', label: 'Authorization Records' },
           { id: 'audit', label: 'Audit Log' },
@@ -295,6 +348,222 @@ export function SettingsPage() {
       {activeTab === 'authorization' && <AuthorizationRecordsPanel />}
       {activeTab === 'audit' && <AuditLogViewerPanel />}
       {activeTab === 'security' && <SecurityStatusPanel />}
+
+      {activeTab === 'live-display' && (
+        <div data-testid="settings-live-display-tab-panel" className="space-y-4">
+          <p className="text-xs text-slate-600">
+            Configure how live highlight boxes, name bars, borderline matches, and snapshots render across Dashboard panels and video replay.
+          </p>
+          <form
+            onSubmit={handleSaveOverlay}
+            data-testid="live-overlay-settings-form"
+            className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm space-y-4"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
+              <div>
+                <h2 className="text-sm font-semibold text-slate-900 flex items-center gap-2">
+                  <Eye className="h-4 w-4 text-sky-600" />
+                  Live display — Face Overlay Settings
+                </h2>
+                <p className="text-xs text-slate-500">
+                  Controls labels drawn over live video panels. Names are only transmitted to staff with biometric view permission.
+                </p>
+              </div>
+              {liveOverlayData.updated_by && (
+                <span className="text-[11px] text-slate-500">
+                  Updated by {liveOverlayData.updated_by}
+                  {liveOverlayData.updated_at ? ` (${formatDateTime(liveOverlayData.updated_at)})` : ''}
+                </span>
+              )}
+            </div>
+
+            {isOperationalMode && overlayForm.show_names && (
+              <div
+                role="alert"
+                data-testid="overlay-operational-pii-warning"
+                className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-950 flex items-start gap-2"
+              >
+                <AlertTriangle className="h-4 w-4 text-amber-700 shrink-0 mt-0.5" />
+                <span>
+                  <strong>Privacy Notice (Operational Mode):</strong> Showing names on live video displays personal identity
+                  matches directly on screen. Ensure only authorized staff can view the monitor.
+                </span>
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
+              <div className="lg:col-span-7 space-y-3 text-xs">
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <div className="rounded-lg border border-slate-200 p-3 space-y-1.5">
+                    <p className="font-semibold text-slate-800">Highlight box style</p>
+                    <label className="flex items-center gap-2 cursor-pointer">
+                      <input
+                        type="radio"
+                        name="overlay_style_tab"
+                        value="reference"
+                        checked={(overlayForm.overlay_style || 'reference') === 'reference'}
+                        onChange={() => setOverlayDraft({ ...overlayForm, overlay_style: 'reference' })}
+                      />
+                      <span>Red highlight bar (Reference default)</span>
+                    </label>
+                    <label className="flex items-center gap-2 cursor-pointer">
+                      <input
+                        type="radio"
+                        name="overlay_style_tab"
+                        value="green"
+                        checked={overlayForm.overlay_style === 'green'}
+                        onChange={() => setOverlayDraft({ ...overlayForm, overlay_style: 'green' })}
+                      />
+                      <span>Green highlight bar</span>
+                    </label>
+                  </div>
+                  <div className="rounded-lg border border-slate-200 p-3 space-y-1.5">
+                    <label className="block font-semibold text-slate-800" htmlFor="name-bar-size-tab">
+                      Name bar size
+                    </label>
+                    <select
+                      id="name-bar-size-tab"
+                      value={overlayForm.name_bar_size || 'standard'}
+                      onChange={(e) => setOverlayDraft({ ...overlayForm, name_bar_size: e.target.value })}
+                      className="w-full rounded border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
+                    >
+                      <option value="compact">Compact (12-14px)</option>
+                      <option value="standard">Standard (13-17px)</option>
+                      <option value="large">Large (15-20px)</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                  <label className="flex items-center gap-2 rounded-lg border border-slate-200 px-3 py-2 cursor-pointer hover:bg-slate-50">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(overlayForm.show_names)}
+                      onChange={(e) => setOverlayDraft({ ...overlayForm, show_names: e.target.checked })}
+                      className="rounded border-slate-300"
+                    />
+                    <span className="font-medium text-slate-800">Show enrolled names on boxes</span>
+                  </label>
+                  <label className="flex items-center gap-2 rounded-lg border border-slate-200 px-3 py-2 cursor-pointer hover:bg-slate-50">
+                    <input
+                      type="checkbox"
+                      disabled={isOperationalMode}
+                      checked={!isOperationalMode && Boolean(overlayForm.uncertain_shows_name)}
+                      onChange={(e) => setOverlayDraft({ ...overlayForm, uncertain_shows_name: e.target.checked })}
+                      className="rounded border-slate-300"
+                    />
+                    <span className="font-medium text-slate-800">Show Name? on borderline matches (Demo)</span>
+                  </label>
+                  <label className="flex items-center gap-2 rounded-lg border border-slate-200 px-3 py-2 cursor-pointer hover:bg-slate-50">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(overlayForm.show_unregistered_boxes)}
+                      onChange={(e) => setOverlayDraft({ ...overlayForm, show_unregistered_boxes: e.target.checked })}
+                      className="rounded border-slate-300"
+                    />
+                    <span className="font-medium text-slate-800">Show boxes for unregistered faces</span>
+                  </label>
+                  <label className="flex items-center gap-2 rounded-lg border border-slate-200 px-3 py-2 cursor-pointer hover:bg-slate-50">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(overlayForm.show_case_type_tag)}
+                      onChange={(e) => setOverlayDraft({ ...overlayForm, show_case_type_tag: e.target.checked })}
+                      className="rounded border-slate-300"
+                    />
+                    <span className="font-medium text-slate-800">Show neutral category tag</span>
+                  </label>
+                  <label className="flex items-center gap-2 rounded-lg border border-slate-200 px-3 py-2 cursor-pointer hover:bg-slate-50">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(overlayForm.show_score)}
+                      onChange={(e) => setOverlayDraft({ ...overlayForm, show_score: e.target.checked })}
+                      className="rounded border-slate-300"
+                    />
+                    <span className="font-medium text-slate-800">Show similarity score</span>
+                  </label>
+                  <label className="flex items-center gap-2 rounded-lg border border-slate-200 px-3 py-2 cursor-pointer hover:bg-slate-50">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(overlayForm.show_no_match_label)}
+                      onChange={(e) => setOverlayDraft({ ...overlayForm, show_no_match_label: e.target.checked })}
+                      className="rounded border-slate-300"
+                    />
+                    <span className="font-medium text-slate-800">Label &ldquo;No match&rdquo; faces</span>
+                  </label>
+                  <label className="flex items-center gap-2 rounded-lg border border-slate-200 px-3 py-2 cursor-pointer hover:bg-slate-50">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(overlayForm.show_landmarks)}
+                      onChange={(e) => setOverlayDraft({ ...overlayForm, show_landmarks: e.target.checked })}
+                      className="rounded border-slate-300"
+                    />
+                    <span className="font-medium text-slate-800">Show facial landmarks</span>
+                  </label>
+                  <label className="flex items-center gap-2 rounded-lg border border-slate-200 px-3 py-2 cursor-pointer hover:bg-slate-50">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(overlayForm.snapshot_draw_box)}
+                      onChange={(e) => setOverlayDraft({ ...overlayForm, snapshot_draw_box: e.target.checked })}
+                      className="rounded border-slate-300"
+                    />
+                    <span className="font-medium text-slate-800">Draw box on saved snapshots</span>
+                  </label>
+                </div>
+              </div>
+
+              <div className="lg:col-span-5 rounded-lg border border-slate-200 bg-slate-950 p-3 space-y-2">
+                <p className="text-[11px] font-semibold text-slate-200">Illustrative style preview (synthetic layout)</p>
+                <div
+                  data-testid="live-display-preview"
+                  className="relative mx-auto h-[200px] w-full max-w-[380px] overflow-hidden rounded bg-slate-900"
+                >
+                  <svg viewBox="0 0 380 200" className="h-full w-full" aria-hidden="true">
+                    <rect width="380" height="200" fill="#0f172a" />
+                    <circle cx="80" cy="72" r="24" fill="#334155" />
+                    <circle cx="195" cy="72" r="24" fill="#334155" />
+                    <circle cx="305" cy="72" r="22" fill="#334155" />
+                    <text x="190" y="188" textAnchor="middle" fill="#64748b" fontSize="10">
+                      Illustrative SVG layout — not a camera feed
+                    </text>
+                  </svg>
+                  <FaceOverlay
+                    containerSizeOverride={{ width: 380, height: 200 }}
+                    mediaWidth={380}
+                    mediaHeight={200}
+                    showNames={Boolean(overlayForm.show_names)}
+                    uncertainShowsName={!isOperationalMode && Boolean(overlayForm.uncertain_shows_name)}
+                    showScore={Boolean(overlayForm.show_score)}
+                    showNoMatchLabel={Boolean(overlayForm.show_no_match_label)}
+                    showLandmarks={Boolean(overlayForm.show_landmarks)}
+                    overlayStyle={overlayForm.overlay_style || 'reference'}
+                    nameBarSize={overlayForm.name_bar_size || 'standard'}
+                    showUnregisteredBoxes={Boolean(overlayForm.show_unregistered_boxes)}
+                    showCaseTypeTag={Boolean(overlayForm.show_case_type_tag)}
+                    isOperationalMode={isOperationalMode}
+                    showDisclaimer={false}
+                    faces={[
+                      { kind: 'candidate', label: 'Aarav Patel', case_type: 'missing_child', score: 0.81, bbox_norm: [0.09, 0.16, 0.33, 0.56] },
+                      { kind: 'uncertain', label: 'Priya Nair', uncertain: true, score: 0.54, bbox_norm: [0.39, 0.16, 0.63, 0.56] },
+                      { kind: 'no_match', bbox_norm: [0.69, 0.18, 0.90, 0.56] },
+                    ]}
+                  />
+                </div>
+              </div>
+            </div>
+
+            <div className="pt-2 border-t border-slate-100">
+              <button
+                type="submit"
+                disabled={savingOverlay}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-4 py-2 text-xs font-semibold text-white hover:bg-sky-700 disabled:opacity-50"
+              >
+                <Save className="h-3.5 w-3.5" />
+                {savingOverlay ? 'Saving...' : 'Save Live Overlay Settings'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
 
       {activeTab === 'overview' && (
         <div className="space-y-6">
@@ -357,6 +626,51 @@ export function SettingsPage() {
           {matchingSaveError && (
             <div role="alert" className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800">
               {matchingSaveError}
+            </div>
+          )}
+
+          <FormField
+            id="settings-match-profile"
+            label="Sensitivity Profile"
+            helpText="Presets populate thresholds and detector scale for clear vs blurry/distant CCTV footage."
+          >
+            <select
+              id="settings-match-profile"
+              data-testid="settings-match-profile"
+              value={matchingForm.match_profile || 'strict'}
+              onChange={(e) => {
+                const profKey = e.target.value
+                const spec = availableProfiles[profKey]
+                setMatchingDraft({
+                  ...matchingForm,
+                  match_profile: profKey,
+                  ...(spec
+                    ? {
+                        match_threshold: spec.match_threshold,
+                        ambiguity_margin: spec.ambiguity_margin,
+                        uncertain_margin: spec.uncertain_margin,
+                        probe_min_det_score: spec.probe_min_det_score,
+                        probe_min_face_px: spec.probe_min_face_px,
+                      }
+                    : {}),
+                })
+              }}
+              className="w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm focus:border-sky-500 focus:outline-none"
+            >
+              <option value="strict">Strict (thresh 0.55, det_size 640)</option>
+              <option value="balanced">Balanced (thresh 0.45, det_size 640)</option>
+              <option value="cctv_relaxed">CCTV Relaxed (thresh 0.36, det_size 960, lower false-reject on unclear clips)</option>
+            </select>
+          </FormField>
+
+          {matchingForm.match_profile && matchingForm.match_profile !== 'strict' && (
+            <div
+              role="status"
+              data-testid="profile-provisional-warning"
+              className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-950"
+            >
+              {data?.matchingRes?.profile_warning ||
+                'Provisional preset: looser thresholds increase recall on low-quality footage but also increase false candidates.'}
             </div>
           )}
 
@@ -503,7 +817,7 @@ export function SettingsPage() {
               helpText={
                 isOperationalMode
                   ? 'Locked to required in operational mode.'
-                  : 'Optional in demo mode lets live names appear without waiting for human review.'
+                  : 'Off hides review queues and shows machine matches directly in demo mode; optional allows quick feedback.'
               }
             >
               <select
@@ -514,6 +828,7 @@ export function SettingsPage() {
                 onChange={(e) => setMatchingDraft({ ...matchingForm, review_policy: e.target.value })}
                 className="w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm focus:border-sky-500 focus:outline-none disabled:bg-slate-100 disabled:text-slate-500"
               >
+                <option value="off">Off (Demo — machine matches only)</option>
                 <option value="optional">Optional (Demo quick feedback)</option>
                 <option value="required">Required (Human verification mandatory)</option>
               </select>
@@ -569,10 +884,47 @@ export function SettingsPage() {
             <div className="flex justify-between gap-2">
               <dt className="text-slate-500">Device / Providers</dt>
               <dd className="font-mono font-semibold text-slate-900 text-right">
-                {isCudaActive ? 'CUDA GPU' : 'CPU'} (
+                {activeDeviceLabel} (
                 {(faceEngine?.providers_in_use || []).join(', ') || 'CPUExecutionProvider'})
               </dd>
             </div>
+            <div className="flex justify-between gap-2">
+              <dt className="text-slate-500">Pipeline Profile</dt>
+              <dd className="font-mono text-slate-900 text-right">
+                {faceEngine?.detector_profile || 'balanced'} • det_size{' '}
+                {faceEngine?.analysis_det_size ?? 480} • {faceEngine?.workers ?? 2}w
+              </dd>
+            </div>
+            <div className="flex justify-between gap-2">
+              <dt className="text-slate-500">Speed Gates</dt>
+              <dd className="font-mono text-slate-800 text-right">
+                Motion gate: {faceEngine?.frame_gate_enabled === false ? 'Off' : 'On'} • Re-ID cache:{' '}
+                {faceEngine?.reid_cache_enabled === false ? 'Off' : 'On'}
+              </dd>
+            </div>
+            <div className="flex justify-between gap-2">
+              <dt className="text-slate-500">On-screen Clock OCR</dt>
+              <dd className="font-mono font-semibold text-slate-900 text-right">
+                {data?.health?.ocr_available || faceEngine?.ocr_available ? 'Available (RapidOCR)' : 'Unavailable'}
+              </dd>
+            </div>
+            {Array.isArray(faceEngine?.onnx_files) && faceEngine.onnx_files.length > 0 && (
+              <div className="pt-1 border-t border-slate-100">
+                <dt className="text-slate-500 mb-1">ONNX Files &amp; SHA-256</dt>
+                <dd className="space-y-1">
+                  {faceEngine.onnx_files.map((f) => (
+                    <div
+                      key={f.name}
+                      title={f.sha256}
+                      className="flex justify-between gap-2 font-mono text-[11px] text-slate-700"
+                    >
+                      <span className="truncate">{f.name}</span>
+                      <span className="shrink-0 text-slate-500">{String(f.sha256 || '').slice(0, 12)}…</span>
+                    </div>
+                  ))}
+                </dd>
+              </div>
+            )}
           </dl>
 
           {(warmupError || faceEngine?.last_error) && (
@@ -581,13 +933,40 @@ export function SettingsPage() {
             </div>
           )}
 
+          {reextractError && (
+            <div role="alert" className="rounded-lg border border-red-200 bg-red-50 p-2.5 text-xs text-red-800">
+              {reextractError}
+            </div>
+          )}
+
+          {reextractResult && (
+            <div
+              data-testid="reextract-embeddings-summary"
+              className="rounded-lg border border-emerald-200 bg-emerald-50 p-2.5 text-xs text-emerald-950"
+            >
+              Re-extracted {reextractResult.updated} of {reextractResult.total} active photos
+              {Number(reextractResult.skipped || 0) > 0 ? ` (${reextractResult.skipped} skipped)` : ''}
+              {Number(reextractResult.failed || 0) > 0 ? ` (${reextractResult.failed} failed — prior vectors kept)` : ''}.
+            </div>
+          )}
+
           <button
             type="button"
             onClick={handleWarmupEngine}
-            disabled={warmingEngine}
+            disabled={warmingEngine || reextracting}
             className="w-full rounded-lg bg-sky-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-sky-700 disabled:opacity-50"
           >
             {warmingEngine ? 'Loading model in worker...' : 'Load model now'}
+          </button>
+
+          <button
+            type="button"
+            data-testid="reextract-embeddings-btn"
+            onClick={handleReextractEmbeddings}
+            disabled={reextracting || warmingEngine}
+            className="w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50 disabled:opacity-50"
+          >
+            {reextracting ? 'Re-extracting reference features...' : 'Re-extract features for all reference photos'}
           </button>
 
           <p className="rounded-lg border border-amber-200 bg-amber-50 p-2.5 text-[11px] text-amber-950 leading-relaxed">
@@ -608,7 +987,7 @@ export function SettingsPage() {
           <div>
             <h2 className="text-sm font-semibold text-slate-900 flex items-center gap-2">
               <Eye className="h-4 w-4 text-sky-600" />
-              Live Video Face Overlay Settings
+              Live display — Face Overlay Settings
             </h2>
             <p className="text-xs text-slate-500">
               Controls labels drawn over live video panels. Names are only transmitted to staff with biometric view permission.
@@ -636,43 +1015,164 @@ export function SettingsPage() {
           </div>
         )}
 
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4 text-xs">
-          <label className="flex items-center gap-2 rounded-lg border border-slate-200 px-3 py-2 cursor-pointer hover:bg-slate-50">
-            <input
-              type="checkbox"
-              checked={Boolean(overlayForm.show_names)}
-              onChange={(e) => setOverlayDraft({ ...overlayForm, show_names: e.target.checked })}
-              className="rounded border-slate-300"
-            />
-            <span className="font-medium text-slate-800">Show enrolled names on boxes</span>
-          </label>
-          <label className="flex items-center gap-2 rounded-lg border border-slate-200 px-3 py-2 cursor-pointer hover:bg-slate-50">
-            <input
-              type="checkbox"
-              checked={Boolean(overlayForm.show_score)}
-              onChange={(e) => setOverlayDraft({ ...overlayForm, show_score: e.target.checked })}
-              className="rounded border-slate-300"
-            />
-            <span className="font-medium text-slate-800">Show similarity score</span>
-          </label>
-          <label className="flex items-center gap-2 rounded-lg border border-slate-200 px-3 py-2 cursor-pointer hover:bg-slate-50">
-            <input
-              type="checkbox"
-              checked={Boolean(overlayForm.show_no_match_label)}
-              onChange={(e) => setOverlayDraft({ ...overlayForm, show_no_match_label: e.target.checked })}
-              className="rounded border-slate-300"
-            />
-            <span className="font-medium text-slate-800">Label &ldquo;No match&rdquo; faces</span>
-          </label>
-          <label className="flex items-center gap-2 rounded-lg border border-slate-200 px-3 py-2 cursor-pointer hover:bg-slate-50">
-            <input
-              type="checkbox"
-              checked={Boolean(overlayForm.show_landmarks)}
-              onChange={(e) => setOverlayDraft({ ...overlayForm, show_landmarks: e.target.checked })}
-              className="rounded border-slate-300"
-            />
-            <span className="font-medium text-slate-800">Show facial landmarks</span>
-          </label>
+        <div className="grid grid-cols-1 gap-4 lg:grid-cols-12 text-xs">
+          <div className="lg:col-span-7 space-y-3">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div className="rounded-lg border border-slate-200 p-3 space-y-1.5">
+                <p className="font-semibold text-slate-800">Highlight box style</p>
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="radio"
+                    name="overlay_style"
+                    value="reference"
+                    checked={(overlayForm.overlay_style || 'reference') === 'reference'}
+                    onChange={() => setOverlayDraft({ ...overlayForm, overlay_style: 'reference' })}
+                  />
+                  <span>Red highlight bar (Reference default)</span>
+                </label>
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="radio"
+                    name="overlay_style"
+                    value="green"
+                    checked={overlayForm.overlay_style === 'green'}
+                    onChange={() => setOverlayDraft({ ...overlayForm, overlay_style: 'green' })}
+                  />
+                  <span>Green highlight bar</span>
+                </label>
+              </div>
+              <div className="rounded-lg border border-slate-200 p-3 space-y-1.5">
+                <label className="block font-semibold text-slate-800" htmlFor="name-bar-size-overview">
+                  Name bar size
+                </label>
+                <select
+                  id="name-bar-size-overview"
+                  value={overlayForm.name_bar_size || 'standard'}
+                  onChange={(e) => setOverlayDraft({ ...overlayForm, name_bar_size: e.target.value })}
+                  className="w-full rounded border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
+                >
+                  <option value="compact">Compact (12-14px)</option>
+                  <option value="standard">Standard (13-17px)</option>
+                  <option value="large">Large (15-20px)</option>
+                </select>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
+              <label className="flex items-center gap-2 rounded-lg border border-slate-200 px-3 py-2 cursor-pointer hover:bg-slate-50">
+                <input
+                  type="checkbox"
+                  checked={Boolean(overlayForm.show_names)}
+                  onChange={(e) => setOverlayDraft({ ...overlayForm, show_names: e.target.checked })}
+                  className="rounded border-slate-300"
+                />
+                <span className="font-medium text-slate-800">Show enrolled names on boxes</span>
+              </label>
+              <label className="flex items-center gap-2 rounded-lg border border-slate-200 px-3 py-2 cursor-pointer hover:bg-slate-50">
+                <input
+                  type="checkbox"
+                  disabled={isOperationalMode}
+                  checked={!isOperationalMode && Boolean(overlayForm.uncertain_shows_name)}
+                  onChange={(e) => setOverlayDraft({ ...overlayForm, uncertain_shows_name: e.target.checked })}
+                  className="rounded border-slate-300"
+                />
+                <span className="font-medium text-slate-800">Show Name? on borderline matches (Demo)</span>
+              </label>
+              <label className="flex items-center gap-2 rounded-lg border border-slate-200 px-3 py-2 cursor-pointer hover:bg-slate-50">
+                <input
+                  type="checkbox"
+                  checked={Boolean(overlayForm.show_unregistered_boxes)}
+                  onChange={(e) => setOverlayDraft({ ...overlayForm, show_unregistered_boxes: e.target.checked })}
+                  className="rounded border-slate-300"
+                />
+                <span className="font-medium text-slate-800">Show boxes for unregistered faces</span>
+              </label>
+              <label className="flex items-center gap-2 rounded-lg border border-slate-200 px-3 py-2 cursor-pointer hover:bg-slate-50">
+                <input
+                  type="checkbox"
+                  checked={Boolean(overlayForm.show_case_type_tag)}
+                  onChange={(e) => setOverlayDraft({ ...overlayForm, show_case_type_tag: e.target.checked })}
+                  className="rounded border-slate-300"
+                />
+                <span className="font-medium text-slate-800">Show neutral category tag</span>
+              </label>
+              <label className="flex items-center gap-2 rounded-lg border border-slate-200 px-3 py-2 cursor-pointer hover:bg-slate-50">
+                <input
+                  type="checkbox"
+                  checked={Boolean(overlayForm.show_score)}
+                  onChange={(e) => setOverlayDraft({ ...overlayForm, show_score: e.target.checked })}
+                  className="rounded border-slate-300"
+                />
+                <span className="font-medium text-slate-800">Show similarity score</span>
+              </label>
+              <label className="flex items-center gap-2 rounded-lg border border-slate-200 px-3 py-2 cursor-pointer hover:bg-slate-50">
+                <input
+                  type="checkbox"
+                  checked={Boolean(overlayForm.show_no_match_label)}
+                  onChange={(e) => setOverlayDraft({ ...overlayForm, show_no_match_label: e.target.checked })}
+                  className="rounded border-slate-300"
+                />
+                <span className="font-medium text-slate-800">Label &ldquo;No match&rdquo; faces</span>
+              </label>
+              <label className="flex items-center gap-2 rounded-lg border border-slate-200 px-3 py-2 cursor-pointer hover:bg-slate-50">
+                <input
+                  type="checkbox"
+                  checked={Boolean(overlayForm.show_landmarks)}
+                  onChange={(e) => setOverlayDraft({ ...overlayForm, show_landmarks: e.target.checked })}
+                  className="rounded border-slate-300"
+                />
+                <span className="font-medium text-slate-800">Show facial landmarks</span>
+              </label>
+              <label className="flex items-center gap-2 rounded-lg border border-slate-200 px-3 py-2 cursor-pointer hover:bg-slate-50">
+                <input
+                  type="checkbox"
+                  checked={Boolean(overlayForm.snapshot_draw_box)}
+                  onChange={(e) => setOverlayDraft({ ...overlayForm, snapshot_draw_box: e.target.checked })}
+                  className="rounded border-slate-300"
+                />
+                <span className="font-medium text-slate-800">Draw box on saved snapshots</span>
+              </label>
+            </div>
+          </div>
+
+          <div className="lg:col-span-5 rounded-lg border border-slate-200 bg-slate-950 p-3 space-y-2">
+            <p className="text-[11px] font-semibold text-slate-200">Illustrative style preview (synthetic layout)</p>
+            <div
+              data-testid="live-display-preview"
+              className="relative mx-auto h-[180px] w-full max-w-[360px] overflow-hidden rounded bg-slate-900"
+            >
+              <svg viewBox="0 0 360 180" className="h-full w-full" aria-hidden="true">
+                <rect width="360" height="180" fill="#0f172a" />
+                <circle cx="76" cy="64" r="22" fill="#334155" />
+                <circle cx="185" cy="64" r="22" fill="#334155" />
+                <circle cx="290" cy="64" r="20" fill="#334155" />
+                <text x="180" y="168" textAnchor="middle" fill="#64748b" fontSize="10">
+                  Illustrative SVG layout — not a camera feed
+                </text>
+              </svg>
+              <FaceOverlay
+                containerSizeOverride={{ width: 360, height: 180 }}
+                mediaWidth={360}
+                mediaHeight={180}
+                showNames={Boolean(overlayForm.show_names)}
+                uncertainShowsName={!isOperationalMode && Boolean(overlayForm.uncertain_shows_name)}
+                showScore={Boolean(overlayForm.show_score)}
+                showNoMatchLabel={Boolean(overlayForm.show_no_match_label)}
+                showLandmarks={Boolean(overlayForm.show_landmarks)}
+                overlayStyle={overlayForm.overlay_style || 'reference'}
+                nameBarSize={overlayForm.name_bar_size || 'standard'}
+                showUnregisteredBoxes={Boolean(overlayForm.show_unregistered_boxes)}
+                showCaseTypeTag={Boolean(overlayForm.show_case_type_tag)}
+                isOperationalMode={isOperationalMode}
+                showDisclaimer={false}
+                faces={[
+                  { kind: 'candidate', label: 'Aarav Patel', case_type: 'missing_child', score: 0.81, bbox_norm: [0.09, 0.14, 0.33, 0.56] },
+                  { kind: 'uncertain', label: 'Priya Nair', uncertain: true, score: 0.54, bbox_norm: [0.39, 0.14, 0.63, 0.56] },
+                  { kind: 'no_match', bbox_norm: [0.69, 0.16, 0.90, 0.56] },
+                ]}
+              />
+            </div>
+          </div>
         </div>
 
         <div className="pt-2 border-t border-slate-100">
@@ -688,53 +1188,55 @@ export function SettingsPage() {
       </form>
 
       {/* Reviewed Outcomes by Score Band */}
-      <section
-        data-testid="review-stats-section"
-        className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm space-y-3"
-      >
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <h2 className="text-sm font-semibold text-slate-900 flex items-center gap-2">
-              <BarChart3 className="h-4 w-4 text-sky-600" />
-              Reviewed Outcomes by Score Band
-            </h2>
-            <p className="text-xs text-slate-500">
-              Small numbers are not statistically meaningful; use alongside offline evaluation curves rather than as a
-              probability.
-            </p>
+      {effReviewPolicy !== 'off' && (
+        <section
+          data-testid="review-stats-section"
+          className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm space-y-3"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-semibold text-slate-900 flex items-center gap-2">
+                <BarChart3 className="h-4 w-4 text-sky-600" />
+                Reviewed Outcomes by Score Band
+              </h2>
+              <p className="text-xs text-slate-500">
+                Small numbers are not statistically meaningful; use alongside offline evaluation curves rather than as a
+                probability.
+              </p>
+            </div>
+            <span className="text-xs font-mono text-slate-600">
+              Total reviewed: {reviewStats?.total_reviewed ?? 0}
+            </span>
           </div>
-          <span className="text-xs font-mono text-slate-600">
-            Total reviewed: {reviewStats?.total_reviewed ?? 0}
-          </span>
-        </div>
 
-        {reviewStats?.bands?.length > 0 ? (
-          <div className="overflow-x-auto">
-            <table className="min-w-full divide-y divide-slate-200 text-xs">
-              <thead className="bg-slate-50 text-left text-slate-600">
-                <tr>
-                  <th className="px-3 py-2 font-semibold">Score Band</th>
-                  <th className="px-3 py-2 font-semibold">Pending</th>
-                  <th className="px-3 py-2 font-semibold">Verified</th>
-                  <th className="px-3 py-2 font-semibold">Rejected</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100">
-                {reviewStats.bands.map((b) => (
-                  <tr key={b.label}>
-                    <td className="px-3 py-1.5 font-mono font-semibold text-slate-900">{b.label}</td>
-                    <td className="px-3 py-1.5 font-mono text-amber-800">{b.pending}</td>
-                    <td className="px-3 py-1.5 font-mono text-emerald-700">{b.verified}</td>
-                    <td className="px-3 py-1.5 font-mono text-red-700">{b.rejected}</td>
+          {reviewStats?.bands?.length > 0 ? (
+            <div className="overflow-x-auto">
+              <table className="min-w-full divide-y divide-slate-200 text-xs">
+                <thead className="bg-slate-50 text-left text-slate-600">
+                  <tr>
+                    <th className="px-3 py-2 font-semibold">Score Band</th>
+                    <th className="px-3 py-2 font-semibold">Pending</th>
+                    <th className="px-3 py-2 font-semibold">Verified</th>
+                    <th className="px-3 py-2 font-semibold">Rejected</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        ) : (
-          <p className="text-xs text-slate-500">No detection events recorded yet.</p>
-        )}
-      </section>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {reviewStats.bands.map((b) => (
+                    <tr key={b.label}>
+                      <td className="px-3 py-1.5 font-mono font-semibold text-slate-900">{b.label}</td>
+                      <td className="px-3 py-1.5 font-mono text-amber-800">{b.pending}</td>
+                      <td className="px-3 py-1.5 font-mono text-emerald-700">{b.verified}</td>
+                      <td className="px-3 py-1.5 font-mono text-red-700">{b.rejected}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          ) : (
+            <p className="text-xs text-slate-500">No detection events recorded yet.</p>
+          )}
+        </section>
+      )}
 
       <DataStoragePanel
         retentionOverview={data?.retentionOverview}

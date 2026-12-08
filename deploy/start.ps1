@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Start the PubliVex single-worker server (with optional crash supervisor loop).
+    Start the PubliVex single-worker server via python -m app.serve (never uvicorn --reload).
 #>
 [CmdletBinding(SupportsShouldProcess = $true)]
 param(

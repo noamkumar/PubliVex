@@ -12,7 +12,13 @@ vi.mock('../services/api', async (importOriginal) => {
     saveCamera: vi.fn(),
     setCameraEnabled: vi.fn(),
     testCamera: vi.fn(),
-    uploadCameraSource: vi.fn(),
+    getCameraDeletePreview: vi.fn(),
+    deleteCamera: vi.fn(),
+    eraseCamera: vi.fn(),
+    getDashboardSummary: vi.fn(),
+    getDashboardSeries: vi.fn(),
+    getDashboardLatestDetections: vi.fn(),
+    getSystemHealth: vi.fn(),
   }
 })
 
@@ -154,8 +160,23 @@ const MOCK_CAMERAS = [
 describe('Phase 2 Camera Management & Monitoring Integration', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    localStorage.clear()
     api.getFacilities.mockResolvedValue(MOCK_FACILITIES)
     api.getCameras.mockResolvedValue(MOCK_CAMERAS)
+    api.getDashboardSummary.mockResolvedValue({
+      timezone: 'UTC',
+      generated_at_local: '2026-11-29 05:10',
+      calibration: { calibrated: false },
+      kpis: {},
+      live_candidate_feed: [],
+      recent_alerts: [],
+      processing_rows: [],
+      camera_strip: [],
+      compact_floor_plans: [],
+    })
+    api.getDashboardSeries.mockResolvedValue({ timezone: 'UTC', buckets: [], by_camera: [], totals: {} })
+    api.getDashboardLatestDetections.mockResolvedValue({ items: [], total: 0 })
+    api.getSystemHealth.mockResolvedValue({ status: 'ok', webrtc_available: true })
   })
 
   it('validates required/conditional fields, cascading locations, edit password masking, server duplicate ID, and ACTIVE_SOURCE_LIMIT', async () => {
@@ -180,19 +201,22 @@ describe('Phase 2 Camera Management & Monitoring Integration', () => {
     fireEvent.change(screen.getByLabelText(/Facility/i, { selector: '#cam-facility' }), { target: { value: '2' } })
     expect(screen.getByText('Selected location: Mall B / Ground Floor / Food Court')).toBeInTheDocument()
 
-    // Conditional fields per type/mode
+    // Simpler U3 form: no Video source / source_mode or Recorded video upload controls
+    expect(screen.queryByLabelText(/Video source/i)).not.toBeInTheDocument()
+    expect(screen.queryByLabelText(/Recorded video upload/i)).not.toBeInTheDocument()
+
+    // Conditional fields per camera type (Stream URL is optional for CCTV)
     expect(screen.getByLabelText(/Stream URL/i)).toBeInTheDocument()
     fireEvent.change(screen.getByLabelText(/Camera type/i), { target: { value: 'MOBILE' } })
     expect(screen.getByText('The operator grants camera permission on the phone (Phase 3)')).toBeInTheDocument()
-    fireEvent.change(screen.getByLabelText(/Video source/i), { target: { value: 'RECORDED' } })
-    expect(screen.getByLabelText(/Recorded video upload/i)).toBeInTheDocument()
 
-    // Switch back to CCTV + LIVE
+    // Switch back to CCTV: blank Stream URL shows "No live stream (offline videos only)"
     fireEvent.change(screen.getByLabelText(/Camera type/i), { target: { value: 'CCTV' } })
-    fireEvent.change(screen.getByLabelText(/Video source/i), { target: { value: 'LIVE' } })
+    expect(screen.getByText('No live stream (offline videos only)')).toBeInTheDocument()
 
     fireEvent.change(nameInput, { target: { value: 'Food Court Live' } })
     fireEvent.change(screen.getByLabelText(/Camera ID/i), { target: { value: 'CAM-001' } })
+    expect(saveBtn).toBeEnabled()
     fireEvent.change(screen.getByLabelText(/Stream URL/i), { target: { value: 'rtsp://192.168.1.90:554/live' } })
     expect(saveBtn).toBeEnabled()
 
@@ -270,15 +294,15 @@ describe('Phase 2 Camera Management & Monitoring Integration', () => {
     expect(screen.getByRole('heading', { name: 'Access denied' })).toBeInTheDocument()
   })
 
-  it('Monitoring camera selector lists only enabled real cameras, supports local MP4 fallback, and shows Phase 5 frame preview note', async () => {
+  it('Dashboard live panels list only enabled real cameras, support /monitoring redirect, and omit sample-file mode', async () => {
     renderWithApp('/monitoring', OPERATOR_USER)
 
     await waitFor(() => {
-      expect(screen.getByText('Four-Panel Monitoring Grid')).toBeInTheDocument()
+      expect(screen.getByText('Live Monitoring Panels')).toBeInTheDocument()
     })
 
-    expect(screen.getAllByText('SAMPLE VIDEO - NOT A LIVE CCTV FEED')).toHaveLength(4)
-    expect(screen.getAllByText(/face-analysis overlays/i).length).toBeGreaterThan(0)
+    expect(screen.queryByText('SAMPLE VIDEO - NOT A LIVE CCTV FEED')).not.toBeInTheDocument()
+    expect(screen.getByTestId('panel-idle-badge-1')).toHaveTextContent('IDLE')
     expect(screen.getAllByText(/Registry status \(from last connectivity test\):/i).length).toBeGreaterThan(0)
 
     const select1 = screen.getByLabelText('Registered Camera:', { selector: '#panel-select-1' })

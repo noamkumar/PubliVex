@@ -9,6 +9,7 @@ import logging
 import os
 from pathlib import Path
 import shutil
+import sqlite3
 import struct
 import tarfile
 import tempfile
@@ -470,22 +471,60 @@ def restore_backup(
 
         _canary_verify_key_compatibility(snap_db, payload_dir, cfg)
 
-        # Stage storage root next to target for clean swap
+        # Stage storage root next to target for clean swap (ignore legacy removed floor-plan assets)
         target_storage.parent.mkdir(parents=True, exist_ok=True)
         staged_storage = target_storage.parent / f".restore_store_{uuid.uuid4().hex}"
         staged_store = _make_store_for_root(staged_storage)
         staged_store.ensure_dirs()
+        valid_kinds_set = set(VALID_MEDIA_KINDS)
+        restored_file_count = 0
+        skipped_legacy_files = 0
         for f_entry in details["files_manifest"].get("files", []):
-            kind = f_entry["kind"]
+            kind = str(f_entry.get("kind") or "")
+            if kind == "floor_plan" or kind not in valid_kinds_set:
+                skipped_legacy_files += 1
+                continue
             key = f_entry["storage_key"]
             src_f = payload_dir / f_entry["arcname"]
             dst_f = staged_store.dir_for(kind) / key
             shutil.copy2(src_f, dst_f)
+            restored_file_count += 1
 
-        # Stage database file and remove any stale WAL/SHM sidecars on target
+        # Stage database file, ignore legacy floor-plan tables if restoring an older backup, and remove WAL/SHM sidecars
         target_db_path.parent.mkdir(parents=True, exist_ok=True)
         staged_db = target_db_path.parent / f".restore_db_{uuid.uuid4().hex}.db"
         shutil.copy2(snap_db, staged_db)
+
+        ignored_tables: list[str] = []
+        warnings_list: list[str] = []
+        con = sqlite3.connect(str(staged_db))
+        try:
+            present = {
+                str(r[0])
+                for r in con.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('floor_plans', 'camera_placements')"
+                ).fetchall()
+            }
+            if present:
+                con.execute("PRAGMA foreign_keys = OFF")
+                if "camera_placements" in present:
+                    con.execute("DROP TABLE IF EXISTS camera_placements")
+                if "floor_plans" in present:
+                    con.execute("DROP TABLE IF EXISTS floor_plans")
+                con.execute("DELETE FROM media_objects WHERE media_type = 'floor_plan'")
+                con.commit()
+                ignored_tables = sorted(present)
+        finally:
+            con.close()
+
+        if ignored_tables or skipped_legacy_files > 0:
+            msg = (
+                f"Ignored legacy floor-plan data from older backup "
+                f"(tables={ignored_tables}, skipped_files={skipped_legacy_files})."
+            )
+            warnings_list.append(msg)
+            logger.info(msg)
+
         _fsync_write(staged_db)
 
         db_backend.remove_wal_sidecars(target_db_path)
@@ -513,7 +552,11 @@ def restore_backup(
         cfg,
         action="backup_restored",
         entity_id=str(manifest["backup_id"]),
-        details={"files_restored": len(details["files_manifest"].get("files", []))},
+        details={
+            "files_restored": restored_file_count,
+            "ignored_tables": ignored_tables,
+            "skipped_legacy_files": skipped_legacy_files,
+        },
     )
 
     return {
@@ -521,7 +564,11 @@ def restore_backup(
         "backup_id": manifest["backup_id"],
         "target_database_path": str(target_db_path),
         "target_storage_root": str(target_storage),
-        "files_restored": len(details["files_manifest"].get("files", [])),
+        "files_restored": restored_file_count,
+        "ignored_tables": ignored_tables,
+        "ignored_legacy_files": skipped_legacy_files,
+        "warnings": warnings_list,
+        "message": warnings_list[0] if warnings_list else None,
     }
 
 

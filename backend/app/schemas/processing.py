@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field, field_validator
 class ProcessingSummaryOut(BaseModel):
     state: str = "idle"
     session_id: str | None = None
+    session_mode: str | None = None
     worker_pid: int | None = None
     sample_fps: float | None = None
     max_frame_side: int | None = None
@@ -26,6 +27,7 @@ class ProcessingSummaryOut(BaseModel):
     width: int | None = None
     height: int | None = None
     error_message: str | None = None
+    analysis: dict[str, Any] | None = None
 
 
 class CameraProcessingSettingsUpdate(BaseModel):
@@ -40,6 +42,15 @@ class ProcessingStartRequest(BaseModel):
     recording_started_at: str | None = Field(default=None, max_length=64)
     recording_time_unknown: bool = False
     analysis_enabled: bool | None = None
+    session_mode: Literal["batch", "live_paced"] | None = None
+    match_profile: Literal["strict", "balanced", "cctv_relaxed"] | None = None
+    upload_media_id: int | None = None
+    ocr_enabled: bool = False
+    ocr_roi_json: dict[str, Any] | None = None
+    ocr_date_format: Literal["auto", "MDY", "DMY", "YMD"] = "auto"
+    ocr_timezone: str | None = Field(default=None, max_length=64)
+    ocr_verdict: str | None = Field(default=None, max_length=40)
+    ocr_fit_json: dict[str, Any] | None = None
 
     @field_validator("recording_started_at")
     @classmethod
@@ -80,12 +91,20 @@ class ProcessingSessionOut(BaseModel):
     camera_name: str | None = None
     source_type: str
     source_mode: str
+    session_mode: str = "batch"
     status: str
     sample_fps: float
     max_frame_side: int
     playback_speed: float | None = None
     recording_started_at: str | None = None
     recording_time_unknown: bool = False
+    upload_media_id: int | None = None
+    match_profile: str | None = None
+    ocr_enabled: bool = False
+    ocr_verdict: str | None = None
+    ocr_roi_json: dict[str, Any] | None = None
+    ocr_date_format: str | None = None
+    ocr_timezone: str | None = None
     frames_decoded: int = 0
     frames_sampled: int = 0
     frames_dropped: int = 0

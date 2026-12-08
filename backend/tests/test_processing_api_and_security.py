@@ -390,7 +390,7 @@ def test_concurrency_limit_of_four_and_stop_disable_revocation_and_reconcile(
             json={"playback_speed": 1.0, "recording_time_unknown": True},
         )
         assert over.status_code == 409
-        assert over.json()["error"]["code"] == "PROCESSING_LIMIT_REACHED"
+        assert over.json()["error"]["code"] == "BATCH_LIMIT_REACHED"
 
         # Revoke operator from camera 3 -> stops camera 3 processing cleanly!
         c5.put(f"/api/cameras/{cam_ids[3]}/operators", headers=ah, json={"user_ids": []})

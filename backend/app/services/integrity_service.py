@@ -3,10 +3,11 @@ from __future__ import annotations
 from datetime import timedelta
 import hashlib
 import logging
+import math
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import func, select, update
+from sqlalchemy import func, select, text as _sa_text, update
 from sqlalchemy.orm import Session
 
 from app.config import Settings
@@ -15,19 +16,156 @@ from app.database.base import ensure_utc, to_utc_iso, utc_now
 from app.models.biometric import FaceEmbedding
 from app.models.camera import Camera, MediaObject
 from app.models.detection import Detection, SystemSetting
-from app.models.facility import Location
-from app.models.floor_plan import CameraPlacement, FloorPlan
 from app.models.processing import ProcessingSession
 from app.models.retention import Alert
 from app.models.user import User
 from app.services.audit_service import record_audit_log
 from app.services.biometric_crypto import decrypt_biometric_bytes
-from app.services.facility_service import is_location_same_or_descendant
 from app.storage import InvalidStorageKeyError, MediaStore, VALID_MEDIA_KINDS, build_media_store, normalize_media_kind
 
 logger = logging.getLogger(__name__)
 
 INTEGRITY_SETTINGS_KEY = "last_integrity_run"
+
+
+def _inspect_detection_samples_integrity(
+    db: Session,
+    *,
+    store: MediaStore,
+) -> dict[str, Any]:
+    """Read-only consistency checks for detection_samples (counts + sample IDs only, zero PII)."""
+    max_examples = 20
+    allowed_kinds = {"candidate", "uncertain", "no_match", "low_quality"}
+
+    det_map: dict[int, tuple[int | None, int | None]] = {}
+    for row in db.execute(_sa_text("SELECT id, person_id, camera_id FROM detections")).all():
+        det_map[int(row[0])] = (
+            int(row[1]) if row[1] is not None else None,
+            int(row[2]) if row[2] is not None else None,
+        )
+
+    sess_map: dict[str, int | None] = {}
+    for row in db.execute(_sa_text("SELECT id, upload_media_id FROM processing_sessions")).all():
+        sess_map[str(row[0])] = int(row[1]) if row[1] is not None else None
+
+    media_map: dict[int, tuple[str, str, bool, str]] = {}
+    for row in db.execute(
+        _sa_text("SELECT id, media_type, delete_state, is_active, storage_key FROM media_objects")
+    ).all():
+        media_map[int(row[0])] = (
+            str(row[1] or ""),
+            str(row[2] or ""),
+            bool(row[3]),
+            str(row[4] or ""),
+        )
+
+    fault_ids: dict[str, list[int]] = {
+        "missing_detection": [],
+        "detection_mismatch": [],
+        "missing_processing_session": [],
+        "invalid_kind": [],
+        "invalid_bbox": [],
+        "negative_video_time": [],
+        "missing_or_purged_source_video": [],
+    }
+    fault_counts: dict[str, int] = {k: 0 for k in fault_ids}
+    total_samples = 0
+    faulty_sample_ids: set[int] = set()
+
+    def _flag(key: str, s_id: int) -> None:
+        fault_counts[key] += 1
+        faulty_sample_ids.add(s_id)
+        if len(fault_ids[key]) < max_examples:
+            fault_ids[key].append(s_id)
+
+    sample_rows = db.execute(
+        _sa_text(
+            "SELECT id, processing_session_id, camera_id, person_id, detection_id, "
+            "video_time_ms, kind, bbox_x1, bbox_y1, bbox_x2, bbox_y2 "
+            "FROM detection_samples ORDER BY id ASC"
+        )
+    ).all()
+
+    video_stat_cache: dict[str, bool] = {}
+
+    for row in sample_rows:
+        total_samples += 1
+        s_id = int(row[0])
+        sess_id = str(row[1]) if row[1] is not None else None
+        s_cam_id = int(row[2]) if row[2] is not None else None
+        s_person_id = int(row[3]) if row[3] is not None else None
+        s_det_id = int(row[4]) if row[4] is not None else None
+        s_time_raw = row[5]
+        s_kind = str(row[6]) if row[6] is not None else ""
+        x1_raw, y1_raw, x2_raw, y2_raw = row[7], row[8], row[9], row[10]
+
+        # 4) Invalid kind
+        if s_kind not in allowed_kinds:
+            _flag("invalid_kind", s_id)
+
+        # 1) Missing detection
+        if s_det_id is not None:
+            if s_det_id not in det_map:
+                _flag("missing_detection", s_id)
+            else:
+                # 2) person_id or camera_id mismatch with linked detection
+                d_person_id, d_cam_id = det_map[s_det_id]
+                if s_person_id != d_person_id or s_cam_id != d_cam_id:
+                    _flag("detection_mismatch", s_id)
+        elif s_kind in ("candidate", "uncertain"):
+            _flag("missing_detection", s_id)
+
+        # 3) Missing processing_session & 7) missing/purged source video
+        if sess_id is None or sess_id not in sess_map:
+            _flag("missing_processing_session", s_id)
+        else:
+            up_media_id = sess_map[sess_id]
+            if up_media_id is not None:
+                mo_info = media_map.get(up_media_id)
+                if mo_info is None:
+                    _flag("missing_or_purged_source_video", s_id)
+                else:
+                    m_type, m_del_state, m_is_active, m_key = mo_info
+                    file_exists = video_stat_cache.get(m_key)
+                    if file_exists is None:
+                        try:
+                            file_exists = store.stat_bytes("video", m_key) is not None
+                        except Exception:
+                            file_exists = False
+                        video_stat_cache[m_key] = file_exists
+                    if m_type != "video" or m_del_state != "active" or not m_is_active or not file_exists:
+                        _flag("missing_or_purged_source_video", s_id)
+
+        # 5) Invalid normalized bbox (outside 0..1 or width/height <= 0 or non-finite)
+        try:
+            coords = [float(x1_raw), float(y1_raw), float(x2_raw), float(y2_raw)]
+            if (
+                any((not math.isfinite(c) or c < 0.0 or c > 1.0) for c in coords)
+                or (coords[2] - coords[0]) <= 0.0
+                or (coords[3] - coords[1]) <= 0.0
+            ):
+                _flag("invalid_bbox", s_id)
+        except (TypeError, ValueError):
+            _flag("invalid_bbox", s_id)
+
+        # 6) Negative (or non-finite) video_time_ms
+        try:
+            t_ms = float(s_time_raw)
+            if not math.isfinite(t_ms) or t_ms < 0.0:
+                _flag("negative_video_time", s_id)
+        except (TypeError, ValueError):
+            _flag("negative_video_time", s_id)
+
+    checks_out = {
+        k: {"count": fault_counts[k], "example_ids": fault_ids[k]}
+        for k in fault_ids
+    }
+    return {
+        "total_samples": total_samples,
+        "total_faults": sum(fault_counts.values()),
+        "faulty_samples_count": len(faulty_sample_ids),
+        "checks": checks_out,
+    }
 
 
 def check_integrity_sync(
@@ -188,6 +326,7 @@ def check_integrity_sync(
         ("cameras", "status", ("configured", "online", "offline", "error", "disabled", "connecting", "reconnecting")),
         ("persons", "status", ("active", "inactive", "archived", "resolved")),
         ("detections", "review_status", ("pending", "verified", "rejected")),
+        ("detection_samples", "kind", ("candidate", "uncertain", "no_match", "low_quality")),
         (
             "processing_sessions",
             "status",
@@ -239,63 +378,18 @@ def check_integrity_sync(
     ]
     potential_match_missing_alerts = sum(1 for did in old_det_ids if did not in covered_det_ids)
 
-    # (c) Camera placements referencing missing floor plans or missing cameras
-    placements_broken_refs = int(
-        db.execute(
-            _sa_text(
-                "SELECT COUNT(*) FROM camera_placements cp "
-                "WHERE NOT EXISTS (SELECT 1 FROM floor_plans fp WHERE fp.id = cp.floor_plan_id) "
-                "OR NOT EXISTS (SELECT 1 FROM cameras c WHERE c.id = cp.camera_id)"
-            )
-        ).scalar()
-        or 0
-    )
-
-    # (d) Floor plans whose media row or image file on MediaStore is missing
-    floor_plans_missing_media = 0
-    plan_rows = list(db.scalars(select(FloorPlan)).all())
-    media_by_id = {m.id: m for m in all_media}
-    for fp in plan_rows:
-        mo = media_by_id.get(fp.media_id)
-        if mo is None or mo.delete_state != "active" or not mo.is_active:
-            floor_plans_missing_media += 1
-            continue
-        try:
-            if media_store.stat_bytes("floor_plan", mo.storage_key) is None:
-                floor_plans_missing_media += 1
-        except InvalidStorageKeyError:
-            floor_plans_missing_media += 1
-
-    # (e) Stale placements (informational: camera moved away from floor plan's facility/location subtree)
-    loc_rows = list(db.scalars(select(Location)).all())
-    loc_map = {loc.id: loc for loc in loc_rows}
-    cam_map = {cam.id: cam for cam in db.scalars(select(Camera)).all()}
-    fp_map = {fp.id: fp for fp in plan_rows}
-    stale_placements: list[dict[str, Any]] = []
-    for pl in db.scalars(select(CameraPlacement).order_by(CameraPlacement.camera_id.asc())).all():
-        cam = cam_map.get(pl.camera_id)
-        fp = fp_map.get(pl.floor_plan_id)
-        if cam is None or fp is None:
-            continue
-        cam_loc = loc_map.get(cam.location_id)
-        cam_fac_id = cam_loc.facility_id if cam_loc is not None else None
-        if cam_fac_id != fp.facility_id or not is_location_same_or_descendant(cam.location_id, fp.location_id, loc_map):
-            stale_placements.append(
-                {
-                    "placement_id": pl.id,
-                    "camera_id": cam.id,
-                    "camera_code": cam.camera_code,
-                    "floor_plan_id": fp.id,
-                    "reason": "camera_location_changed",
-                }
-            )
-
     marked_missing_count = 0
     if mark_missing and missing_files:
         missing_media_ids = [int(item["media_id"]) for item in missing_files]
 
-        def _apply_mark_missing(session: Session) -> int:
+        def _apply_mark_missing(session: Session) -> tuple[int, list[int]]:
             now = utc_now()
+            affected_det_ids = [
+                int(did)
+                for did in session.scalars(
+                    select(Detection.id).where(Detection.media_id.in_(missing_media_ids), Detection.evidence_state == "active")
+                ).all()
+            ]
             det_res = session.execute(
                 update(Detection)
                 .where(Detection.media_id.in_(missing_media_ids), Detection.evidence_state == "active")
@@ -316,9 +410,15 @@ def check_integrity_sync(
                     details={"marked_detections": int(det_res.rowcount or 0), "media_count": len(missing_media_ids)},
                 )
             session.flush()
-            return int(det_res.rowcount or 0)
+            return int(det_res.rowcount or 0), affected_det_ids
 
-        marked_missing_count = db_backend.write_with_retry(db, _apply_mark_missing, immediate=True)
+        marked_missing_count, marked_det_ids = db_backend.write_with_retry(db, _apply_mark_missing, immediate=True)
+        if marked_det_ids:
+            from app.services.thumb_cache import get_thumb_cache  # noqa: PLC0415
+
+            tcache = get_thumb_cache()
+            for did in marked_det_ids:
+                tcache.evict_detection(did)
 
     from app.database.schema_expectations import (
         EXPECTED_INDEXES_BY_TABLE,
@@ -330,6 +430,7 @@ def check_integrity_sync(
         EXPECTED_INDEXES_BY_TABLE,
         EXPECTED_UNIQUE_SIGNATURES_BY_TABLE,
     )
+    sample_integrity = _inspect_detection_samples_integrity(db, store=store)
 
     healthy = bool(
         sqlite_checks["integrity_ok"]
@@ -343,8 +444,7 @@ def check_integrity_sync(
         and len(enum_violations) == 0
         and alerts_broken_refs == 0
         and potential_match_missing_alerts == 0
-        and placements_broken_refs == 0
-        and floor_plans_missing_media == 0
+        and sample_integrity["total_faults"] == 0
     )
 
     report: dict[str, Any] = {
@@ -376,11 +476,11 @@ def check_integrity_sync(
         "enum_violations": enum_violations,
         "alerts_broken_refs_count": alerts_broken_refs,
         "potential_match_missing_alerts_count": potential_match_missing_alerts,
-        "placements_broken_refs_count": placements_broken_refs,
-        "floor_plans_missing_media_count": floor_plans_missing_media,
-        "stale_placements_count": len(stale_placements),
-        "stale_placements": stale_placements[:50],
         "marked_missing_detections": marked_missing_count,
+        "detection_samples_checked": sample_integrity["total_samples"],
+        "detection_samples_faults_count": sample_integrity["total_faults"],
+        "detection_samples_faulty_rows_count": sample_integrity["faulty_samples_count"],
+        "detection_samples_checks": sample_integrity["checks"],
     }
 
     # Record summary in system_settings (non-PII)
@@ -396,6 +496,8 @@ def check_integrity_sync(
         "sqlite_integrity_ok": sqlite_checks["integrity_ok"],
         "sqlite_foreign_key_ok": sqlite_checks["foreign_key_ok"],
         "required_indexes_present": len(missing_required_indexes) == 0,
+        "detection_samples_checked": sample_integrity["total_samples"],
+        "detection_samples_faults_count": sample_integrity["total_faults"],
     }
 
     def _save_last_run(session: Session) -> None:

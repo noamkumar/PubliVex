@@ -11,7 +11,6 @@ All production file I/O (reference images, detection evidence crops, uploaded vi
   - `detection_evidence` (legacy alias `detected_face_crop` mapped transparently) -> `<STORAGE_ROOT>/detected_faces` (**Fernet-encrypted via `BIOMETRIC_ENCRYPTION_KEY`**)
   - `video` -> `<STORAGE_ROOT>/videos` (raw uploaded MP4/video files; too large/stream-seekable via OpenCV)
   - `report` -> `<STORAGE_ROOT>/reports`
-  - `floor_plan` -> `<STORAGE_ROOT>/floor_plans` (PNG/JPEG site schematics, unencrypted topological diagrams served exclusively behind admin/operator auth)
 - **Strict Key Safety & Atomic Writes**:
   - Every key must match `^[0-9a-f]{32}\.[a-z0-9]{1,8}$` (no `/`, `\`, `..`, NUL bytes, or unvalidated filenames).
   - Resolved paths are double-checked via `Path.resolve().is_relative_to(kind_dir)`.
@@ -63,3 +62,20 @@ Only users with `role == 'admin'` can access `GET /api/persons/{id}/erase/previe
 5. **WAL Checkpoint + Raw SQLite Byte Verification**:
    - Runs `PRAGMA wal_checkpoint(TRUNCATE)`. Because `PRAGMA secure_delete=ON` overwrites freed B-Tree space with zeros, freed pages are scrubbed automatically; if UTF-8 bytes of `case_ref` or `display_name` (when >= 4 chars) still appear in `.db` or `.db-wal`, a full `VACUUM` + checkpoint runs as fallback.
    - Records `db_verified_clean` and `raw_bytes_verified_clean` booleans on a **non-PII `ErasureRecord` tombstone** (`ERASE-000001`, `reason_category`, `reason="redacted"`—validated free-text justification is never written to SQLite/WAL—counts including `alerts_deleted`, admin ID) and an `audit_logs` entry containing zero personal data or storage keys. Similarly, `report_exports` stores `reason_category` and `note="redacted"` (or `NULL` when omitted) with zero export note text, person identifiers, or stored report files.
+
+---
+
+## 4. `detection_samples` Lifecycle, Retention, Integrity & Erasure Rules
+
+**Lifecycle Rule:** `detection_samples` rows exist **only** to replay detection boxes and classifications over their source video (`GET /api/videos/{media_id}/overlay`). They are deleted **only**:
+
+1. **(a) With their `Detection` row:** Deleted in the same write transaction when a detection row is purged by `retention_service` (`RETENTION_DETECTIONS_DAYS` / policy `detections_days > 0`, default `0` = keep) or permanently removed during person erasure (`erasure_service`).
+2. **(b) When their source video is purged or removed:** Deleted in the same transaction (before detaching `processing_sessions.upload_media_id`) when retention purges expired/pending/failed/purged videos (`media_type='video'`) or when an admin removes a video via `DELETE /api/videos/{media_id}` (`video_service.delete_video`). Even a crash between commit and physical file unlink leaves zero remaining samples for that video.
+3. **(c) When orphaned:** Deleted idempotently during retention execution (`detection_id` missing from `detections`, `kind IN ('candidate','uncertain')` with `detection_id IS NULL`, or missing/detached source session/video).
+4. **Evidence-crop-only purge preservation:** Expiring only the encrypted detection crop (`detections.evidence_state = 'purged'`, `detections.media_id = NULL`) does **not** delete `detection_samples` while the `Detection` row and active source video still exist.
+
+### Retention Dry-Run, Execute, Backup, Integrity & Erasure Coverage
+- **Retention Dry-Run & Execute (`retention_service.py`):** Reports `candidates.samples_to_delete` with per-reason counts (`with_detections`, `with_video`, `orphaned`, `total`) without mutating DB or files on dry-run; executes parent and sample deletes atomically in the same transaction; records non-PII counts only in `retention_runs` and `audit_logs`; enforces `403` for operators.
+- **Backup & Restore (`ops/backup.py`):** Encrypted backup archives include `detection_samples` and source video media; restored databases preserve exact rows, `PRAGMA foreign_key_check` clean, and serve `GET /api/videos/{media_id}/overlay`.
+- **Integrity Verification (`integrity_service.py`):** Performs 7 read-only `detection_samples` checks (missing detection, `person_id`/`camera_id` mismatch with detection, missing `processing_session`, invalid `kind`, invalid normalized bbox outside `0..1` or non-positive width/height, negative/non-finite `video_time_ms`, missing/purged source video), setting `healthy = False` and returning counts plus sample IDs (zero PII) without modifying the database.
+- **Person Erasure (`erasure_service.py`):** Counts linked samples in `/api/persons/{id}/erase/preview` (`samples_count`), deletes samples linked by `person_id` or `detection_id`, records `samples_deleted` in `erasure_records` (migration `0012`) and `audit_logs`, checkpoints WAL (`PRAGMA secure_delete = ON` + `wal_checkpoint(TRUNCATE)`), and verifies zero marker residue across `.db` and `-wal`.

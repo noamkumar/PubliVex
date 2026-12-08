@@ -1,10 +1,9 @@
 from __future__ import annotations
 
 import asyncio
-from pathlib import Path
 
 from fastapi import APIRouter, Depends, File, Query, Request, UploadFile, status
-from fastapi.responses import Response, StreamingResponse
+from fastapi.responses import Response
 from sqlalchemy.orm import Session
 
 from app.auth.access import CameraScope, get_camera_scope, get_user_permissions
@@ -15,8 +14,12 @@ from app.database.session import get_db
 from app.errors import AppError
 from app.models.user import User
 from app.schemas.camera import (
+    CameraArchiveDeleteResponse,
     CameraClockUpdate,
     CameraCreate,
+    CameraDeletePreviewResponse,
+    CameraEraseRequest,
+    CameraEraseResponse,
     CameraOut,
     CameraTestResponse,
     CameraUpdate,
@@ -26,7 +29,7 @@ from app.schemas.mobile import (
     CameraOperatorsUpdateRequest,
     StreamReleaseResponse,
 )
-from app.services import camera_service, mobile_service, processing_service
+from app.services import camera_service, erasure_service, mobile_service, processing_service, video_service
 from app.services.audit_service import record_audit_log
 from app.services.runtime import MobileRuntime, get_mobile_runtime
 from app.storage import build_media_store
@@ -56,6 +59,7 @@ def get_cameras(
         current_user=current_user,
         gateway=runtime.gateway,
         stream_manager=runtime.stream_manager,
+        analysis_scheduler=runtime.analysis_scheduler,
     )
 
 
@@ -72,6 +76,7 @@ def get_camera(
         current_user=current_user,
         gateway=runtime.gateway,
         stream_manager=runtime.stream_manager,
+        analysis_scheduler=runtime.analysis_scheduler,
     )
 
 
@@ -238,6 +243,7 @@ async def upload_camera_source(
         original_filename=file.filename,
         mime_type=file.content_type,
         duration_seconds=validation.duration_seconds,
+        metadata_json=validation.details,
         actor=admin,
         settings=settings,
         gateway=runtime.gateway,
@@ -342,18 +348,6 @@ async def release_camera_stream(
     )
 
 
-def _iter_file_range(path: Path, start: int, length: int, chunk_size: int = 65536):
-    remaining = length
-    with path.open("rb") as fh:
-        fh.seek(start)
-        while remaining > 0:
-            chunk = fh.read(min(chunk_size, remaining))
-            if not chunk:
-                break
-            remaining -= len(chunk)
-            yield chunk
-
-
 @router.get("/{camera_id}/video")
 def stream_recorded_camera_video(
     camera_id: int,
@@ -371,63 +365,11 @@ def stream_recorded_camera_video(
         settings=settings,
         store=runtime.media_store,
     )
-    range_header = (request.headers.get("range") or "").strip()
-    base_headers = {
-        "Accept-Ranges": "bytes",
-        "Cache-Control": "no-store",
-    }
-    if not range_header:
-        return StreamingResponse(
-            _iter_file_range(file_path, 0, total_size),
-            status_code=200,
-            media_type=mime_type,
-            headers={**base_headers, "Content-Length": str(total_size)},
-        )
-
-    if not range_header.lower().startswith("bytes="):
-        return Response(
-            status_code=416,
-            headers={**base_headers, "Content-Range": f"bytes */{total_size}"},
-        )
-    spec = range_header[6:].split(",", 1)[0].strip()
-    if "-" not in spec:
-        return Response(
-            status_code=416,
-            headers={**base_headers, "Content-Range": f"bytes */{total_size}"},
-        )
-    start_s, end_s = spec.split("-", 1)
-    try:
-        if start_s == "":
-            suffix = int(end_s)
-            if suffix <= 0 or total_size == 0:
-                raise ValueError("invalid suffix")
-            start = max(0, total_size - suffix)
-            end = total_size - 1
-        else:
-            start = int(start_s)
-            end = int(end_s) if end_s else (total_size - 1)
-    except ValueError:
-        return Response(
-            status_code=416,
-            headers={**base_headers, "Content-Range": f"bytes */{total_size}"},
-        )
-
-    if total_size == 0 or start < 0 or end < start or start >= total_size:
-        return Response(
-            status_code=416,
-            headers={**base_headers, "Content-Range": f"bytes */{total_size}"},
-        )
-    end = min(end, total_size - 1)
-    content_length = end - start + 1
-    return StreamingResponse(
-        _iter_file_range(file_path, start, content_length),
-        status_code=206,
-        media_type=mime_type,
-        headers={
-            **base_headers,
-            "Content-Range": f"bytes {start}-{end}/{total_size}",
-            "Content-Length": str(content_length),
-        },
+    return video_service.build_range_video_response(
+        file_path,
+        mime_type,
+        total_size,
+        request.headers.get("range") or "",
     )
 
 
@@ -449,3 +391,103 @@ def get_recorded_camera_overlays(
         session_id=session_id,
     )
     return {"camera_id": camera_id, "frames": frames}
+
+
+@router.get("/{camera_id}/delete-preview", response_model=CameraDeletePreviewResponse)
+def get_camera_delete_preview(
+    camera_id: int,
+    _admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+) -> CameraDeletePreviewResponse:
+    return camera_service.get_camera_delete_preview_sync(db, camera_id)
+
+
+@router.delete("/{camera_id}", response_model=CameraArchiveDeleteResponse)
+async def delete_camera(
+    camera_id: int,
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+    runtime: MobileRuntime = Depends(get_mobile_runtime),
+) -> CameraArchiveDeleteResponse:
+    cam_preview = camera_service.get_camera_delete_preview_sync(db, camera_id)
+    if cam_preview.is_system:
+        raise AppError(403, "SYSTEM_CAMERA_READONLY", "System virtual cameras cannot be deleted.")
+    if db.in_transaction():
+        db.commit()
+
+    stopped_proc = await runtime.stream_manager.stop_session(camera_id, reason="camera_deleted")
+    if stopped_proc is not None and getattr(runtime, "analysis_scheduler", None) is not None:
+        sid = stopped_proc.get("session_id")
+        if sid:
+            runtime.analysis_scheduler.finalize_session_summary(sid, camera_id)
+    ended_mobile = await runtime.gateway.end_session(
+        camera_id,
+        reason="camera_deleted",
+        final_camera_status="disabled",
+    )
+    res = camera_service.archive_camera_sync(
+        db,
+        camera_id=camera_id,
+        actor=admin,
+        settings=settings,
+        store=runtime.media_store or build_media_store(settings),
+    )
+    if (stopped_proc is not None or ended_mobile is not None) and res.sessions_stopped == 0:
+        res = res.model_copy(
+            update={"sessions_stopped": int(stopped_proc is not None) + int(ended_mobile is not None)}
+        )
+    return res
+
+
+@router.post("/{camera_id}/erase", response_model=CameraEraseResponse)
+async def erase_camera(
+    camera_id: int,
+    payload: CameraEraseRequest,
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+    runtime: MobileRuntime = Depends(get_mobile_runtime),
+) -> CameraEraseResponse:
+    erasure_service._validate_erasure_actor_and_reason(  # noqa: SLF001
+        admin,
+        payload.reason_category,
+        payload.reason,
+        forbidden_msg="Only administrators can permanently erase cameras.",
+    )
+    cam = camera_service._load_camera_or_404(db, camera_id, include_deleted=True)  # noqa: SLF001
+    if getattr(cam, "is_system", False):
+        raise AppError(403, "SYSTEM_CAMERA_READONLY", "System virtual cameras cannot be erased.")
+    expected_code = (cam.original_code or cam.camera_code).strip()
+    if (payload.confirm_camera_code or "").strip().upper() != expected_code.upper():
+        raise AppError(
+            422,
+            "CONFIRMATION_MISMATCH",
+            "Confirmation text does not match the camera ID.",
+            {"confirm_camera_code": f'Must match exact Camera ID "{expected_code}".'},
+        )
+    if db.in_transaction():
+        db.commit()
+
+    stopped_proc = await runtime.stream_manager.stop_session(camera_id, reason="camera_deleted")
+    if stopped_proc is not None and getattr(runtime, "analysis_scheduler", None) is not None:
+        sid = stopped_proc.get("session_id")
+        if sid:
+            runtime.analysis_scheduler.finalize_session_summary(sid, camera_id)
+    await runtime.gateway.end_session(
+        camera_id,
+        reason="camera_deleted",
+        final_camera_status="disabled",
+    )
+    store = runtime.media_store or build_media_store(settings)
+    data = erasure_service.erase_camera_sync(
+        db,
+        camera_id=camera_id,
+        confirm_camera_code=payload.confirm_camera_code,
+        reason_category=payload.reason_category,
+        reason=payload.reason,
+        actor=admin,
+        settings=settings,
+        store=store,
+    )
+    return CameraEraseResponse(**data)

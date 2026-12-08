@@ -184,6 +184,7 @@ def test_immediate_transaction_retry_busy_and_cas_review_conflict(app_ctx, tmp_p
     client: TestClient = app_ctx["client"]
     settings = app_ctx["settings"]
     admin_hdr = auth_header(client, "admin", "admin123")
+    assert client.patch("/api/settings/review-policy", headers=admin_hdr, json={"review_policy": "required"}).status_code == 200
     _, _, cam = _setup_site_and_camera(client, admin_hdr, code="CAM-CAS")
 
     with SessionLocal() as db:
@@ -627,8 +628,9 @@ def test_phase8_concurrent_8_requests_limits_and_duplicate_conflicts(app_ctx, tm
 
     with ThreadPoolExecutor(max_workers=8) as pool:
         enable_codes = list(pool.map(_enable_one, cam_ids))
-    assert enable_codes.count(200) == 4
-    assert enable_codes.count(409) == 4
+    # U2 Override #5 removed the 4-enabled-camera cap: all 8 cameras enable cleanly under SQLite WAL
+    assert enable_codes.count(200) == 8
+    assert enable_codes.count(409) == 0
 
     # 8 concurrent duplicate camera_code creates -> exactly 1 succeeds (201), rest get 409
     def _create_dup_cam(_idx: int) -> int:
@@ -668,14 +670,34 @@ def test_phase8_concurrent_8_requests_limits_and_duplicate_conflicts(app_ctx, tm
     assert p_dup_codes.count(201) == 1
     assert p_dup_codes.count(409) == 7
 
-    # 8 concurrent processing session reservations across 8 separate DB sessions -> at most 4 active
+    # Concurrent processing session reservations across separate DB sessions -> at most MAX_CONCURRENT_PROCESSING active
     from app.errors import AppError as _AppError
     from app.models.camera import Camera as _Camera
+
+    session_cap = int(settings.MAX_CONCURRENT_PROCESSING)
+    race_cam_ids = list(cam_ids)
+    while len(race_cam_ids) < session_cap + 4:
+        extra_idx = len(race_cam_ids)
+        r_extra = client.post(
+            "/api/cameras",
+            headers=admin_hdr,
+            json={
+                "camera_code": f"CONC-CAM-EXTRA-{extra_idx}",
+                "name": f"Conc Extra Cam {extra_idx}",
+                "source_type": "MOBILE",
+                "source_mode": "LIVE",
+                "facility_id": fac["id"],
+                "location_id": loc["id"],
+                "is_enabled": True,
+            },
+        )
+        assert r_extra.status_code == 201
+        race_cam_ids.append(int(r_extra.json()["id"]))
 
     with SessionLocal() as db:
         admin_user = db.scalar(select(User).where(User.username == "admin"))
         admin_id = admin_user.id
-        for idx, cid in enumerate(cam_ids):
+        for cid in race_cam_ids:
             c_row = db.get(_Camera, cid)
             c_row.is_enabled = True
             c_row.status = "configured"
@@ -712,7 +734,7 @@ def test_phase8_concurrent_8_requests_limits_and_duplicate_conflicts(app_ctx, tm
             except _AppError as exc:
                 return exc.code
 
-    with ThreadPoolExecutor(max_workers=8) as pool:
-        sess_outcomes = list(pool.map(_reserve_session, cam_ids))
-    assert sess_outcomes.count("ok") == 4
-    assert sess_outcomes.count("PROCESSING_LIMIT_REACHED") == 4
+    with ThreadPoolExecutor(max_workers=len(race_cam_ids)) as pool:
+        sess_outcomes = list(pool.map(_reserve_session, race_cam_ids))
+    assert sess_outcomes.count("ok") == session_cap
+    assert sess_outcomes.count("PROCESSING_LIMIT_REACHED") == len(race_cam_ids) - session_cap

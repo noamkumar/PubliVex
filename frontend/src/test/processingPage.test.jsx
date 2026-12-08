@@ -15,6 +15,10 @@ vi.mock('../services/api', async (importOriginal) => {
     startCameraProcessing: vi.fn(),
     stopCameraProcessing: vi.fn(),
     createWsTicket: vi.fn(),
+    getDashboardSummary: vi.fn(),
+    getDashboardSeries: vi.fn(),
+    getDashboardLatestDetections: vi.fn(),
+    getSystemHealth: vi.fn(),
   }
 })
 
@@ -192,6 +196,20 @@ describe('Phase 5 Processing Page, Monitoring Preview, Validation, Security & Cl
     api.getCameras.mockResolvedValue(SAMPLE_CAMERAS)
     api.getProcessingSessions.mockResolvedValue([])
     api.createWsTicket.mockResolvedValue({ ticket: 'frame-tk-1', purpose: 'frames', expires_in_seconds: 30 })
+    api.getDashboardSummary.mockResolvedValue({
+      timezone: 'UTC',
+      generated_at_local: '2026-11-30 05:10',
+      calibration: { calibrated: false },
+      kpis: {},
+      live_candidate_feed: [],
+      recent_alerts: [],
+      processing_rows: [],
+      camera_strip: [],
+      compact_floor_plans: [],
+    })
+    api.getDashboardSeries.mockResolvedValue({ timezone: 'UTC', buckets: [], by_camera: [], totals: {} })
+    api.getDashboardLatestDetections.mockResolvedValue({ items: [], total: 0 })
+    api.getSystemHealth.mockResolvedValue({ status: 'ok', webrtc_available: true })
   })
 
   afterEach(() => {
@@ -319,7 +337,7 @@ describe('Phase 5 Processing Page, Monitoring Preview, Validation, Security & Cl
     }
     api.getCameras.mockResolvedValue([runningCam])
 
-    renderWithApp('/monitoring', OPERATOR_USER)
+    renderWithApp('/', OPERATOR_USER)
 
     await waitFor(() => {
       expect(screen.getByAltText(/Ingested frame 8 from CAM-001/i)).toBeInTheDocument()
@@ -328,14 +346,13 @@ describe('Phase 5 Processing Page, Monitoring Preview, Validation, Security & Cl
     expect(screen.getByTestId('panel-ingest-badge-1')).toHaveTextContent('LIVE INGEST (NO OVERLAYS)')
     expect(screen.getByText(/CAM-001 • seq #8 • 640x360/i)).toBeInTheDocument()
     const activePanel = screen.getByTestId('panel-ingest-badge-1').closest('section')
-    expect(within(activePanel).queryByText('SAMPLE VIDEO - NOT A LIVE CCTV FEED')).not.toBeInTheDocument()
-    // Idle 3 panels keep sample badge
-    expect(screen.getAllByText('SAMPLE VIDEO - NOT A LIVE CCTV FEED')).toHaveLength(3)
+    expect(screen.queryByText('SAMPLE VIDEO - NOT A LIVE CCTV FEED')).not.toBeInTheDocument()
+    expect(screen.getAllByText('NO CAMERA SELECTED')).toHaveLength(3)
 
-    // No "detected" or "match" wording inside Monitoring main view
-    const mainText = screen.getByRole('main').textContent.toLowerCase()
-    expect(mainText).not.toContain('detected')
-    expect(mainText).not.toContain('match')
+    // No "detected" or "match" wording inside the non-analysis LivePanel
+    const panelText = activePanel.textContent.toLowerCase()
+    expect(panelText).not.toContain('detected')
+    expect(panelText).not.toContain('match')
 
     // ObjectURL cleanup when frame 8 replaced frame 7
     expect(URL.createObjectURL).toHaveBeenCalledTimes(2)
@@ -573,7 +590,7 @@ describe('Phase 5 Processing Page, Monitoring Preview, Validation, Security & Cl
     }
     api.getCameras.mockResolvedValue([reconnectingCam])
 
-    renderWithApp('/monitoring', OPERATOR_USER)
+    renderWithApp('/', OPERATOR_USER)
 
     await waitFor(() => {
       expect(screen.getByAltText(/Ingested frame 8 from CAM-001/i)).toBeInTheDocument()
@@ -585,14 +602,10 @@ describe('Phase 5 Processing Page, Monitoring Preview, Validation, Security & Cl
     expect(img.className).toContain('grayscale')
     expect(img.className).toContain('opacity-50')
 
-    // Panel 2 in unassigned/local mode shows SAMPLE VIDEO badge and no camera identity
-    const panel2 = screen.getByRole('region', { name: 'Monitoring panel 2' })
-    const fileInput2 = within(panel2).getByLabelText('Choose local MP4 file for panel 2')
-    const localMp4 = new File([new Uint8Array([0, 0, 0, 1])], 'local_demo.mp4', { type: 'video/mp4' })
-    fireEvent.change(fileInput2, { target: { files: [localMp4] } })
+    // Panel 2 remains unassigned without sample-video fallback
+    const panel2 = screen.getByTestId('live-panel-2')
     expect(within(panel2).getByText('Unassigned Panel')).toBeInTheDocument()
-    expect(within(panel2).getByText('SAMPLE VIDEO - NOT A LIVE CCTV FEED')).toBeInTheDocument()
-    expect(within(panel2).getByText('Local sample - not stored')).toBeInTheDocument()
+    expect(within(panel2).getByTestId('panel-idle-badge-2')).toHaveTextContent('NO CAMERA SELECTED')
     expect(within(panel2).getByLabelText('Registered Camera:').value).toBe('')
     expect(within(panel2).queryByText(/CAM-001 •/)).not.toBeInTheDocument()
   })

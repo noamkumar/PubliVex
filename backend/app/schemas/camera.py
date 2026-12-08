@@ -19,7 +19,7 @@ class CameraCreate(BaseModel):
     camera_code: str = Field(min_length=3, max_length=32)
     name: str = Field(min_length=2, max_length=100)
     source_type: SOURCE_TYPES
-    source_mode: SOURCE_MODES
+    source_mode: SOURCE_MODES | None = None
     facility_id: int
     location_id: int
     is_enabled: bool = True
@@ -63,6 +63,7 @@ class CameraUpdate(BaseModel):
     is_enabled: bool | None = None
     protocol: PROTOCOLS | None = None
     stream_url: str | None = None
+    clear_stream: bool = False
     host: str | None = None
     port: int | None = None
     username: str | None = Field(default=None, max_length=128)
@@ -132,23 +133,16 @@ class SourceOut(BaseModel):
     max_frame_side: int | None = None
 
 
-class PlacementRef(BaseModel):
-    status: str = "unplaced"
-    floor_plan_id: int | None = None
-    floor_plan_name: str | None = None
-    x_norm: float | None = None
-    y_norm: float | None = None
-    note: str | None = None
-    reason: str | None = None
-
-
 class CameraOut(BaseModel):
     id: int
     camera_id: str
     name: str
     source_type: str
     source_mode: str
+    has_live_stream: bool = False
+    stream_status_label: str | None = None
     is_enabled: bool
+    is_system: bool = False
     status: str
     last_tested_at: str | None = None
     last_test_message: str | None = None
@@ -163,7 +157,58 @@ class CameraOut(BaseModel):
     processing: ProcessingSummaryOut | None = None
     assigned_operators: list[AssignedOperatorOut] | None = None
     is_assigned_to_me: bool = False
-    placement: PlacementRef | None = None
+
+
+class CameraDeletePreviewResponse(BaseModel):
+    camera_id: int
+    camera_code: str
+    name: str
+    is_system: bool = False
+    detections_count: int
+    sessions_count: int
+    active_sessions_count: int
+    videos_count: int
+    tracks_count: int
+    alerts_count: int
+    samples_count: int
+
+
+class CameraArchiveDeleteResponse(BaseModel):
+    deleted: bool = True
+    archived: bool = True
+    camera_id: int
+    original_code: str
+    detections_kept: int
+    sessions_stopped: int
+    videos_marked: int
+    assignments_removed: int
+    scope_removed: int
+
+
+class CameraEraseRequest(BaseModel):
+    confirm_camera_code: str = Field(min_length=1, max_length=64)
+    reason_category: str = Field(min_length=1, max_length=32)
+    reason: str = Field(min_length=1, max_length=500)
+
+
+class CameraEraseResponse(BaseModel):
+    erasure_ref: str
+    entity_type: str = "camera"
+    erased_camera_id: int
+    reason_category: str
+    detections_deleted: int
+    samples_deleted: int
+    reviews_deleted: int
+    tracks_deleted: int
+    alerts_deleted: int
+    sessions_deleted: int
+    videos_marked: int
+    media_marked: int
+    media_files_purged: int
+    media_files_failed: int
+    db_verified_clean: bool
+    raw_bytes_verified_clean: bool
+    created_at: str
 
 
 class ProbeDetails(BaseModel):

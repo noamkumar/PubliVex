@@ -291,11 +291,18 @@ def test_human_review_workflow_conflict_audit_calibration_and_score_context(app_
     assert d_cal["score_context"]["impostor_at_or_above"] == 0
     assert d_cal["score_context"]["genuine_below"] == 5
 
-    # Auth / 404 / validation checks
+    # Auth / 404 / validation / U4 review_policy='off' -> 409 REVIEW_DISABLED checks
     assert client.post(f"/api/detections/{det_id}/review", json={"decision": "verified", "reason": "ok!"}).status_code == 401
     assert client.get(f"/api/detections/{det_id}/evidence").status_code == 401
     assert client.post("/api/detections/999999/review", headers=op_hdr, json={"decision": "verified", "reason": "ok!"}).status_code == 404
     assert client.post(f"/api/detections/{det_id}/review", headers=op_hdr, json={"decision": "verified", "reason": "ab"}).status_code == 422
+    r_disabled = client.post(
+        f"/api/detections/{det_id}/review",
+        headers=op_hdr,
+        json={"decision": "verified", "reason": "Blocked when off"},
+    )
+    assert r_disabled.status_code == 409 and r_disabled.json()["error"]["code"] == "REVIEW_DISABLED"
+    assert client.patch("/api/settings/review-policy", headers=admin_hdr, json={"review_policy": "required"}).status_code == 200
 
     # Operator verifies
     r1 = client.post(
@@ -465,7 +472,7 @@ def test_evidence_headers_leakage_filters_sorting_pagination_and_settings_hot_re
     with SessionLocal() as db:
         s_aud = db.scalar(select(AuditLog).where(AuditLog.action == "matching_settings_changed"))
         assert s_aud is not None
-        assert s_aud.details["old"]["match_threshold"] == 0.55
+        assert s_aud.details["old"]["match_threshold"] == 0.45
         assert s_aud.details["new"]["match_threshold"] == 0.72
 
     # Summary endpoint

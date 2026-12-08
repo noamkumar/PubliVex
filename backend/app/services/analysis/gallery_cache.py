@@ -15,7 +15,9 @@ from ai_engine.face_matching.similarity import (
     validate_normalized_vector,
 )
 from app.config import Settings
+from app.database.backend import short_sqlite_busy_timeout
 from app.models.biometric import FaceEmbedding, Person
+from app.services.background_worker import WorkerStoppedError
 from app.services.biometric_crypto import decrypt_embedding_vector
 
 logger = logging.getLogger(__name__)
@@ -34,7 +36,9 @@ class GallerySnapshot:
     excluded_inactive: int
     fingerprint: tuple[tuple[int, str, str, int, str, str], ...]
     display_names: tuple[str, ...] = ()
+    case_types: tuple[str, ...] = ()
     names_digest: str = ""
+    invalidation_seq: int = 0
 
 
 class GalleryCache:
@@ -63,6 +67,14 @@ class GalleryCache:
             self._invalidation_seq += 1
             return self._invalidation_seq
 
+    def current_invalidation_seq(self) -> int:
+        with self._state_lock:
+            return int(self._invalidation_seq)
+
+    def is_snapshot_current(self, snap: GallerySnapshot | None) -> bool:
+        with self._state_lock:
+            return snap is not None and self._snapshot is snap and self._loaded_invalidation == self._invalidation_seq
+
     def current_metrics(self) -> dict[str, Any]:
         with self._state_lock:
             snap = self._snapshot
@@ -86,7 +98,10 @@ class GalleryCache:
         *,
         engine_meta: dict[str, Any],
         force: bool = False,
+        stop_event: threading.Event | None = None,
     ) -> GallerySnapshot:
+        if stop_event is not None and stop_event.is_set():
+            raise WorkerStoppedError("Gallery snapshot interrupted by shutdown.")
         now = self._clock()
         with self._state_lock:
             snap = self._snapshot
@@ -102,6 +117,8 @@ class GalleryCache:
                 return snap
 
         with self._rebuild_lock:
+            if stop_event is not None and stop_event.is_set():
+                raise WorkerStoppedError("Gallery rebuild interrupted by shutdown.")
             now = self._clock()
             with self._state_lock:
                 snap = self._snapshot
@@ -116,7 +133,13 @@ class GalleryCache:
                 if not still_needed and snap is not None:
                     return snap
 
-            built = self._rebuild_from_db(session_factory, engine_meta=engine_meta, current_snap=snap)
+            built = self._rebuild_from_db(
+                session_factory,
+                engine_meta=engine_meta,
+                current_snap=snap,
+                invalidation_seq=inv_seq,
+                stop_event=stop_event,
+            )
             with self._state_lock:
                 self._snapshot = built
                 self._loaded_invalidation = inv_seq
@@ -139,6 +162,8 @@ class GalleryCache:
         *,
         engine_meta: dict[str, Any],
         current_snap: GallerySnapshot | None,
+        invalidation_seq: int = 0,
+        stop_event: threading.Event | None = None,
     ) -> GallerySnapshot:
         target_dim = int(engine_meta.get("dimension") or 512)
         target_meta = {
@@ -150,29 +175,33 @@ class GalleryCache:
         }
 
         with session_factory() as db:
-            rows = list(
-                db.scalars(
-                    select(FaceEmbedding)
-                    .options(joinedload(FaceEmbedding.person))
-                    .where(
-                        FaceEmbedding.is_active.is_(True),
-                        FaceEmbedding.authorization_confirmed.is_(True),
-                    )
-                    .order_by(FaceEmbedding.person_id.asc(), FaceEmbedding.id.asc())
-                ).all()
-            )
+            with short_sqlite_busy_timeout(db, 500):
+                rows = list(
+                    db.scalars(
+                        select(FaceEmbedding)
+                        .options(joinedload(FaceEmbedding.person))
+                        .where(
+                            FaceEmbedding.is_active.is_(True),
+                            FaceEmbedding.authorization_confirmed.is_(True),
+                        )
+                        .order_by(FaceEmbedding.person_id.asc(), FaceEmbedding.id.asc())
+                    ).all()
+                )
 
         fingerprint_items: list[tuple[int, str, str, int, str, str]] = []
         vecs: list[np.ndarray] = []
         person_ids: list[int] = []
         case_refs: list[str] = []
         display_names: list[str] = []
+        case_types: list[str] = []
         name_hash_pairs: list[tuple[int, str]] = []
         included_persons: set[int] = set()
         excluded_incompatible = 0
         excluded_inactive = 0
 
         for emb in rows:
+            if stop_event is not None and stop_event.is_set():
+                raise WorkerStoppedError("Gallery decrypt loop interrupted by shutdown.")
             person: Person | None = emb.person
             if person is None or person.status != "active":
                 excluded_inactive += 1
@@ -212,6 +241,8 @@ class GalleryCache:
             case_refs.append(person.case_ref)
             d_name = str(person.display_name or person.case_ref)
             display_names.append(d_name)
+            c_type = str(getattr(person, "case_type", None) or "other")
+            case_types.append(c_type)
             name_hash_pairs.append((person.id, d_name))
             included_persons.add(person.id)
             fingerprint_items.append(
@@ -236,7 +267,22 @@ class GalleryCache:
             if self._loaded_invalidation != self._invalidation_seq:
                 self._version += 1
             else:
-                return current_snap
+                return GallerySnapshot(
+                    version=current_snap.version,
+                    model_meta=current_snap.model_meta,
+                    dimension=current_snap.dimension,
+                    matrix=current_snap.matrix,
+                    person_ids=current_snap.person_ids,
+                    case_refs=current_snap.case_refs,
+                    size=current_snap.size,
+                    excluded_incompatible=current_snap.excluded_incompatible,
+                    excluded_inactive=current_snap.excluded_inactive,
+                    fingerprint=current_snap.fingerprint,
+                    display_names=current_snap.display_names,
+                    case_types=current_snap.case_types,
+                    names_digest=current_snap.names_digest,
+                    invalidation_seq=invalidation_seq,
+                )
         else:
             self._version += 1
 
@@ -257,5 +303,7 @@ class GalleryCache:
             excluded_inactive=excluded_inactive,
             fingerprint=fp,
             display_names=tuple(display_names),
+            case_types=tuple(case_types),
             names_digest=names_digest,
+            invalidation_seq=invalidation_seq,
         )

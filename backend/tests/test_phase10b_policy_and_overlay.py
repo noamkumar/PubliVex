@@ -35,7 +35,7 @@ from tests.test_processing_api_and_security import _make_sample_mp4
 
 
 def test_review_policy_and_live_overlay_defaults_audit_and_operational_gate(tmp_path: Path) -> None:
-    # 1) Demo defaults: review_policy=optional, live_overlay names/score/no_match ON, landmarks OFF
+    # 1) Demo defaults (U2): review_policy=off, live_overlay names+uncertain_shows_name ON, score/no_match/landmarks OFF
     demo_settings = Settings(
         DATABASE_URL=f"sqlite:///{(tmp_path / 'demo10b.db').as_posix()}",
         JWT_SECRET="demo-10b-jwt-secret-key-at-least-32-chars",
@@ -53,27 +53,33 @@ def test_review_policy_and_live_overlay_defaults_audit_and_operational_gate(tmp_
         h_d = client_d.get("/api/system/health").json()
         assert h_d["phase"] == "10B"
         assert h_d["deployment_mode"] == "demo"
-        assert h_d["review_policy"] == "optional"
+        assert h_d["review_policy"] == "off"
         assert h_d["demo_banner_text"] == DEMO_BANNER_TEXT
         assert h_d["live_overlay"] == {
             "show_names": True,
-            "show_score": True,
-            "show_no_match_label": True,
+            "uncertain_shows_name": True,
+            "show_score": False,
+            "show_no_match_label": False,
             "show_landmarks": False,
+            "overlay_style": "reference",
+            "name_bar_size": "standard",
+            "show_unregistered_boxes": False,
+            "show_case_type_tag": False,
+            "snapshot_draw_box": False,
         }
 
         admin_hdr = auth_header(client_d, "admin", "admin123")
         op_hdr = auth_header(client_d, "operator", "operator123")
 
         me_d = client_d.get("/api/auth/me", headers=admin_hdr).json()
-        assert me_d["review_policy"] == "optional"
+        assert me_d["review_policy"] == "off"
         assert me_d["live_overlay"]["show_names"] is True
 
-        # Matching thresholds preserved intact
+        # Demo default sensitivity profile is cctv_relaxed (0.45)
         m_get = client_d.get("/api/settings/matching", headers=admin_hdr)
         assert m_get.status_code == 200
-        assert m_get.json()["settings"]["match_threshold"] == pytest.approx(0.55)
-        assert m_get.json()["settings"]["review_policy"] == "optional"
+        assert m_get.json()["settings"]["match_threshold"] == pytest.approx(0.45)
+        assert m_get.json()["settings"]["review_policy"] == "off"
 
         # Operator forbidden from settings
         assert client_d.get("/api/settings/review-policy", headers=op_hdr).status_code == 403
@@ -161,14 +167,14 @@ def test_review_policy_and_live_overlay_defaults_audit_and_operational_gate(tmp_
         r_lock2 = client_o.patch("/api/settings/matching", headers=adm_op_hdr, json={"review_policy": "optional"})
         assert r_lock2.status_code == 409 and r_lock2.json()["error"]["code"] == "REVIEW_POLICY_LOCKED"
 
-    # Leftover DB row review_policy='optional' refuses operational startup
+    # Leftover DB row review_policy='optional' or 'off' refuses operational startup
     with SL_o() as db:
         db.add(SystemSetting(key=REVIEW_POLICY_KEY, value_json={"policy": "optional"}))
         db.commit()
         gate_errs = validate_operational_startup_gates(db, op_settings)
-        assert any("review_policy" in e and "optional" in e for e in gate_errs)
+        assert any("review_policy" in e and "required" in e for e in gate_errs)
     app_o_bad = create_app(custom_settings=op_settings)
-    with pytest.raises(RuntimeError, match="review_policy.*optional"):
+    with pytest.raises(RuntimeError, match="review_policy"):
         with TestClient(app_o_bad):
             pass
     eng_o.dispose()
@@ -428,27 +434,24 @@ def test_per_client_biometric_ws_filtering_mixed_face_kinds_and_alerts_ack_all(
         assert r_ack_admin.json()["acknowledged_count"] == 1
         assert r_ack_admin.json()["summary"]["open_total"] == 0
 
-        # Check timeline/map/first-last report distinguish machine-matched vs verified honestly
+        # Check timeline and first-last report distinguish machine-matched vs verified cleanly under U2 'off' default;
+        # U3 removes /timeline/map completely (returns 404).
         tl = client.get(f"/api/persons/{person_id}/timeline", headers=admin_hdr).json()
-        assert tl["review_policy"] == "optional"
+        assert tl["review_policy"] == "off"
         assert tl["last_confirmed_sighting"] is None
-        assert tl["last_confirmed_caption"] == "No human-verified sighting (review is optional in demo mode)"
+        assert "off" in tl["last_confirmed_caption"].lower()
         assert tl["last_machine_matched_event"] is not None
         assert tl["last_machine_matched_event"]["review_status"] == "pending"
         _assert_no_forbidden_fields(tl)
 
-        smap = client.get(f"/api/persons/{person_id}/timeline/map", headers=admin_hdr).json()
-        assert smap["review_policy"] == "optional"
-        assert smap["last_confirmed_sighting"] is None
-        assert smap["last_machine_matched_event"] is not None
-        _assert_no_forbidden_fields(smap)
+        assert client.get(f"/api/persons/{person_id}/timeline/map", headers=admin_hdr).status_code == 404
 
         fl = client.get("/api/reports/first-last", headers=admin_hdr).json()
-        assert fl["header"]["review_policy"] == "optional"
+        assert fl["header"]["review_policy"] == "off"
         row_a = next(r for r in fl["rows"] if r["person_id"] == person_id)
         assert row_a["last_confirmed_sighting"] is None
         assert row_a["last_machine_matched_event"] is not None
-        assert row_a["last_confirmed_caption"] == "No human-verified sighting (review is optional in demo mode)"
+        assert "off" in row_a["last_confirmed_caption"].lower()
         _assert_no_forbidden_fields(fl)
 
         csv_r = client.post(
@@ -457,7 +460,7 @@ def test_per_client_biometric_ws_filtering_mixed_face_kinds_and_alerts_ack_all(
             json={"report_type": "first_last", "format": "csv", "reason_category": "audit"},
         )
         assert csv_r.status_code == 200
-        assert "Review Policy: optional" in csv_r.text
+        assert "Review Policy: off" in csv_r.text
 
         with SessionLocal() as db:
             aud = list(db.scalars(select(AuditLog).where(AuditLog.action == "alerts_acknowledged_all")).all())

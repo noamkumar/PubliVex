@@ -56,11 +56,10 @@ class FaceEmbedding(Base):
         CheckConstraint("dimension > 0", name="ck_face_embeddings_dimension_pos"),
         Index("ix_face_embeddings_person_active", "person_id", "is_active"),
         Index(
-            "uq_face_embeddings_one_active_per_person",
+            "uq_face_embeddings_person_source_media",
             "person_id",
+            "source_media_id",
             unique=True,
-            sqlite_where=text("is_active = 1"),
-            postgresql_where=text("is_active IS TRUE"),
         ),
     )
 

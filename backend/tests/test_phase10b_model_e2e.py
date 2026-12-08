@@ -90,19 +90,27 @@ def test_phase10b_real_model_quick_video_live_overlay_names_and_optional_review_
 
         clip_path = Path(manifest["cameras"][0]["file"])
         with clip_path.open("rb") as c_fh:
-            r_qv = client.post(
-                "/api/demo/quick-video",
+            r_up = client.post(
+                "/api/videos/upload",
                 headers=admin_hdr,
                 files={"file": (clip_path.name, c_fh, "video/mp4")},
-                data={"sample_fps": "3.0"},
             )
-        assert r_qv.status_code == 200, r_qv.text
-        cam_id = r_qv.json()["camera_id"]
+        assert r_up.status_code == 201, r_up.text
+        vid_id = int(r_up.json()["id"])
+
+        r_proc = client.post(
+            f"/api/videos/{vid_id}/process",
+            headers=admin_hdr,
+            json={"camera_id": None, "session_mode": "batch", "sample_fps": 3.0, "playback_speed": "as_fast_as_possible"},
+        )
+        assert r_proc.status_code == 200, r_proc.text
+        sess_id = r_proc.json()["id"]
+        cam_id = int(r_proc.json()["camera_id"])
 
         deadline = time.monotonic() + 60.0
         while time.monotonic() < deadline:
-            st = client.get(f"/api/cameras/{cam_id}/processing/status", headers=admin_hdr).json()
-            if st["processing"]["state"] == "idle":
+            st = client.get(f"/api/processing/sessions/{sess_id}", headers=admin_hdr).json()
+            if st["status"] in {"completed", "completed_with_errors", "failed", "stopped"}:
                 break
             time.sleep(0.1)
 
@@ -112,8 +120,8 @@ def test_phase10b_real_model_quick_video_live_overlay_names_and_optional_review_
             assert all(d.review_status == "pending" for d in dets)
 
         # Recorded overlays include Volunteer Synthetic A for admin, stripped for non-biometric operator
-        ov_adm = client.get(f"/api/cameras/{cam_id}/recorded-overlays", headers=admin_hdr).json()
-        ov_nb = client.get(f"/api/cameras/{cam_id}/recorded-overlays", headers=nobio_hdr).json()
+        ov_adm = client.get(f"/api/videos/{vid_id}/overlay?session_id={sess_id}", headers=admin_hdr).json()
+        ov_nb = client.get(f"/api/videos/{vid_id}/overlay?session_id={sess_id}", headers=nobio_hdr).json()
         assert any(
             f.get("kind") == "candidate" and f.get("label") == "Volunteer Synthetic A"
             for fr in ov_adm["frames"]
@@ -121,14 +129,14 @@ def test_phase10b_real_model_quick_video_live_overlay_names_and_optional_review_
         )
         assert "Volunteer Synthetic A" not in json.dumps(ov_nb)
 
-        # Timeline & first_last report in optional mode leave last_confirmed_sighting None cleanly
+        # Timeline in U2 default demo 'off' mode leaves last_confirmed_sighting None cleanly
         tl = client.get(f"/api/persons/{person_a_id}/timeline", headers=admin_hdr).json()
-        assert tl["review_policy"] == "optional"
+        assert tl["review_policy"] == "off"
         assert tl["last_confirmed_sighting"] is None
         assert tl["total_matching_events"] >= 1
 
-        r_del = client.delete("/api/demo/quick-video", headers=admin_hdr)
-        assert r_del.status_code == 200 and r_del.json()["cleared"] is True
+        r_del = client.delete(f"/api/videos/{vid_id}", headers=admin_hdr)
+        assert r_del.status_code == 200
     finally:
         real_engine.close()
         rt.face_engine = orig_engine

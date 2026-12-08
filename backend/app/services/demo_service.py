@@ -1,16 +1,13 @@
 from __future__ import annotations
 
 import asyncio
-import ipaddress
 import mimetypes
 from pathlib import Path
-import socket
 import threading
 from typing import Any
 from urllib.parse import urlsplit
 
 from fastapi import UploadFile
-import psutil
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, joinedload
 
@@ -43,6 +40,10 @@ from app.services.analysis.settings_store import (
     get_effective_review_policy,
 )
 from app.services.audit_service import record_audit_log
+from app.services.network_info import (
+    is_private_or_loopback_ip,
+    list_lan_ipv4_interfaces,
+)
 from app.services.retention_service import purge_pending_media_sync
 from app.storage import MediaStorageError, MediaStore, build_media_store
 from camera_engine.mobile.gateway import check_webrtc_available
@@ -159,21 +160,43 @@ def _ensure_demo_facility_and_location(session: Session, actor_id: int) -> tuple
     return fac, loc
 
 
-def enumerate_phone_urls(
+def resolve_phone_url_bundle(
     settings: Settings,
     *,
     request_base_url: str | None = None,
+    forwarded_host: str | None = None,
+    forwarded_proto: str | None = None,
     camera_code: str = DEMO_PHONE_CAMERA_CODE,
-) -> tuple[list[DemoPhoneUrlItem], str, str | None]:
+) -> tuple[list[DemoPhoneUrlItem], str, str | None, list[str], str, str | None]:
     tls_enabled = bool((settings.TLS_CERT_FILE or "").strip() and (settings.TLS_KEY_FILE or "").strip())
     parsed_req = urlsplit((request_base_url or "").strip())
+    lan_interfaces = list_lan_ipv4_interfaces(use_cache=False)
+    lan_ips = [ip for _iface, ip in lan_interfaces]
+
     scheme = parsed_req.scheme.lower() if parsed_req.scheme in {"http", "https"} else ("https" if tls_enabled else "http")
-    port = parsed_req.port or int(settings.PORT or 8443)
+    port = parsed_req.port or (443 if scheme == "https" else (80 if parsed_req.scheme == "http" and parsed_req.netloc and ":" not in parsed_req.netloc else int(settings.PORT or 8443)))
+
+    fwd_host_raw = (forwarded_host or "").split(",", 1)[0].strip()
+    fwd_proto_raw = (forwarded_proto or "").split(",", 1)[0].strip().lower()
+    if fwd_host_raw:
+        parsed_fwd = urlsplit(f"//{fwd_host_raw}")
+        fwd_hostname = (parsed_fwd.hostname or "").lower()
+        if fwd_hostname and (is_private_or_loopback_ip(fwd_hostname) or fwd_hostname in lan_ips or fwd_hostname == (parsed_req.hostname or "").lower()):
+            if fwd_proto_raw in {"http", "https"}:
+                scheme = fwd_proto_raw
+            if parsed_fwd.port:
+                port = int(parsed_fwd.port)
+            elif fwd_proto_raw == "https":
+                port = 443
+            elif fwd_proto_raw == "http":
+                port = 80
+
+    phone_path = f"/mobile-camera?camera={camera_code}"
 
     def _fmt_url(host: str) -> str:
         default_port = (scheme == "https" and port == 443) or (scheme == "http" and port == 80)
         port_part = "" if default_port else f":{port}"
-        return f"{scheme}://{host}{port_part}/mobile-camera?camera={camera_code}"
+        return f"{scheme}://{host}{port_part}{phone_path}"
 
     urls: list[DemoPhoneUrlItem] = []
     seen_urls: set[str] = set()
@@ -184,62 +207,11 @@ def enumerate_phone_urls(
         seen_urls.add(url)
         urls.append(DemoPhoneUrlItem(label=label, url=url, interface=interface, ip=ip))
 
-    public_base = (settings.PUBLIC_BASE_URL or "").strip().rstrip("/")
-    if public_base:
-        _add("Configured Public URL", f"{public_base}/mobile-camera?camera={camera_code}")
+    public_frontend = settings.effective_public_frontend_url
+    if public_frontend:
+        _add("Configured Public URL", f"{public_frontend}{phone_path}")
 
-    candidates: list[tuple[int, str, str]] = []
-    seen_ips: set[str] = set()
-
-    def _rank_ip(iface_name: str, addr_str: str) -> int:
-        lower_if = (iface_name or "").lower()
-        virtual_hint = any(tok in lower_if for tok in ("vethernet", "wsl", "hyper-v", "docker", "vmware", "virtualbox", "tailscale", "vpn"))
-        if not virtual_hint and (addr_str.startswith("192.168.") or addr_str.startswith("10.")):
-            return 0
-        if not virtual_hint:
-            return 1
-        return 2
-
-    try:
-        if_addrs = psutil.net_if_addrs()
-    except Exception:
-        if_addrs = {}
-
-    for iface_name, addrs in if_addrs.items():
-        for snic in addrs:
-            if snic.family != socket.AF_INET:
-                continue
-            raw_ip = str(snic.address or "").split("%", 1)[0].strip()
-            if not raw_ip or raw_ip in seen_ips:
-                continue
-            try:
-                ip_obj = ipaddress.IPv4Address(raw_ip)
-            except ipaddress.AddressValueError:
-                continue
-            if ip_obj.is_loopback or ip_obj.is_link_local or ip_obj.is_unspecified or ip_obj.is_multicast:
-                continue
-            seen_ips.add(raw_ip)
-            candidates.append((_rank_ip(iface_name, raw_ip), iface_name, raw_ip))
-
-    if not candidates:
-        try:
-            for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
-                raw_ip = str(info[4][0]).strip()
-                if not raw_ip or raw_ip in seen_ips:
-                    continue
-                try:
-                    ip_obj = ipaddress.IPv4Address(raw_ip)
-                except ipaddress.AddressValueError:
-                    continue
-                if ip_obj.is_loopback or ip_obj.is_link_local or ip_obj.is_unspecified or ip_obj.is_multicast:
-                    continue
-                seen_ips.add(raw_ip)
-                candidates.append((1, "Host LAN", raw_ip))
-        except OSError:
-            pass
-
-    candidates.sort(key=lambda item: (item[0], item[1].lower(), item[2]))
-    for _prio, iface_name, ip_str in candidates:
+    for iface_name, ip_str in lan_interfaces:
         _add(f"{iface_name} ({ip_str})", _fmt_url(ip_str), interface=iface_name, ip=ip_str)
 
     if not urls:
@@ -248,11 +220,25 @@ def enumerate_phone_urls(
 
     qr_url = urls[0].url
     https_note: str | None = None
-    if not public_base and scheme == "http" and not qr_url.startswith("http://localhost") and not qr_url.startswith("http://127.0.0.1"):
+    if not public_frontend and scheme == "http" and not qr_url.startswith("http://localhost") and not qr_url.startswith("http://127.0.0.1"):
         https_note = (
             "Mobile browsers require HTTPS (or a local TLS certificate) to access the phone camera on LAN IP addresses. "
-            "Set TLS_CERT_FILE/TLS_KEY_FILE via deploy/demo.ps1 or configure PUBLIC_BASE_URL."
+            "Open the frontend over HTTPS on LAN or configure PUBLIC_FRONTEND_URL / TLS_CERT_FILE."
         )
+    return urls, qr_url, https_note, lan_ips, phone_path, (public_frontend or None)
+
+
+def enumerate_phone_urls(
+    settings: Settings,
+    *,
+    request_base_url: str | None = None,
+    camera_code: str = DEMO_PHONE_CAMERA_CODE,
+) -> tuple[list[DemoPhoneUrlItem], str, str | None]:
+    urls, qr_url, https_note, _lan_ips, _phone_path, _pub = resolve_phone_url_bundle(
+        settings,
+        request_base_url=request_base_url,
+        camera_code=camera_code,
+    )
     return urls, qr_url, https_note
 
 
@@ -261,6 +247,8 @@ async def quick_video_setup_and_start(
     *,
     file: UploadFile,
     sample_fps: float | None,
+    recording_started_at: str | None = None,
+    recording_time_unknown: bool = True,
     actor: User,
     scope: CameraScope,
     settings: Settings,
@@ -313,7 +301,10 @@ async def quick_video_setup_and_start(
         db.commit()
 
     existing_cam = db.scalar(
-        select(Camera).where(func.upper(Camera.camera_code) == DEMO_VIDEO_CAMERA_CODE)
+        select(Camera).where(
+            func.upper(Camera.camera_code) == DEMO_VIDEO_CAMERA_CODE,
+            Camera.deleted_at.is_(None),
+        )
     )
     if existing_cam is not None:
         live_proc = runtime.stream_manager.get_camera_processing_summary(existing_cam.id)
@@ -356,19 +347,23 @@ async def quick_video_setup_and_start(
     guessed_mime, _ = mimetypes.guess_type(f"video{ext}")
     mime_type = (file.content_type or guessed_mime or "video/mp4")[:64]
 
+    safe_orig = camera_service._sanitize_client_filename(filename)  # noqa: SLF001
+    from app.services import video_service
+
+    parsed_start_dt = video_service._parse_validated_iso_utc(recording_started_at, settings=settings)  # noqa: SLF001
+    eff_unknown = bool(recording_time_unknown) if parsed_start_dt is None else False
+    meta_dict = dict(validation.details or {})
+
     def _upsert_tx(session: Session) -> int:
         nonlocal old_media_id
         _fac, loc = _ensure_demo_facility_and_location(session, actor_id)
         cam = session.scalar(
             select(Camera)
             .options(joinedload(Camera.video_source))
-            .where(func.upper(Camera.camera_code) == DEMO_VIDEO_CAMERA_CODE)
-        )
-        camera_service._enforce_active_source_limit(  # noqa: SLF001
-            session,
-            settings,
-            True,
-            exclude_camera_id=cam.id if cam is not None else None,
+            .where(
+                func.upper(Camera.camera_code) == DEMO_VIDEO_CAMERA_CODE,
+                Camera.deleted_at.is_(None),
+            )
         )
 
         media = MediaObject(
@@ -377,8 +372,12 @@ async def quick_video_setup_and_start(
             mime_type=mime_type,
             size_bytes=stored_media.size_bytes,
             checksum=stored_media.checksum,
-            original_filename=camera_service._sanitize_client_filename(filename),  # noqa: SLF001
+            original_filename=safe_orig,
+            title=safe_orig,
             duration_seconds=validation.duration_seconds,
+            recording_started_at=parsed_start_dt,
+            recording_time_unknown=eff_unknown,
+            metadata_json=meta_dict,
             is_active=True,
             delete_state="active",
         )
@@ -483,7 +482,8 @@ async def quick_video_setup_and_start(
         payload=ProcessingStartRequest(
             sample_fps=eff_fps,
             playback_speed=1.0,
-            recording_time_unknown=True,
+            recording_started_at=recording_started_at if not eff_unknown else None,
+            recording_time_unknown=eff_unknown,
             analysis_enabled=True,
         ),
         actor=actor,
@@ -531,7 +531,12 @@ async def clear_quick_video(
     require_demo_mode(db, settings=settings, actor=actor, gate_name="clear_quick_video")
     require_unrestricted_scope(scope)
 
-    cam = db.scalar(select(Camera).where(func.upper(Camera.camera_code) == DEMO_VIDEO_CAMERA_CODE))
+    cam = db.scalar(
+        select(Camera).where(
+            func.upper(Camera.camera_code) == DEMO_VIDEO_CAMERA_CODE,
+            Camera.deleted_at.is_(None),
+        )
+    )
     if cam is None:
         return DemoClearVideoResponse(
             cleared=False,
@@ -624,6 +629,8 @@ async def quick_phone_setup_and_start(
     *,
     sample_fps: float | None,
     request_base_url: str | None,
+    forwarded_host: str | None = None,
+    forwarded_proto: str | None = None,
     actor: User,
     scope: CameraScope,
     settings: Settings,
@@ -656,13 +663,10 @@ async def quick_phone_setup_and_start(
         cam = session.scalar(
             select(Camera)
             .options(joinedload(Camera.video_source))
-            .where(func.upper(Camera.camera_code) == DEMO_PHONE_CAMERA_CODE)
-        )
-        camera_service._enforce_active_source_limit(  # noqa: SLF001
-            session,
-            settings,
-            True,
-            exclude_camera_id=cam.id if cam is not None else None,
+            .where(
+                func.upper(Camera.camera_code) == DEMO_PHONE_CAMERA_CODE,
+                Camera.deleted_at.is_(None),
+            )
         )
         now = utc_now()
         if cam is None:
@@ -794,9 +798,11 @@ async def quick_phone_setup_and_start(
     if getattr(runtime, "analysis_scheduler", None) is not None:
         proc_sum["analysis"] = runtime.analysis_scheduler.get_camera_analysis_summary(cam_id)
 
-    urls, qr_url, https_note = enumerate_phone_urls(
+    urls, qr_url, https_note, lan_ips, phone_path, public_frontend = resolve_phone_url_bundle(
         settings,
         request_base_url=request_base_url,
+        forwarded_host=forwarded_host,
+        forwarded_proto=forwarded_proto,
         camera_code=DEMO_PHONE_CAMERA_CODE,
     )
     return DemoQuickPhoneOut(
@@ -808,6 +814,9 @@ async def quick_phone_setup_and_start(
         enrolled_person_count=enrolled_count,
         urls=urls,
         qr_url=qr_url,
+        lan_ips=lan_ips,
+        phone_path=phone_path,
+        public_frontend_url=public_frontend,
         https_note=https_note,
         requires_login=True,
         camera=cam_out,
@@ -820,6 +829,8 @@ def get_demo_status(
     db: Session,
     *,
     request_base_url: str | None,
+    forwarded_host: str | None = None,
+    forwarded_proto: str | None = None,
     actor: User,
     scope: CameraScope,
     settings: Settings,
@@ -831,10 +842,24 @@ def get_demo_status(
     overlay_dict = overlay_mgr.ensure_loaded(runtime.session_factory).as_dict()
     review_policy = get_effective_review_policy(db, settings)
     enrolled_count = _count_enrolled_persons(db)
-    active_cam_count = int(db.scalar(select(func.count(Camera.id)).where(Camera.is_enabled.is_(True))) or 0)
+    active_cam_count = int(
+        db.scalar(
+            select(func.count(Camera.id)).where(
+                Camera.is_enabled.is_(True),
+                Camera.is_system.is_(False),
+                Camera.deleted_at.is_(None),
+            )
+        )
+        or 0
+    )
 
     def _cam_bundle(code: str) -> tuple[Any, dict[str, Any] | None]:
-        cam = db.scalar(select(Camera).where(func.upper(Camera.camera_code) == code))
+        cam = db.scalar(
+            select(Camera).where(
+                func.upper(Camera.camera_code) == code,
+                Camera.deleted_at.is_(None),
+            )
+        )
         if cam is None or not scope.allows(cam.id):
             return None, None
         cam_out = camera_service.get_camera(
@@ -849,11 +874,12 @@ def get_demo_status(
             proc["analysis"] = runtime.analysis_scheduler.get_camera_analysis_summary(cam.id)
         return cam_out, proc
 
-    vid_cam, vid_proc = _cam_bundle(DEMO_VIDEO_CAMERA_CODE)
     ph_cam, ph_proc = _cam_bundle(DEMO_PHONE_CAMERA_CODE)
-    urls, qr_url, https_note = enumerate_phone_urls(
+    urls, qr_url, https_note, lan_ips, phone_path, public_frontend = resolve_phone_url_bundle(
         settings,
         request_base_url=request_base_url,
+        forwarded_host=forwarded_host,
+        forwarded_proto=forwarded_proto,
         camera_code=DEMO_PHONE_CAMERA_CODE,
     )
 
@@ -864,12 +890,16 @@ def get_demo_status(
         live_overlay=LiveOverlaySettingsOut(**overlay_dict),
         enrolled_person_count=enrolled_count,
         active_camera_count=active_cam_count,
-        max_active_sources=int(settings.MAX_ACTIVE_SOURCES),
-        quick_video_camera=vid_cam,
-        quick_video_processing=vid_proc,
+        max_active_sources=None,
+        quick_video_camera=None,
+        quick_video_processing=None,
         quick_phone_camera=ph_cam,
         quick_phone_processing=ph_proc,
         phone_urls=urls,
         phone_qr_url=qr_url,
+        lan_ips=lan_ips,
+        phone_path=phone_path,
+        camera_code=DEMO_PHONE_CAMERA_CODE,
+        public_frontend_url=public_frontend,
         https_note=https_note,
     )

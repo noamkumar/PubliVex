@@ -2,8 +2,11 @@ import { useEffect, useRef, useState } from 'react'
 import {
   Bell,
   BellOff,
+  HelpCircle,
   LogOut,
   Menu,
+  Moon,
+  Sun,
   UserCircle2,
   Volume2,
   VolumeX,
@@ -14,6 +17,7 @@ import { Link, useNavigate } from 'react-router-dom'
 import { useAuth } from '../hooks/useAuth'
 import { useNotifications } from '../hooks/useNotifications'
 import { formatDateTime } from '../utils/formatters'
+import { applyTheme, getStoredTheme, saveThemePreference } from '../utils/theme'
 
 export function Navbar({ pageTitle, onOpenMobileMenu }) {
   const { user, role, deploymentMode, authorizationSummary, logout } = useAuth()
@@ -30,7 +34,19 @@ export function Navbar({ pageTitle, onOpenMobileMenu }) {
   } = useNotifications()
 
   const [bellOpen, setBellOpen] = useState(false)
+  const [theme, setTheme] = useState(() => applyTheme(getStoredTheme()))
   const dropdownRef = useRef(null)
+
+  const handleToggleTheme = () => {
+    const next = theme === 'dark' ? 'light' : 'dark'
+    setTheme(saveThemePreference(next))
+  }
+
+  const handleOpenHelp = () => {
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('publivex:open-help'))
+    }
+  }
 
   useEffect(() => {
     if (!bellOpen) return undefined
@@ -66,7 +82,7 @@ export function Navbar({ pageTitle, onOpenMobileMenu }) {
           </button>
           <div className="flex flex-wrap items-center gap-2.5">
             <h1 className="text-lg sm:text-xl font-bold text-slate-900">{pageTitle}</h1>
-            {deploymentMode === 'operational' && (
+            {deploymentMode === 'operational' ? (
               <span
                 data-testid="operational-mode-chip"
                 className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-bold uppercase ${
@@ -87,11 +103,45 @@ export function Navbar({ pageTitle, onOpenMobileMenu }) {
                   ? ` (${authorizationSummary.active_facility_count} auth)`
                   : ' (No auth)'}
               </span>
+            ) : (
+              <span
+                data-testid="demo-mode-badge"
+                title="Demonstration mode - use only with consenting participants."
+                className="inline-flex items-center rounded-full border border-slate-200 bg-slate-100 px-2.5 py-0.5 text-[11px] font-medium text-slate-700"
+              >
+                Demo mode
+              </span>
             )}
           </div>
         </div>
 
-        <div className="flex items-center gap-3">
+        <div className="flex items-center gap-2 sm:gap-3">
+          {/* Theme toggle (Dark default + Light toggle) */}
+          <button
+            type="button"
+            data-testid="theme-toggle-btn"
+            onClick={handleToggleTheme}
+            aria-label={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
+            title={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 transition-colors"
+          >
+            {theme === 'dark' ? <Sun className="h-4 w-4 text-amber-400" /> : <Moon className="h-4 w-4 text-slate-700" />}
+            <span className="hidden md:inline">{theme === 'dark' ? 'Light' : 'Dark'}</span>
+          </button>
+
+          {/* Help & Keyboard Shortcuts trigger */}
+          <button
+            type="button"
+            data-testid="shortcuts-help-btn"
+            onClick={handleOpenHelp}
+            aria-label="Open guided tour and keyboard shortcuts (?)"
+            title="Guided Tour & Keyboard Shortcuts (?)"
+            className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-100 transition-colors"
+          >
+            <HelpCircle className="h-4 w-4 text-sky-500" />
+            <span className="hidden lg:inline">Tour / ?</span>
+          </button>
+
           {/* Notification Bell & Controls */}
           <div className="relative" ref={dropdownRef}>
             <button

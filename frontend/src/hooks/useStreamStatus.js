@@ -3,7 +3,7 @@ import { getStoredToken } from '../services/api'
 import { connectAuthenticatedWs } from '../services/ws'
 
 /**
- * Subscribe to /ws/status with bounded exponential backoff reconnects.
+ * Subscribe to /ws/status with bounded jittered exponential backoff reconnects.
  * Merges real-time stream snapshots and camera status changes keyed by camera ID.
  */
 export function useStreamStatus(enabled = true) {
@@ -42,7 +42,8 @@ export function useStreamStatus(enabled = true) {
 
     const scheduleReconnect = () => {
       if (cancelled || retryTimer) return
-      const delay = Math.min(15000, 1000 * 2 ** attempt)
+      const jitter = Math.floor(Math.random() * 200)
+      const delay = Math.min(15000, 1000 * 2 ** attempt + jitter)
       attempt += 1
       retryTimer = setTimeout(() => {
         retryTimer = null

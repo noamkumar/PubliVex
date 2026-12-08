@@ -17,6 +17,7 @@ from app.auth.security import (
     validate_password_policy,
 )
 from app.config import Settings, get_settings
+from app.database.backend import write_with_retry
 from app.database.base import to_utc_iso, utc_now
 from app.database.session import get_db
 from app.errors import AppError
@@ -187,124 +188,128 @@ def update_user(
     settings: Settings = Depends(get_settings),
     runtime: MobileRuntime = Depends(get_mobile_runtime),
 ) -> UserManageOut:
-    target = db.scalar(select(User).where(User.id == user_id))
-    if target is None:
-        raise AppError(404, "USER_NOT_FOUND", "User not found.")
+    admin_id = int(admin.id)
 
-    if target.id == admin.id:
-        if payload.is_active is False or (payload.role is not None and payload.role != "admin"):
-            raise AppError(
-                409,
-                "SELF_LOCKOUT_FORBIDDEN",
-                "Administrators cannot deactivate or demote their own account.",
-            )
+    def _tx(s: Session) -> UserManageOut:
+        target = s.scalar(select(User).where(User.id == user_id))
+        if target is None:
+            raise AppError(404, "USER_NOT_FOUND", "User not found.")
 
-    will_deactivate = payload.is_active is False and target.is_active
-    will_demote = payload.role is not None and payload.role != "admin" and target.role == "admin"
-    if (will_deactivate or will_demote) and target.role == "admin" and target.is_active:
-        active_admins = db.scalar(
-            select(func.count(User.id)).where(User.role == "admin", User.is_active.is_(True))
-        ) or 0
-        if int(active_admins) <= 1:
-            raise AppError(
-                409,
-                "LAST_ADMIN_PROTECTED",
-                "Cannot deactivate or demote the last active administrator account.",
-            )
+        if target.id == admin_id:
+            if payload.is_active is False or (payload.role is not None and payload.role != "admin"):
+                raise AppError(
+                    409,
+                    "SELF_LOCKOUT_FORBIDDEN",
+                    "Administrators cannot deactivate or demote their own account.",
+                )
 
-    changed_fields: list[str] = []
-    should_revoke_for_access_change = False
+        will_deactivate = payload.is_active is False and target.is_active
+        will_demote = payload.role is not None and payload.role != "admin" and target.role == "admin"
+        if (will_deactivate or will_demote) and target.role == "admin" and target.is_active:
+            active_admins = s.scalar(
+                select(func.count(User.id)).where(User.role == "admin", User.is_active.is_(True))
+            ) or 0
+            if int(active_admins) <= 1:
+                raise AppError(
+                    409,
+                    "LAST_ADMIN_PROTECTED",
+                    "Cannot deactivate or demote the last active administrator account.",
+                )
 
-    if payload.display_name is not None:
-        cleaned_dn = payload.display_name.strip() or None
-        if cleaned_dn != target.display_name:
-            target.display_name = cleaned_dn
-            changed_fields.append("display_name")
+        changed_fields: list[str] = []
+        should_revoke_for_access_change = False
 
-    if payload.role is not None and payload.role != target.role:
-        target.role = payload.role
-        changed_fields.append("role")
-        should_revoke_for_access_change = True
+        if payload.display_name is not None:
+            cleaned_dn = payload.display_name.strip() or None
+            if cleaned_dn != target.display_name:
+                target.display_name = cleaned_dn
+                changed_fields.append("display_name")
 
-    if payload.is_active is not None and payload.is_active != target.is_active:
-        target.is_active = bool(payload.is_active)
-        changed_fields.append("is_active")
-
-    if target.role == "admin":
-        if target.camera_scope != "all":
-            target.camera_scope = "all"
-            changed_fields.append("camera_scope")
-        db.execute(delete(UserPermission).where(UserPermission.user_id == target.id))
-        db.execute(delete(UserCameraAccess).where(UserCameraAccess.user_id == target.id))
-    else:
-        if payload.permissions is not None:
-            new_perms = sorted(set(payload.permissions) & set(ALL_USER_PERMISSIONS))
-            old_perms = sorted(get_user_permissions(db, target))
-            if new_perms != old_perms:
-                db.execute(delete(UserPermission).where(UserPermission.user_id == target.id))
-                for perm in new_perms:
-                    db.add(UserPermission(user_id=target.id, permission=perm))
-                changed_fields.append("permissions")
-                should_revoke_for_access_change = True
-
-        new_scope = payload.camera_scope if payload.camera_scope is not None else target.camera_scope
-        if new_scope != target.camera_scope:
-            target.camera_scope = new_scope
-            changed_fields.append("camera_scope")
+        if payload.role is not None and payload.role != target.role:
+            target.role = payload.role
+            changed_fields.append("role")
             should_revoke_for_access_change = True
 
-        if target.camera_scope == "all":
-            had_rows = db.scalar(
-                select(func.count(UserCameraAccess.camera_id)).where(UserCameraAccess.user_id == target.id)
-            ) or 0
-            if int(had_rows) > 0:
-                db.execute(delete(UserCameraAccess).where(UserCameraAccess.user_id == target.id))
-                changed_fields.append("camera_ids")
-                should_revoke_for_access_change = True
-        elif payload.camera_ids is not None:
-            new_cids = _validate_camera_ids(db, payload.camera_ids)
-            old_cids = sorted(
-                int(c)
-                for c in db.scalars(
-                    select(UserCameraAccess.camera_id).where(UserCameraAccess.user_id == target.id)
-                ).all()
-            )
-            if new_cids != old_cids:
-                db.execute(delete(UserCameraAccess).where(UserCameraAccess.user_id == target.id))
-                for cid in new_cids:
-                    db.add(UserCameraAccess(user_id=target.id, camera_id=cid))
-                changed_fields.append("camera_ids")
+        if payload.is_active is not None and payload.is_active != target.is_active:
+            target.is_active = bool(payload.is_active)
+            changed_fields.append("is_active")
+
+        if target.role == "admin":
+            if target.camera_scope != "all":
+                target.camera_scope = "all"
+                changed_fields.append("camera_scope")
+            s.execute(delete(UserPermission).where(UserPermission.user_id == target.id))
+            s.execute(delete(UserCameraAccess).where(UserCameraAccess.user_id == target.id))
+        else:
+            if payload.permissions is not None:
+                new_perms = sorted(set(payload.permissions) & set(ALL_USER_PERMISSIONS))
+                old_perms = sorted(get_user_permissions(s, target))
+                if new_perms != old_perms:
+                    s.execute(delete(UserPermission).where(UserPermission.user_id == target.id))
+                    for perm in new_perms:
+                        s.add(UserPermission(user_id=target.id, permission=perm))
+                    changed_fields.append("permissions")
+                    should_revoke_for_access_change = True
+
+            new_scope = payload.camera_scope if payload.camera_scope is not None else target.camera_scope
+            if new_scope != target.camera_scope:
+                target.camera_scope = new_scope
+                changed_fields.append("camera_scope")
                 should_revoke_for_access_change = True
 
-    if will_deactivate:
-        revoke_user_sessions(
-            db, user_id=target.id, reason="deactivated", runtime=runtime
-        )
-        record_audit_log(
-            db,
-            user_id=admin.id,
-            action="USER_DEACTIVATED",
-            entity_type="user",
-            entity_id=str(target.id),
-            details={"changed_fields": changed_fields},
-        )
-    else:
-        if should_revoke_for_access_change:
+            if target.camera_scope == "all":
+                had_rows = s.scalar(
+                    select(func.count(UserCameraAccess.camera_id)).where(UserCameraAccess.user_id == target.id)
+                ) or 0
+                if int(had_rows) > 0:
+                    s.execute(delete(UserCameraAccess).where(UserCameraAccess.user_id == target.id))
+                    changed_fields.append("camera_ids")
+                    should_revoke_for_access_change = True
+            elif payload.camera_ids is not None:
+                new_cids = _validate_camera_ids(s, payload.camera_ids)
+                old_cids = sorted(
+                    int(c)
+                    for c in s.scalars(
+                        select(UserCameraAccess.camera_id).where(UserCameraAccess.user_id == target.id)
+                    ).all()
+                )
+                if new_cids != old_cids:
+                    s.execute(delete(UserCameraAccess).where(UserCameraAccess.user_id == target.id))
+                    for cid in new_cids:
+                        s.add(UserCameraAccess(user_id=target.id, camera_id=cid))
+                    changed_fields.append("camera_ids")
+                    should_revoke_for_access_change = True
+
+        if will_deactivate:
             revoke_user_sessions(
-                db, user_id=target.id, reason="role_change", runtime=runtime
+                s, user_id=target.id, reason="deactivated", runtime=runtime
             )
-        if changed_fields:
             record_audit_log(
-                db,
-                user_id=admin.id,
-                action="USER_UPDATED",
+                s,
+                user_id=admin_id,
+                action="USER_DEACTIVATED",
                 entity_type="user",
                 entity_id=str(target.id),
                 details={"changed_fields": changed_fields},
             )
+        else:
+            if should_revoke_for_access_change:
+                revoke_user_sessions(
+                    s, user_id=target.id, reason="role_change", runtime=runtime
+                )
+            if changed_fields:
+                record_audit_log(
+                    s,
+                    user_id=admin_id,
+                    action="USER_UPDATED",
+                    entity_type="user",
+                    entity_id=str(target.id),
+                    details={"changed_fields": changed_fields},
+                )
 
-    db.commit()
-    return _serialize_user_manage(db, target, settings)
+        return _serialize_user_manage(s, target, settings)
+
+    return write_with_retry(db, _tx, immediate=True)
 
 
 @router.post("/{user_id}/reset-password", response_model=ResetPasswordResponse)

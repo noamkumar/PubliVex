@@ -46,7 +46,7 @@ from app.services.runtime import MobileRuntime, get_mobile_runtime
 
 DEMO_BANNER_TEXT = (
     "DEMONSTRATION MODE - use only with consenting participants. "
-    "Review is optional here; names shown are machine matches."
+    "Names shown are machine matches."
 )
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
@@ -139,45 +139,59 @@ def login(
         )
 
     user = db.scalar(select(User).where(func.lower(User.username) == username_clean.lower()))
-    if user is None:
-        # Constant cryptographic work so timing does not leak username existence.
-        _ = verify_password(payload.password, DUMMY_PASSWORD_HASH)
-        pw_ok = False
-    else:
-        pw_ok = verify_password(payload.password, user.password_hash)
-
-    if not user or not user.is_active or not pw_ok:
-        record_login_failure(
-            db,
-            username_hash=u_hash,
-            ip_address=client_ip,
-            user_id=user.id if user else None,
-            settings=settings,
-        )
+    user_id = int(user.id) if user is not None else None
+    pw_hash = user.password_hash if user is not None else DUMMY_PASSWORD_HASH
+    user_active = bool(user.is_active) if user is not None else False
+    # Close the read-only snapshot before bcrypt CPU work so SQLite WAL writes can proceed freely.
+    if db.in_transaction():
         db.commit()
+
+    pw_ok = verify_password(payload.password, pw_hash)
+
+    if user_id is None or not user_active or not pw_ok:
+        def _record_fail_tx(session: Session) -> None:
+            record_login_failure(
+                session,
+                username_hash=u_hash,
+                ip_address=client_ip,
+                user_id=user_id,
+                settings=settings,
+            )
+            session.flush()
+
+        write_with_retry(db, _record_fail_tx, immediate=True)
         raise AppError(401, "INVALID_CREDENTIALS", "Invalid username or password.")
 
-    token, auth_sess = create_auth_session(
-        db,
-        user=user,
-        settings=settings,
-        user_agent=request.headers.get("user-agent"),
-    )
-    record_audit_log(
-        db,
-        user_id=user.id,
-        action="LOGIN_SUCCEEDED",
-        entity_type="auth",
-        entity_id=str(user.id),
-        details={"role": user.role, "must_change_password": bool(user.must_change_password)},
-    )
-    summary = _build_user_summary(db, user, settings)
-    db.commit()
+    ua_header = request.headers.get("user-agent")
+
+    def _login_success_tx(session: Session) -> tuple[str, str, UserSummary]:
+        db_user = session.get(User, user_id)
+        if db_user is None or not db_user.is_active:
+            raise AppError(401, "INVALID_CREDENTIALS", "Invalid username or password.")
+        token_val, auth_sess_val = create_auth_session(
+            session,
+            user=db_user,
+            settings=settings,
+            user_agent=ua_header,
+        )
+        record_audit_log(
+            session,
+            user_id=db_user.id,
+            action="LOGIN_SUCCEEDED",
+            entity_type="auth",
+            entity_id=str(db_user.id),
+            details={"role": db_user.role, "must_change_password": bool(db_user.must_change_password)},
+        )
+        user_sum = _build_user_summary(session, db_user, settings)
+        session.flush()
+        return token_val, (to_utc_iso(auth_sess_val.expires_at) or ""), user_sum
+
+    token, expires_at_iso, summary = write_with_retry(db, _login_success_tx, immediate=True)
 
     return LoginResponse(
         access_token=token,
         token_type="bearer",
-        expires_at=to_utc_iso(auth_sess.expires_at) or "",
+        expires_at=expires_at_iso,
         user=summary,
     )
 

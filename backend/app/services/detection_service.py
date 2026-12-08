@@ -5,7 +5,7 @@ from datetime import datetime, timedelta, timezone
 import re
 from typing import Any
 
-from sqlalchemy import asc, case, desc, func, or_, select, update
+from sqlalchemy import and_, asc, case, desc, func, or_, select, update
 from sqlalchemy.orm import Session, joinedload, selectinload
 
 from app.auth.access import HUMAN_VERIFICATION_NOTICE
@@ -18,8 +18,11 @@ from app.database.backend import (
 from app.database.base import to_utc_iso, utc_now
 from app.errors import AppError
 from app.models.biometric import FaceEmbedding, Person
+from app.models.camera import Camera, MediaObject, VideoSource
 from app.models.detection import Detection, DetectionReview, TrackEvent
+from app.models.processing import ProcessingSession
 from app.models.user import User
+from app.services.source_labels import build_source_info, format_camera_snapshot_label, normalize_source_filter
 from app.schemas.detection import (
     DetectionDetailOut,
     DetectionListItemOut,
@@ -88,7 +91,12 @@ def _has_active_person_reference(person: Person | None) -> bool:
     return False
 
 
-def _serialize_detection_base(row: Detection) -> dict[str, Any]:
+def _serialize_detection_base(
+    row: Detection,
+    *,
+    media_store: Any = None,
+    active_ref_pids: set[int] | None = None,
+) -> dict[str, Any]:
     links = list(row.track_links or [])
     primary_track = links[0].track if links and links[0].track is not None else None
     track_summary = (
@@ -106,6 +114,27 @@ def _serialize_detection_base(row: Detection) -> dict[str, Any]:
         if primary_track is not None
         else None
     )
+    sess = getattr(row, "processing_session", None)
+    cam = getattr(row, "camera", None)
+    src_type = (sess.source_type if sess is not None else None) or (cam.source_type if cam is not None else None)
+    src_mode = (sess.source_mode if sess is not None else None) or (cam.source_mode if cam is not None else None)
+    upload_media = None
+    if (src_mode or "").upper() == "RECORDED":
+        if sess is not None and getattr(sess, "upload_media", None) is not None:
+            upload_media = sess.upload_media
+        elif cam is not None and getattr(cam, "video_source", None) is not None:
+            upload_media = cam.video_source.upload_media
+    source_info = build_source_info(
+        source_type=src_type,
+        source_mode=src_mode,
+        upload_media=upload_media,
+        media_store=media_store,
+    )
+    cam_code_disp, cam_name_disp, cam_deleted = format_camera_snapshot_label(
+        camera=cam,
+        code_snapshot=row.camera_code_snapshot,
+        name_snapshot=row.camera_name_snapshot,
+    )
     return {
         "id": row.id,
         "detection_ref": format_detection_ref(row.id),
@@ -114,18 +143,24 @@ def _serialize_detection_base(row: Detection) -> dict[str, Any]:
         "case_ref_snapshot": row.case_ref_snapshot,
         "person_display_name": row.person.display_name if row.person else None,
         "camera_id": row.camera_id,
+        "camera_deleted": cam_deleted,
         "location_id": row.location_id,
-        "camera_code_snapshot": row.camera_code_snapshot,
-        "camera_name_snapshot": row.camera_name_snapshot,
+        "camera_code_snapshot": cam_code_disp,
+        "camera_name_snapshot": cam_name_disp,
         "facility_snapshot": row.facility_snapshot,
         "location_path_snapshot": row.location_path_snapshot,
         "processing_session_id": row.processing_session_id,
+        "source_type": source_info["source_type"],
+        "source_mode": source_info["source_mode"],
+        "source_label": source_info["label"],
+        "source": source_info,
         "event_time": to_utc_iso(row.event_time),
         "first_seen_at": to_utc_iso(row.first_seen_at),
         "last_seen_at": to_utc_iso(row.last_seen_at),
         "video_pts_ms_first": row.video_pts_ms_first,
         "video_pts_ms_last": row.video_pts_ms_last,
         "timestamp_source": row.timestamp_source,
+        "time_meta_json": dict(getattr(row, "time_meta_json", None) or {}),
         "ingested_at": to_utc_iso(row.ingested_at) or "",
         "similarity_score": round(float(row.similarity_score), 6),
         "threshold_used": round(float(row.threshold_used), 6),
@@ -157,7 +192,11 @@ def _serialize_detection_base(row: Detection) -> dict[str, Any]:
             and getattr(row.media, "delete_state", "active") == "active"
             and getattr(row, "evidence_state", "active") == "active"
         ),
-        "has_reference_image": _has_active_person_reference(row.person),
+        "has_reference_image": (
+            (row.person_id is not None and int(row.person_id) in active_ref_pids)
+            if active_ref_pids is not None
+            else _has_active_person_reference(row.person)
+        ),
         "created_at": to_utc_iso(row.created_at) or "",
         "updated_at": to_utc_iso(row.updated_at) or "",
     }
@@ -169,6 +208,7 @@ def list_detections_sync(
     q: str | None = None,
     person: str | None = None,
     camera_id: int | None = None,
+    source: str | None = None,
     date_from: str | None = None,
     date_to: str | None = None,
     min_score: float | None = None,
@@ -181,6 +221,7 @@ def list_detections_sync(
     page: int = 1,
     page_size: int = 20,
     scope: Any = None,
+    settings: Settings | None = None,
 ) -> DetectionListResponse:
     filters: list[Any] = []
     if scope is not None and not scope.is_all:
@@ -214,12 +255,14 @@ def list_detections_sync(
     if person and person.strip() and person.strip() != "all":
         needle = person.strip()
         if needle.isdigit():
-            filters.append(
-                or_(
-                    Detection.person_id == int(needle),
-                    func.lower(Detection.case_ref_snapshot) == needle.lower(),
-                )
-            )
+            pid_matches = [int(needle)]
+            extra_pid = db.scalar(select(Person.id).where(func.lower(Person.case_ref) == needle.lower()))
+            if extra_pid is not None and int(extra_pid) not in pid_matches:
+                pid_matches.append(int(extra_pid))
+            if len(pid_matches) == 1:
+                filters.append(Detection.person_id == pid_matches[0])
+            else:
+                filters.append(Detection.person_id.in_(pid_matches))
         else:
             filters.append(unicode_casefold_contains(Detection.case_ref_snapshot, needle))
 
@@ -243,6 +286,28 @@ def list_detections_sync(
         filters.append(Detection.ambiguous.is_(ambiguous))
     if uncertain is not None:
         filters.append(Detection.uncertain.is_(uncertain))
+    src_pair = normalize_source_filter(source)
+    if src_pair is not None:
+        src_st, src_sm = src_pair
+        sess_pred = (
+            ProcessingSession.source_mode == src_sm
+            if src_st == "*"
+            else and_(ProcessingSession.source_type == src_st, ProcessingSession.source_mode == src_sm)
+        )
+        cam_pred = (
+            Camera.source_mode == src_sm
+            if src_st == "*"
+            else and_(Camera.source_type == src_st, Camera.source_mode == src_sm)
+        )
+        filters.append(
+            or_(
+                Detection.processing_session.has(sess_pred),
+                and_(
+                    ~Detection.processing_session.has(),
+                    Detection.camera.has(cam_pred),
+                ),
+            )
+        )
 
     count_stmt = select(func.count(Detection.id)).where(*filters)
     total = int(db.scalar(count_stmt) or 0)
@@ -251,34 +316,108 @@ def list_detections_sync(
     safe_page = max(int(page), 1)
     start = (safe_page - 1) * capped_size
 
-    stmt = (
-        select(Detection)
-        .where(*filters)
-        .options(
-            selectinload(Detection.person).selectinload(Person.embeddings).selectinload(FaceEmbedding.source_media),
-            joinedload(Detection.media),
-            joinedload(Detection.reviewer),
-            selectinload(Detection.track_links).joinedload(TrackEvent.track),
-        )
-    )
+    page_ids: list[int] = []
+    if total > 0:
+        if sort in {"newest", "oldest"}:
+            # Two-slice indexed query using ix_detections_event_created_id (event_time, created_at, id)
+            # preserves unknown-time-last order cleanly with zero TEMP B-TREE overhead at 100k rows.
+            ord_known = (
+                (asc(Detection.event_time), asc(Detection.created_at), asc(Detection.id))
+                if sort == "oldest"
+                else (desc(Detection.event_time), desc(Detection.created_at), desc(Detection.id))
+            )
+            ord_null = (
+                (asc(Detection.created_at), asc(Detection.id))
+                if sort == "oldest"
+                else (desc(Detection.created_at), desc(Detection.id))
+            )
+            known_id_stmt = (
+                select(Detection.id)
+                .where(*filters, Detection.event_time.is_not(None))
+                .order_by(*ord_known)
+            )
+            page_ids = [int(x) for x in db.scalars(known_id_stmt.offset(start).limit(capped_size)).all()]
+            if len(page_ids) < capped_size:
+                rem = capped_size - len(page_ids)
+                if page_ids:
+                    null_offset = 0
+                else:
+                    known_total = int(
+                        db.scalar(
+                            select(func.count(Detection.id)).where(*filters, Detection.event_time.is_not(None))
+                        )
+                        or 0
+                    )
+                    null_offset = max(0, start - known_total)
+                null_id_stmt = (
+                    select(Detection.id)
+                    .where(*filters, Detection.event_time.is_(None))
+                    .order_by(*ord_null)
+                )
+                page_ids.extend(
+                    int(x) for x in db.scalars(null_id_stmt.offset(null_offset).limit(rem)).all()
+                )
+        else:
+            unknown_time_last = asc(case((Detection.event_time.is_(None), 1), else_=0))
+            id_stmt = select(Detection.id).where(*filters)
+            if sort == "score_desc":
+                id_stmt = id_stmt.order_by(desc(Detection.similarity_score), desc(Detection.id))
+            elif sort == "created_desc":
+                id_stmt = id_stmt.order_by(desc(Detection.created_at), desc(Detection.id))
+            elif sort == "uncertain_first":
+                id_stmt = id_stmt.order_by(
+                    desc(case((Detection.uncertain.is_(True), 1), else_=0)),
+                    desc(case((Detection.ambiguous.is_(True), 1), else_=0)),
+                    unknown_time_last,
+                    desc(Detection.event_time),
+                    desc(Detection.created_at),
+                    desc(Detection.id),
+                )
+            page_ids = [int(x) for x in db.scalars(id_stmt.offset(start).limit(capped_size)).all()]
 
-    if sort == "score_desc":
-        stmt = stmt.order_by(desc(Detection.similarity_score), desc(Detection.id))
-    elif sort == "uncertain_first":
-        stmt = stmt.order_by(
-            desc(case((Detection.uncertain.is_(True), 1), else_=0)),
-            desc(case((Detection.ambiguous.is_(True), 1), else_=0)),
-            desc(func.coalesce(Detection.event_time, Detection.ingested_at)),
-            desc(Detection.id),
+    rows: list[Detection] = []
+    if page_ids:
+        hydrate_stmt = (
+            select(Detection)
+            .where(Detection.id.in_(page_ids))
+            .options(
+                joinedload(Detection.person),
+                joinedload(Detection.media),
+                joinedload(Detection.reviewer),
+                joinedload(Detection.processing_session).joinedload(ProcessingSession.upload_media),
+                joinedload(Detection.camera).joinedload(Camera.video_source).joinedload(VideoSource.upload_media),
+                selectinload(Detection.track_links).joinedload(TrackEvent.track),
+            )
         )
-    else:  # newest
-        stmt = stmt.order_by(
-            desc(func.coalesce(Detection.event_time, Detection.ingested_at)),
-            desc(Detection.id),
-        )
+        by_id = {int(r.id): r for r in db.scalars(hydrate_stmt).all()}
+        rows = [by_id[did] for did in page_ids if did in by_id]
 
-    rows = list(db.scalars(stmt.offset(start).limit(capped_size)).all())
-    items = [DetectionListItemOut(**_serialize_detection_base(r)) for r in rows]
+    pid_set = {int(r.person_id) for r in rows if r.person_id is not None}
+    active_ref_pids: set[int] = set()
+    if pid_set:
+        active_ref_pids = {
+            int(pid)
+            for pid in db.scalars(
+                select(FaceEmbedding.person_id)
+                .join(MediaObject, FaceEmbedding.source_media_id == MediaObject.id)
+                .where(
+                    FaceEmbedding.person_id.in_(pid_set),
+                    FaceEmbedding.is_active.is_(True),
+                    MediaObject.is_active.is_(True),
+                    MediaObject.delete_state == "active",
+                )
+                .distinct()
+            ).all()
+            if pid is not None
+        }
+
+    media_store = build_media_store(settings) if settings is not None else None
+    items = [
+        DetectionListItemOut(
+            **_serialize_detection_base(r, media_store=media_store, active_ref_pids=active_ref_pids)
+        )
+        for r in rows
+    ]
     return DetectionListResponse(items=items, total=total, page=safe_page, page_size=capped_size)
 
 
@@ -289,6 +428,8 @@ def _load_detection_full_or_404(db: Session, detection_id: int, *, scope: Any = 
             joinedload(Detection.person).joinedload(Person.embeddings).joinedload(FaceEmbedding.source_media),
             joinedload(Detection.media),
             joinedload(Detection.reviewer),
+            joinedload(Detection.processing_session).joinedload(ProcessingSession.upload_media),
+            joinedload(Detection.camera).joinedload(Camera.video_source).joinedload(VideoSource.upload_media),
             joinedload(Detection.reviews).joinedload(DetectionReview.reviewer),
             joinedload(Detection.track_links).joinedload(TrackEvent.track),
         )
@@ -305,10 +446,12 @@ def get_detection_detail_sync(
     *,
     storage_backend: str = "local",
     scope: Any = None,
+    settings: Settings | None = None,
 ) -> DetectionDetailOut:
     row = _load_detection_full_or_404(db, detection_id, scope=scope)
     calibration = MatchingSettingsManager.get_calibration(db)
-    base = _serialize_detection_base(row)
+    media_store = build_media_store(settings) if settings is not None else None
+    base = _serialize_detection_base(row, media_store=media_store)
     reviews = [
         DetectionReviewOut(
             id=rev.id,
@@ -341,28 +484,92 @@ def get_detection_detail_sync(
     )
 
 
-def get_decrypted_detection_evidence_sync(
+def get_cached_detection_evidence_sync(
     db: Session,
     *,
     detection_id: int,
     actor: User,
     settings: Settings,
     scope: Any = None,
-) -> bytes:
-    row = _load_detection_full_or_404(db, detection_id, scope=scope)
-    if row.media is None or not row.media.is_active:
+    max_side: int | None = None,
+) -> tuple[bytes, str]:
+    from app.services.person_service import make_thumbnail_jpeg  # noqa: PLC0415
+    from app.services.thumb_cache import get_thumb_cache  # noqa: PLC0415
+
+    row = db.scalar(
+        select(Detection)
+        .options(joinedload(Detection.media))
+        .where(Detection.id == detection_id)
+    )
+    if row is None or (scope is not None and not scope.allows(row.camera_id)):
+        raise AppError(404, "DETECTION_NOT_FOUND", "Detection event not found.")
+    if (
+        row.media is None
+        or not row.media.is_active
+        or getattr(row, "evidence_state", "active") != "active"
+        or getattr(row.media, "delete_state", "active") != "active"
+    ):
         raise AppError(404, "MEDIA_MISSING", "Encrypted detection evidence is not available.")
-    store = build_media_store(settings)
-    try:
-        enc_bytes = store.get_bytes("detection_evidence", row.media.storage_key)
-    except (FileNotFoundError, InvalidStorageKeyError, MediaStorageError) as exc:
-        raise AppError(404, "MEDIA_MISSING", "Encrypted evidence file is missing from storage.") from exc
 
     det_id = int(row.id)
     media_id = int(row.media.id)
     camera_id = int(row.camera_id)
+    person_id = int(row.person_id) if row.person_id is not None else None
     actor_id = int(actor.id)
-    plaintext = decrypt_biometric_bytes(enc_bytes, settings)
+    storage_key = row.media.storage_key
+    size_key = int(max_side) if max_side is not None else 0
+    store = build_media_store(settings)
+    storage_ns = str(settings.STORAGE_ROOT)
+
+    tcache = get_thumb_cache()
+    tcache.configure_mb(getattr(settings, "THUMB_CACHE_MB", 64))
+    cache_key = (storage_ns, "det", det_id, media_id, storage_key, size_key)
+    cached = tcache.get(cache_key)
+    if cached is not None and not store.exists("detection_evidence", storage_key):
+        tcache.evict_detection(det_id)
+        cached = None
+    if cached is None:
+        base_key = (storage_ns, "det", det_id, media_id, storage_key, 0)
+        base_cached = tcache.get(base_key) if size_key > 0 else None
+        if base_cached is not None and not store.exists("detection_evidence", storage_key):
+            tcache.evict_detection(det_id)
+            base_cached = None
+        if base_cached is not None:
+            plaintext_full = base_cached[0]
+        else:
+            try:
+                enc_bytes = store.get_bytes("detection_evidence", storage_key)
+            except (FileNotFoundError, InvalidStorageKeyError, MediaStorageError) as exc:
+                raise AppError(404, "MEDIA_MISSING", "Encrypted evidence file is missing from storage.") from exc
+            plaintext_full = decrypt_biometric_bytes(enc_bytes, settings)
+            tcache.put(
+                base_key,
+                plaintext_full,
+                person_id=person_id,
+                detection_id=det_id,
+                max_mb=getattr(settings, "THUMB_CACHE_MB", 64),
+            )
+        if size_key > 0:
+            payload_bytes = make_thumbnail_jpeg(plaintext_full, max_px=size_key)
+            etag = tcache.put(
+                cache_key,
+                payload_bytes,
+                person_id=person_id,
+                detection_id=det_id,
+                max_mb=getattr(settings, "THUMB_CACHE_MB", 64),
+            )
+        else:
+            payload_bytes = plaintext_full
+            fresh = tcache.get(cache_key)
+            if fresh is not None:
+                etag = fresh[1]
+            else:
+                import hashlib  # noqa: PLC0415
+
+                etag = f'"{hashlib.sha256(payload_bytes).hexdigest()[:16]}"'
+    else:
+        payload_bytes, etag = cached
+
     if db.in_transaction():
         db.commit()
 
@@ -377,7 +584,26 @@ def get_decrypted_detection_evidence_sync(
         )
 
     write_with_retry(db, _audit_ev_tx, immediate=True)
-    return plaintext
+    return payload_bytes, etag
+
+
+def get_decrypted_detection_evidence_sync(
+    db: Session,
+    *,
+    detection_id: int,
+    actor: User,
+    settings: Settings,
+    scope: Any = None,
+) -> bytes:
+    jpeg_bytes, _etag = get_cached_detection_evidence_sync(
+        db,
+        detection_id=detection_id,
+        actor=actor,
+        settings=settings,
+        scope=scope,
+        max_side=None,
+    )
+    return jpeg_bytes
 
 
 def review_detection_sync(
@@ -387,7 +613,12 @@ def review_detection_sync(
     payload: DetectionReviewRequest,
     actor: User,
     scope: Any = None,
+    settings: Any = None,
 ) -> DetectionDetailOut:
+    from app.config import get_settings  # noqa: PLC0415
+    from app.services.analysis.settings_store import get_effective_review_policy  # noqa: PLC0415
+
+    eff_settings = settings or get_settings()
     with immediate_transaction(db, auto_commit=False):
         row_state = db.execute(
             select(Detection.id, Detection.review_status, Detection.person_id, Detection.camera_id).where(
@@ -396,6 +627,12 @@ def review_detection_sync(
         ).first()
         if row_state is None or (scope is not None and not scope.allows(row_state.camera_id)):
             raise AppError(404, "DETECTION_NOT_FOUND", "Detection event not found.")
+        if get_effective_review_policy(db, eff_settings) == "off":
+            raise AppError(
+                409,
+                "REVIEW_DISABLED",
+                "Human review is disabled while review policy is off.",
+            )
         current_status = row_state.review_status
         expected_status = (
             payload.expected_review_status if payload.expected_review_status is not None else current_status

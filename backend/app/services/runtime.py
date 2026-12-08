@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import logging
+import threading
 from typing import Any
 
 from fastapi import HTTPException, Request
@@ -11,7 +12,8 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from ai_engine.worker import FaceEngineClient, FaceEngineConfig, FakeFaceEngine
 from app.config import Settings
-from app.services import mobile_service
+from app.services import analytics_service, mobile_service
+from app.services.background_worker import OwnedDaemonExecutor
 from app.services.session_guard import SessionGuard
 from app.services.status_hub import StatusHub
 from app.storage import MediaStore, build_media_store
@@ -31,10 +33,51 @@ class MobileRuntime:
     face_engine: FaceEngineClient
     enroll_rate_limiter: mobile_service.SignalingRateLimiter
     owned_engine: Engine | None = None
+    shutting_down: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
+    shutting_down_flag: threading.Event = field(default_factory=threading.Event, repr=False)
+    background_executor: OwnedDaemonExecutor = field(
+        default_factory=lambda: OwnedDaemonExecutor(
+            max_workers=2,
+            thread_name_prefix="publivex-runtime",
+        ),
+        repr=False,
+    )
+    auto_started_mobile_sessions: dict[int, str] = field(default_factory=dict, repr=False)
+    _loop: asyncio.AbstractEventLoop | None = field(default=None, init=False, repr=False)
+
+    def set_event_loop(self, loop: asyncio.AbstractEventLoop | None) -> None:
+        self._loop = loop
+
+    def is_shutting_down(self) -> bool:
+        return bool(self.shutting_down_flag.is_set() or self.shutting_down.is_set())
+
+    def signal_shutdown(self) -> None:
+        self.shutting_down_flag.set()
+        loop = self._loop
+        if loop is not None and loop.is_running():
+            try:
+                if loop is asyncio.get_running_loop():
+                    self.shutting_down.set()
+                else:
+                    loop.call_soon_threadsafe(self.shutting_down.set)
+            except RuntimeError:
+                loop.call_soon_threadsafe(self.shutting_down.set)
+        else:
+            self.shutting_down.set()
+
+    async def run_blocking(self, fn: Any, /, *args: Any, **kwargs: Any) -> Any:
+        if self.background_executor.is_shutdown:
+            raise RuntimeError("Runtime background executor is shut down")
+        return await self.background_executor.run(fn, *args, **kwargs)
+
+    def shutdown_executor(self) -> None:
+        self.background_executor.shutdown(wait=False, cancel_futures=True)
 
     async def on_gateway_event(self, event: StreamEvent) -> None:
+        if self.background_executor.is_shutdown:
+            return
         try:
-            await asyncio.to_thread(
+            await self.run_blocking(
                 mobile_service.persist_gateway_event_sync,
                 self.session_factory,
                 event,
@@ -153,10 +196,15 @@ class AppRuntime(MobileRuntime):
     async def on_analysis_state_change(self, camera_id: int, analysis_summary: dict[str, Any]) -> None:
         from app.services import processing_service
 
-        proc_summary = self.stream_manager.get_camera_processing_summary(camera_id)
-        session_id = proc_summary.get("session_id")
-        if session_id:
-            await asyncio.to_thread(
+        sid_from_sum = analysis_summary.get("session_id")
+        proc_summary = (
+            self.stream_manager.get_session_processing_summary(str(sid_from_sum))
+            if sid_from_sum
+            else self.stream_manager.get_camera_processing_summary(camera_id)
+        )
+        session_id = sid_from_sum or proc_summary.get("session_id")
+        if session_id and not self.background_executor.is_shutdown:
+            await self.run_blocking(
                 processing_service.persist_analysis_state_sync,
                 self.session_factory,
                 session_id,
@@ -199,12 +247,13 @@ class AppRuntime(MobileRuntime):
         else:
             analysis_summary = None
 
-        await asyncio.to_thread(
-            processing_service.persist_ingest_event_sync,
-            self.session_factory,
-            event,
-            analysis_summary,
-        )
+        if not self.background_executor.is_shutdown:
+            await self.run_blocking(
+                processing_service.persist_ingest_event_sync,
+                self.session_factory,
+                event,
+                analysis_summary,
+            )
         proc_summary = dict(event.summary or {})
         if analysis_summary is not None:
             proc_summary["analysis"] = analysis_summary
@@ -221,6 +270,21 @@ class AppRuntime(MobileRuntime):
         }
         if event.event == "stats":
             await self.status_hub.maybe_broadcast_stats(event.camera_id + 1_000_000, payload)
+        elif event.camera_status is None and (
+            proc_summary.get("state") == "waiting_for_source" or event.event == "waiting_for_source"
+        ):
+            await self.frame_hub.broadcast_status(
+                event.camera_id,
+                {
+                    "type": "processing_status",
+                    "event": event.event,
+                    "camera_id": event.camera_id,
+                    "processing": proc_summary,
+                    "analysis": analysis_summary,
+                    "reason": event.reason,
+                    "error_message": event.error_message,
+                },
+            )
         else:
             await self.status_hub.broadcast_status(payload)
             await self.status_hub.broadcast_notification(
@@ -245,6 +309,156 @@ class AppRuntime(MobileRuntime):
                 },
             )
 
+    async def handle_person_biometric_removed(
+        self,
+        *,
+        person_id: int,
+        mode: str = "all",
+    ) -> None:
+        """Invalidate gallery, evict live tracker/overlay/dedup caches, and notify subscribers (no PII)."""
+        pid = int(person_id)
+        if self.gallery_cache is not None:
+            try:
+                self.gallery_cache.invalidate()
+            except Exception:
+                logger.exception("Gallery invalidation failed for person_id=%s", pid)
+        if self.analysis_scheduler is not None:
+            try:
+                self.analysis_scheduler.evict_person(pid)
+            except Exception:
+                logger.exception("Analysis scheduler eviction failed for person_id=%s", pid)
+        if self.frame_hub is not None:
+            try:
+                self.frame_hub.evict_person(pid)
+            except Exception:
+                logger.exception("FrameHub eviction failed for person_id=%s", pid)
+        try:
+            analytics_service.invalidate_dashboard_cache()
+        except Exception:
+            pass
+        ev_type = "person_deleted" if mode == "all" else "person_updated"
+        loop = self._loop
+        if loop is not None and loop.is_running():
+            try:
+                asyncio.run_coroutine_threadsafe(
+                    self.status_hub.broadcast_notification(
+                        {
+                            "type": ev_type,
+                            "person_id": pid,
+                            "mode": str(mode),
+                        }
+                    ),
+                    loop,
+                )
+            except Exception:
+                logger.exception("Failed scheduling %s broadcast for person_id=%s", ev_type, pid)
+        ev_type = "person_deleted" if mode == "all" else "person_updated"
+        try:
+            await self.status_hub.broadcast_notification(
+                {
+                    "type": ev_type,
+                    "person_id": pid,
+                    "mode": str(mode),
+                }
+            )
+        except Exception:
+            logger.exception("Failed broadcasting %s for person_id=%s", ev_type, pid)
+
+    async def handle_person_biometric_updated(self, *, person_id: int, mode: str = "enrolled") -> None:
+        """Invalidate gallery/dashboard caches and notify subscribers after enrollment/reactivation (no PII)."""
+        pid = int(person_id)
+        if self.gallery_cache is not None:
+            try:
+                self.gallery_cache.invalidate()
+            except Exception:
+                pass
+        if self.analysis_scheduler is not None:
+            try:
+                self.analysis_scheduler.allow_person(pid)
+            except Exception:
+                pass
+        try:
+            analytics_service.invalidate_dashboard_cache()
+        except Exception:
+            pass
+        ev_type = "person_deleted" if mode == "all" else "person_updated"
+        loop = self._loop
+        if loop is not None and loop.is_running():
+            try:
+                asyncio.run_coroutine_threadsafe(
+                    self.status_hub.broadcast_notification(
+                        {
+                            "type": ev_type,
+                            "person_id": pid,
+                            "mode": str(mode),
+                        }
+                    ),
+                    loop,
+                )
+            except Exception:
+                logger.exception("Failed scheduling %s broadcast for person_id=%s", ev_type, pid)
+        try:
+            await self.status_hub.broadcast_notification(
+                {
+                    "type": "person_updated",
+                    "person_id": pid,
+                    "mode": str(mode),
+                }
+            )
+        except Exception:
+            logger.exception("Failed broadcasting person_updated for person_id=%s", pid)
+
+    def handle_person_biometric_removed_sync(self, *, person_id: int, mode: str = "all") -> None:
+        """Thread-safe sync counterpart for FastAPI sync routes that own request DB transactions."""
+        pid = int(person_id)
+        if self.gallery_cache is not None:
+            try:
+                self.gallery_cache.invalidate()
+            except Exception:
+                logger.exception("Gallery invalidation failed for person_id=%s", pid)
+        if self.analysis_scheduler is not None:
+            try:
+                self.analysis_scheduler.evict_person(pid)
+            except Exception:
+                logger.exception("Analysis scheduler eviction failed for person_id=%s", pid)
+        if self.frame_hub is not None:
+            try:
+                self.frame_hub.evict_person(pid)
+            except Exception:
+                logger.exception("FrameHub eviction failed for person_id=%s", pid)
+        try:
+            analytics_service.invalidate_dashboard_cache()
+        except Exception:
+            pass
+        ev_type = "person_deleted" if mode == "all" else "person_updated"
+        loop = self._loop
+        if loop is not None and loop.is_running():
+            try:
+                asyncio.run_coroutine_threadsafe(
+                    self.status_hub.broadcast_notification(
+                        {
+                            "type": ev_type,
+                            "person_id": pid,
+                            "mode": str(mode),
+                        }
+                    ),
+                    loop,
+                )
+            except Exception:
+                logger.exception("Failed scheduling %s broadcast for person_id=%s", ev_type, pid)
+        ev_type = "person_deleted" if mode == "all" else "person_updated"
+        payload = {"type": ev_type, "person_id": pid, "mode": str(mode)}
+        loop = self._loop
+        if loop is not None and loop.is_running() and not self.is_shutting_down():
+            def _dispatch() -> None:
+                task = loop.create_task(self.status_hub.broadcast_notification(payload))
+                task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
+
+            try:
+                loop.call_soon_threadsafe(_dispatch)
+            except RuntimeError:
+                pass
+
 
 def build_mobile_runtime(
     *,
@@ -266,7 +480,10 @@ def build_mobile_runtime(
     from camera_engine.stream_manager import IngestConfig, StreamManager
 
     status_hub = StatusHub(ticket_ttl_seconds=settings.WS_TICKET_TTL_SECONDS)
-    frame_hub = FramePreviewHub(ticket_ttl_seconds=settings.WS_TICKET_TTL_SECONDS)
+    frame_hub = FramePreviewHub(
+        ticket_ttl_seconds=settings.WS_TICKET_TTL_SECONDS,
+        is_operational=settings.is_operational,
+    )
     rate_limiter = mobile_service.SignalingRateLimiter(max_per_min=settings.SIGNALING_RATE_LIMIT_PER_MIN)
     enroll_rate_limiter = mobile_service.SignalingRateLimiter(max_per_min=settings.ENROLL_RATE_LIMIT_PER_MIN)
 
@@ -375,6 +592,8 @@ def build_mobile_runtime(
 
     ingest_cfg = IngestConfig(
         max_concurrent=settings.MAX_CONCURRENT_PROCESSING,
+        max_live_panel_sessions=settings.MAX_LIVE_PANEL_SESSIONS,
+        max_batch_video_sessions=settings.MAX_BATCH_VIDEO_SESSIONS,
         default_sample_fps=settings.DEFAULT_SAMPLE_FPS,
         max_frame_side=settings.MAX_FRAME_SIDE,
         jpeg_quality=settings.FRAME_JPEG_QUALITY,

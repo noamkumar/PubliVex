@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 import time
 from typing import Any, Awaitable, Callable
 
+from camera_engine.daemon_executor import OwnedDaemonExecutor, sleep_with_stop_event, stop_cooperative_worker
 from camera_engine.frame_bus import FrameBus
 from camera_engine.frame_packet import FramePacket
 from camera_engine.frame_processor import av_frame_to_bgr, normalize_bgr_frame, utc_now
@@ -45,30 +47,44 @@ class MobileSlotSampler:
         self._on_frame_sampled = on_frame_sampled
 
         self._stop_event = asyncio.Event()
+        self._thread_stop_event = threading.Event()
+        self._executor: OwnedDaemonExecutor | None = None
         self._task: asyncio.Task[Any] | None = None
         self.frames_decoded: int = 0
         self.frames_sampled: int = 0
         self._end_reason: str = "user_stopped"
 
+    @property
+    def stop_event(self) -> threading.Event:
+        return self._thread_stop_event
+
+    def _ensure_executor(self) -> OwnedDaemonExecutor:
+        if self._executor is None or self._executor.is_shutdown:
+            self._executor = OwnedDaemonExecutor(
+                max_workers=1,
+                thread_name_prefix=f"mobile-sampler-{self.camera_id}",
+            )
+        return self._executor
+
     def start(self) -> None:
         if self._task is None or self._task.done():
-            self._task = asyncio.create_task(self._run_loop())
+            self._stop_event.clear()
+            self._thread_stop_event.clear()
+            self._ensure_executor()
+            self._task = asyncio.create_task(self._run_loop(), name=f"mobile-sampler-{self.camera_id}")
 
     async def stop(self, *, reason: str = "user_stopped") -> None:
         self._end_reason = reason
-        self._stop_event.set()
-        if self._task is not None:
-            try:
-                await asyncio.wait_for(self._task, timeout=3.0)
-            except asyncio.TimeoutError:
-                self._task.cancel()
-                try:
-                    await self._task
-                except asyncio.CancelledError:
-                    pass
-            except asyncio.CancelledError:
-                pass
-            self._task = None
+        await stop_cooperative_worker(
+            stop_event=self._thread_stop_event,
+            async_stop_event=self._stop_event,
+            task=self._task,
+            executor=self._executor,
+            grace_seconds=0.5,
+            cancel_timeout=0.4,
+        )
+        self._task = None
+        self._executor = None
 
     async def _run_loop(self) -> None:
         interval = 1.0 / max(0.2, self.sample_fps)
@@ -96,10 +112,7 @@ class MobileSlotSampler:
                                 "message": "Waiting for mobile camera publisher...",
                             }
                         )
-                    try:
-                        await asyncio.wait_for(self._stop_event.wait(), timeout=min(0.2, interval))
-                    except asyncio.TimeoutError:
-                        pass
+                    await sleep_with_stop_event(self._stop_event, self._thread_stop_event, min(0.2, interval))
                     continue
 
                 if slot is not last_slot_obj:
@@ -150,10 +163,15 @@ class MobileSlotSampler:
                 snap = slot.get_latest()
                 if snap is not None and snap.sequence > last_slot_seq and gw_state == "connected":
                     last_slot_seq = snap.sequence
-                    bgr_raw = await asyncio.to_thread(av_frame_to_bgr, snap.frame)
-                    norm_bgr, w, h, orig_w, orig_h = await asyncio.to_thread(
+                    executor = self._ensure_executor()
+                    bgr_raw = await executor.run(av_frame_to_bgr, snap.frame)
+                    if self._thread_stop_event.is_set():
+                        break
+                    norm_bgr, w, h, orig_w, orig_h = await executor.run(
                         normalize_bgr_frame, bgr_raw, max_side=self.max_frame_side
                     )
+                    if self._thread_stop_event.is_set():
+                        break
                     self.frames_sampled += 1
                     sample_mono = time.monotonic()
                     if self._on_frame_sampled is not None:
@@ -182,10 +200,7 @@ class MobileSlotSampler:
 
                 elapsed = time.monotonic() - loop_start
                 sleep_time = max(0.02, interval - elapsed)
-                try:
-                    await asyncio.wait_for(self._stop_event.wait(), timeout=sleep_time)
-                except asyncio.TimeoutError:
-                    pass
+                await sleep_with_stop_event(self._stop_event, self._thread_stop_event, sleep_time)
         except asyncio.CancelledError:
             raise
         except Exception as exc:

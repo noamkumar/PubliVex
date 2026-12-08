@@ -7,6 +7,8 @@ vi.mock('../services/api', async (importOriginal) => {
   const actual = await importOriginal()
   return {
     ...actual,
+    getMobileConfig: vi.fn(),
+    getSystemHealth: vi.fn(),
     getMyMobileCameras: vi.fn(),
     sendMobileOffer: vi.fn(),
     stopMobileStream: vi.fn(),
@@ -41,7 +43,7 @@ class FakeRtcPeerConnection {
   close() {}
 }
 
-describe('Phase 3 Mobile Camera Page', () => {
+describe('Phase 3 Mobile Camera Page & U1 Readiness Flow', () => {
   let originalMediaDevices
   let originalRTCPC
   let stopTrackMock
@@ -52,6 +54,19 @@ describe('Phase 3 Mobile Camera Page', () => {
     originalRTCPC = window.RTCPeerConnection
     stopTrackMock = vi.fn()
 
+    api.getMobileConfig.mockResolvedValue({
+      webrtc_available: true,
+      webrtc_error: null,
+      ice_servers: [],
+      max_width: 640,
+      max_height: 480,
+      max_fps: 15,
+      video_only: true,
+    })
+    api.getSystemHealth.mockResolvedValue({
+      status: 'ok',
+      mobile_gateway: { aiortc_importable: true },
+    })
     api.getMyMobileCameras.mockResolvedValue([
       {
         id: 11,
@@ -103,12 +118,23 @@ describe('Phase 3 Mobile Camera Page', () => {
     await waitFor(() => {
       expect(screen.getByText(/HTTPS required for phone camera capture/i)).toBeInTheDocument()
     })
+    expect(screen.getByTestId('mobile-readiness-checklist')).toBeInTheDocument()
+    expect(screen.getByTestId('readiness-item-camera_api')).toHaveAttribute('data-status', 'fail')
+    expect(screen.getByTestId('mobile-enable-camera-btn')).toBeDisabled()
     expect(screen.getByRole('button', { name: /Start Streaming/i })).toBeDisabled()
   })
 
-  it('requests audio:false video-only capture, disables button if camera in use, and releases track on Stop', async () => {
+  it('requires Enable Camera preview first, requests audio:false video-only capture, and releases track on Stop', async () => {
     const getUserMediaMock = vi.fn().mockResolvedValue({
-      getVideoTracks: () => [{ kind: 'video', stop: stopTrackMock }],
+      getVideoTracks: () => [
+        {
+          kind: 'video',
+          readyState: 'live',
+          label: 'Back Camera',
+          getSettings: () => ({ width: 640, height: 480 }),
+          stop: stopTrackMock,
+        },
+      ],
       getTracks: () => [{ kind: 'video', stop: stopTrackMock }],
     })
     Object.defineProperty(navigator, 'mediaDevices', {
@@ -123,8 +149,13 @@ describe('Phase 3 Mobile Camera Page', () => {
       expect(screen.getByText('Mobile Camera Publisher')).toBeInTheDocument()
     })
 
-    const startBtn = screen.getByRole('button', { name: /Start Streaming/i })
-    fireEvent.click(startBtn)
+    // Before clicking Enable Camera, Start Streaming stays disabled while Enable Camera is ready
+    expect(screen.getByTestId('readiness-item-video_track')).toHaveAttribute('data-status', 'pending')
+    expect(screen.getByRole('button', { name: /Start Streaming/i })).toBeDisabled()
+
+    const enableBtn = screen.getByTestId('mobile-enable-camera-btn')
+    expect(enableBtn).not.toBeDisabled()
+    fireEvent.click(enableBtn)
 
     await waitFor(() => {
       expect(getUserMediaMock).toHaveBeenCalledWith(
@@ -137,11 +168,22 @@ describe('Phase 3 Mobile Camera Page', () => {
           }),
         }),
       )
+      expect(screen.getByTestId('readiness-item-video_track')).toHaveAttribute('data-status', 'pass')
+    })
+
+    const startBtn = screen.getByRole('button', { name: /Start Streaming/i })
+    expect(startBtn).not.toBeDisabled()
+    fireEvent.click(startBtn)
+
+    await waitFor(() => {
       expect(api.sendMobileOffer).toHaveBeenCalledWith(
         11,
         expect.objectContaining({ type: 'offer', facing_mode: 'environment' }),
       )
     })
+
+    // Preview stream was reused (getUserMedia called only once)
+    expect(getUserMediaMock).toHaveBeenCalledTimes(1)
 
     const stopBtn = await screen.findByRole('button', { name: /Stop Streaming/i })
     fireEvent.click(stopBtn)
@@ -150,5 +192,15 @@ describe('Phase 3 Mobile Camera Page', () => {
       expect(stopTrackMock).toHaveBeenCalled()
       expect(api.stopMobileStream).toHaveBeenCalledWith(11, 'sess-mobile-1', { keepalive: false })
     })
+  })
+
+  it('explains mismatch cleanly when ?camera=<code> does not match an assigned camera', async () => {
+    window.RTCPeerConnection = FakeRtcPeerConnection
+    renderWithApp('/mobile-camera?camera=MISSING-CAM', OPERATOR_USER)
+
+    await waitFor(() => {
+      expect(screen.getByTestId('mobile-camera-mismatch-banner')).toHaveTextContent(/MISSING-CAM/i)
+    })
+    expect(screen.getByTestId('readiness-item-assigned_camera')).toHaveAttribute('data-status', 'warn')
   })
 })

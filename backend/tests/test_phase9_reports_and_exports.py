@@ -18,7 +18,7 @@ from app.config import Settings
 from app.database.base import utc_now
 from app.models.audit import AuditLog
 from app.models.camera import MediaObject
-from app.models.floor_plan import ReportExport
+from app.models.report import ReportExport
 from app.models.processing import ProcessingSession
 from app.models.retention import Alert
 from app.services.biometric_crypto import encrypt_biometric_bytes
@@ -216,7 +216,7 @@ def test_reports_json_reconciliation_policies_csv_formula_unicode_pdf_auth_and_a
     csv_hist_item = next(it for it in hist["items"] if it["file_sha256"] == csv_sha)
     assert csv_hist_item["note"] == "redacted"
     with SessionLocal() as db:
-        from app.models.floor_plan import ReportExport
+        from app.models.report import ReportExport
 
         ex_rows = list(db.scalars(select(ReportExport)).all())
         assert all(r.note in (None, "redacted") for r in ex_rows)

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Any
 
 from sqlalchemy import (
     BigInteger,
@@ -10,6 +11,7 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
+    JSON,
     String,
     text,
 )
@@ -29,15 +31,34 @@ class ProcessingSession(Base):
             name="ck_processing_sessions_status",
         ),
         CheckConstraint("sample_fps >= 0.2 AND sample_fps <= 15.0", name="ck_processing_sessions_sample_fps"),
+        CheckConstraint("session_mode IN ('batch', 'live_paced')", name="ck_processing_sessions_session_mode"),
+        CheckConstraint(
+            "match_profile IS NULL OR match_profile IN ('strict', 'balanced', 'cctv_relaxed')",
+            name="ck_processing_sessions_match_profile",
+        ),
         Index("ix_processing_sessions_camera_status", "camera_id", "status"),
         Index("ix_processing_sessions_started_at", "started_at"),
         Index(
-            "uq_processing_sessions_one_active_per_camera",
+            "uq_processing_sessions_one_active_live_per_camera",
             "camera_id",
             unique=True,
-            sqlite_where=text("status IN ('starting', 'running', 'reconnecting', 'waiting_for_source', 'stopping')"),
+            sqlite_where=text(
+                "upload_media_id IS NULL AND status IN ('starting', 'running', 'reconnecting', 'waiting_for_source', 'stopping')"
+            ),
             postgresql_where=text(
-                "status IN ('starting', 'running', 'reconnecting', 'waiting_for_source', 'stopping')"
+                "upload_media_id IS NULL AND status IN ('starting', 'running', 'reconnecting', 'waiting_for_source', 'stopping')"
+            ),
+        ),
+        Index(
+            "uq_processing_sessions_one_active_video_per_pair",
+            "camera_id",
+            "upload_media_id",
+            unique=True,
+            sqlite_where=text(
+                "upload_media_id IS NOT NULL AND status IN ('starting', 'running', 'reconnecting', 'waiting_for_source', 'stopping')"
+            ),
+            postgresql_where=text(
+                "upload_media_id IS NOT NULL AND status IN ('starting', 'running', 'reconnecting', 'waiting_for_source', 'stopping')"
             ),
         ),
     )
@@ -54,6 +75,21 @@ class ProcessingSession(Base):
     playback_speed: Mapped[float | None] = mapped_column(Float, nullable=True)
     recording_started_at: Mapped[datetime | None] = mapped_column(UTCTimestamp(), nullable=True)
     recording_time_unknown: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    upload_media_id: Mapped[int | None] = mapped_column(
+        ForeignKey("media_objects.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    session_mode: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="batch", server_default=text("'batch'")
+    )
+    match_profile: Mapped[str | None] = mapped_column(String(24), nullable=True)
+    ocr_enabled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("0")
+    )
+    ocr_roi_json: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    ocr_date_format: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    ocr_timezone: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    ocr_verdict: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    ocr_fit_json: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     frames_decoded: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     frames_sampled: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     frames_dropped: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
@@ -87,3 +123,4 @@ class ProcessingSession(Base):
 
     camera = relationship("Camera", back_populates="processing_sessions")
     user = relationship("User", foreign_keys=[started_by])
+    upload_media = relationship("MediaObject", foreign_keys=[upload_media_id])

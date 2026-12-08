@@ -155,6 +155,7 @@ def ingest_worker_main(conn: Any) -> None:
                 recording_started_at=req.get("recording_started_at"),
                 recording_time_unknown=bool(req.get("recording_time_unknown", False)),
                 session_started_at=req.get("session_started_at"),
+                session_mode=str(req.get("session_mode") or "batch"),
                 initial_credits=int(req.get("initial_credits", 8)),
                 poll_control=poll_control,
                 emit=emit,

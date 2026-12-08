@@ -6,10 +6,10 @@ import { FormField } from '../components/FormField'
 import { useAuth } from '../hooks/useAuth'
 import { useToast } from '../hooks/useToast'
 import { getSystemHealth } from '../services/api'
-import { validateLoginForm } from '../utils/validators'
+import { resolveSafeRedirectTarget, validateLoginForm } from '../utils/validators'
 
 const DEMO_BANNER_TEXT =
-  'DEMONSTRATION MODE - use only with consenting participants. Review is optional here; names shown are machine matches.'
+  'DEMONSTRATION MODE - use only with consenting participants. Names shown are machine matches.'
 
 export function LoginPage() {
   const { isAuthenticated, mustChangePassword, login } = useAuth()
@@ -24,6 +24,7 @@ export function LoginPage() {
   const [lockoutSeconds, setLockoutSeconds] = useState(0)
   const [submitting, setSubmitting] = useState(false)
   const [deploymentMode, setDeploymentMode] = useState('demo')
+  const [reviewPolicy, setReviewPolicy] = useState('required')
   const [demoBannerText, setDemoBannerText] = useState(DEMO_BANNER_TEXT)
 
   useEffect(() => {
@@ -33,6 +34,9 @@ export function LoginPage() {
         .then((res) => {
           if (active && res?.deployment_mode) {
             setDeploymentMode(res.deployment_mode)
+          }
+          if (active && res?.review_policy) {
+            setReviewPolicy(res.review_policy)
           }
           if (active && res?.demo_banner_text) {
             setDemoBannerText(res.demo_banner_text)
@@ -53,11 +57,13 @@ export function LoginPage() {
     return () => clearInterval(timer)
   }, [lockoutSeconds])
 
+  const returnTarget = resolveSafeRedirectTarget(location.state?.from, '/')
+
   if (isAuthenticated) {
     if (mustChangePassword) {
-      return <Navigate to="/change-password" replace />
+      return <Navigate to="/change-password" state={{ from: returnTarget }} replace />
     }
-    return <Navigate to={location.state?.from || '/'} replace />
+    return <Navigate to={returnTarget} replace />
   }
 
   const errors = validateLoginForm({ username, password })
@@ -74,9 +80,9 @@ export function LoginPage() {
       const user = await login(username, password)
       addToast(`Signed in as ${user.username} (${user.role})`, 'success')
       if (user?.must_change_password) {
-        navigate('/change-password', { replace: true })
+        navigate('/change-password', { state: { from: returnTarget }, replace: true })
       } else {
-        navigate(location.state?.from || '/', { replace: true })
+        navigate(returnTarget, { replace: true })
       }
     } catch (err) {
       const retry = Number(err?.retryAfter || err?.fields?.retry_after_seconds || 0)
@@ -112,7 +118,7 @@ export function LoginPage() {
           OPERATIONAL MODE — Authorized institutional access only
         </div>
       )}
-      <PrototypeNotice />
+      <PrototypeNotice reviewPolicy={reviewPolicy} />
 
       <div className="flex flex-1 items-center justify-center p-4">
         <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-6 sm:p-8 shadow-lg">

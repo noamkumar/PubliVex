@@ -303,16 +303,16 @@ describe('Phase 8 UI: SQLite Storage, Retention, Admin Erasure, Stored Record & 
       raw_bytes_verified_clean: true,
     })
 
-    // Operator cannot see Erase all data
-    renderWithApp('/faces', OPERATOR_USER)
+    // Operator cannot see Erase all data in operational mode
+    renderWithApp('/faces', { ...OPERATOR_USER, deployment_mode: 'operational', review_policy: 'required' })
     await waitFor(() => {
       expect(screen.getByText('CASE-ERASE-42')).toBeInTheDocument()
     })
     expect(screen.queryByRole('button', { name: /Erase all data/i })).not.toBeInTheDocument()
     cleanup()
 
-    // Admin sees Erase all data & must confirm case_ref + reason >= 10 chars
-    renderWithApp('/faces', ADMIN_USER)
+    // Admin sees Erase all data in operational mode & must confirm case_ref + reason >= 10 chars
+    renderWithApp('/faces', { ...ADMIN_USER, deployment_mode: 'operational', review_policy: 'required' })
     await waitFor(() => {
       expect(screen.getByRole('button', { name: /Erase all data/i })).toBeInTheDocument()
     })

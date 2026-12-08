@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime
 import logging
@@ -108,6 +109,21 @@ class TrackerConfig:
     reset_gap_seconds: float = 10.0
     min_consecutive: int = 1
     max_active_per_camera: int = 64
+    track_agg_max_frames: int = 8
+    track_agg_min_consistency: float = 0.42
+
+
+def _extract_unit_embedding(raw: Any) -> np.ndarray | None:
+    """Decode raw float32 bytes into an L2-normalized unit vector when present."""
+    if not raw or not isinstance(raw, (bytes, bytearray, memoryview)):
+        return None
+    vec = np.frombuffer(raw, dtype=np.float32)
+    if vec.size == 0:
+        return None
+    norm = float(np.linalg.norm(vec))
+    if not np.isfinite(norm) or norm <= 1e-12:
+        return None
+    return (vec / norm).astype(np.float32, copy=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -135,6 +151,7 @@ class _KalmanBoxTrack:
         captured_at: datetime | None,
         pts_ms: float | None,
         min_consecutive: int,
+        max_emb_frames: int = 8,
     ) -> None:
         self.local_track_id = local_track_id
         self.det_score = float(det_score)
@@ -147,6 +164,12 @@ class _KalmanBoxTrack:
         self.hits = 1
         self.frame_count = 1
         self.state: str = "tracked" if 1 >= min_consecutive else "tentative"
+        self.embedding_samples: deque[tuple[float, np.ndarray]] = deque(maxlen=max(1, int(max_emb_frames)))
+        self.cached_outcome: Any = None
+        self.cached_at_s: float = -1.0
+        self.cached_gallery_seq: int = -1
+        self.cached_emb_bytes: bytes | None = None
+        self.reid_hits: int = 0
 
         z = _xyxy_to_z(bbox_norm)
         h = max(1e-3, float(z[3]))
@@ -157,6 +180,20 @@ class _KalmanBoxTrack:
         vel_s = 10.0 * self._STD_VEL * h
         std = np.array([pos_s, pos_s, 1e-2, pos_s, vel_s, vel_s, 1e-3, vel_s], dtype=np.float64)
         self.P = np.diag(std * std)
+
+    def mean_unit_embedding(self) -> np.ndarray | None:
+        """Return weighted L2-normalized mean unit vector of track samples, or None if empty."""
+        if not self.embedding_samples:
+            return None
+        dim = int(self.embedding_samples[0][1].shape[0])
+        acc = np.zeros(dim, dtype=np.float64)
+        for w, v in self.embedding_samples:
+            if v.shape[0] == dim:
+                acc += float(w) * v.astype(np.float64, copy=False)
+        acc_norm = float(np.linalg.norm(acc))
+        if not np.isfinite(acc_norm) or acc_norm <= 1e-12:
+            return None
+        return np.ascontiguousarray((acc / acc_norm).astype(np.float32))
 
     def current_xyxy(self) -> np.ndarray:
         return _z_to_xyxy(self.x[:4])
@@ -252,6 +289,8 @@ def _hungarian_match(
     det_boxes: list[np.ndarray],
     *,
     min_iou: float,
+    det_embs: list[np.ndarray | None] | None = None,
+    min_emb_cosine: float = 0.42,
 ) -> tuple[list[tuple[int, int]], list[int], list[int]]:
     """Return (matched (track_pos, det_idx), unmatched_track_positions, unmatched_det_indices)."""
     if not tracks or not det_indices:
@@ -261,13 +300,25 @@ def _hungarian_match(
     de_boxes = np.stack([det_boxes[i] for i in det_indices], axis=0)
     iou_mat = compute_iou_matrix(tr_boxes, de_boxes)
     cost_mat = 1.0 - iou_mat
+    tr_means = [t.mean_unit_embedding() for t in tracks] if det_embs is not None else None
+    blocked = np.zeros_like(iou_mat, dtype=bool)
+    if tr_means is not None and det_embs is not None:
+        for r, t_mean in enumerate(tr_means):
+            if t_mean is None:
+                continue
+            for c, d_idx in enumerate(det_indices):
+                d_emb = det_embs[d_idx]
+                if d_emb is not None and d_emb.shape == t_mean.shape:
+                    if float(np.dot(t_mean, d_emb)) < float(min_emb_cosine):
+                        blocked[r, c] = True
+                        cost_mat[r, c] = 10.0
 
     row_ind, col_ind = linear_sum_assignment(cost_mat)
     matched: list[tuple[int, int]] = []
     matched_rows: set[int] = set()
     matched_cols: set[int] = set()
     for r, c in zip(row_ind.tolist(), col_ind.tolist()):
-        if iou_mat[r, c] >= min_iou:
+        if not blocked[r, c] and iou_mat[r, c] >= min_iou:
             matched.append((r, det_indices[c]))
             matched_rows.add(r)
             matched_cols.add(c)
@@ -306,8 +357,183 @@ class WithinCameraTracker:
 
     def close_session(self, session_id: str) -> dict[str, int]:
         stats = self.get_session_stats(session_id)
-        self._pools.pop(session_id, None)
+        pool = self._pools.pop(session_id, None)
+        if pool is not None:
+            for tr in pool.tracks:
+                tr.embedding_samples.clear()
+                tr.cached_outcome = None
+                tr.cached_emb_bytes = None
+            pool.tracks.clear()
         return stats
+
+    def has_active_tracks(self, session_id: str) -> bool:
+        pool = self._pools.get(session_id)
+        if pool is None:
+            return False
+        return any(tr.state in {"tracked", "tentative"} for tr in pool.tracks)
+
+    def collect_reid_skip_candidates(
+        self,
+        session_id: str,
+        *,
+        frame_time_s: float,
+        gallery_seq: int,
+        reid_interval_s: float,
+    ) -> list[tuple[float, float, float, float]]:
+        """Return well-separated predicted boxes for tracks whose identity cache is still fresh."""
+        pool = self._pools.get(session_id)
+        if pool is None or len(pool.tracks) == 0 or reid_interval_s <= 0.0:
+            return []
+        boxes_by_idx: list[tuple[int, np.ndarray, _KalmanBoxTrack]] = []
+        for idx, tr in enumerate(pool.tracks):
+            if tr.state != "tracked":
+                continue
+            boxes_by_idx.append((idx, tr.current_xyxy(), tr))
+        if not boxes_by_idx:
+            return []
+
+        all_boxes = np.stack([item[1] for item in boxes_by_idx], axis=0)
+        iou_mat = compute_iou_matrix(all_boxes, all_boxes) if len(boxes_by_idx) >= 2 else None
+        out: list[tuple[float, float, float, float]] = []
+        for pos, (_idx, box, tr) in enumerate(boxes_by_idx):
+            oc = tr.cached_outcome
+            if oc is None or tr.cached_gallery_seq != int(gallery_seq):
+                continue
+            age = float(frame_time_s) - float(tr.cached_at_s)
+            if age < 0.0 or age >= float(reid_interval_s):
+                continue
+            if getattr(oc, "uncertain", False) or getattr(oc, "ambiguous", False):
+                continue
+            # Safety guard: if ANY other track in pool is close or overlapping, do NOT skip re-ID!
+            crossing = False
+            if len(boxes_by_idx) >= 2 and iou_mat is not None:
+                cxi = (float(box[0]) + float(box[2])) * 0.5
+                cyi = (float(box[1]) + float(box[3])) * 0.5
+                for other_pos, (_oidx, obox, _otr) in enumerate(boxes_by_idx):
+                    if other_pos == pos:
+                        continue
+                    cxj = (float(obox[0]) + float(obox[2])) * 0.5
+                    cyj = (float(obox[1]) + float(obox[3])) * 0.5
+                    dist = float(np.hypot(cxi - cxj, cyi - cyj))
+                    if float(iou_mat[pos, other_pos]) > 0.10 or dist < 0.22:
+                        crossing = True
+                        break
+            if not crossing:
+                out.append((float(box[0]), float(box[1]), float(box[2]), float(box[3])))
+        return out
+
+    def get_cached_reid_outcome(
+        self,
+        session_id: str,
+        local_track_id: int | None,
+        *,
+        gallery_seq: int,
+        frame_time_s: float,
+        reid_interval_s: float,
+    ) -> tuple[Any, bytes | None] | None:
+        if not self.config.enabled or local_track_id is None:
+            return None
+        pool = self._pools.get(session_id)
+        if pool is None:
+            return None
+        tr = next((t for t in pool.tracks if t.local_track_id == int(local_track_id)), None)
+        if tr is None or tr.cached_outcome is None or tr.cached_gallery_seq != int(gallery_seq):
+            return None
+        age = float(frame_time_s) - float(tr.cached_at_s)
+        if age < 0.0 or age >= float(reid_interval_s):
+            return None
+        # Also re-check current track proximity to other tracks post-update
+        if len(pool.tracks) >= 2:
+            box = tr.current_xyxy()
+            cxi = (float(box[0]) + float(box[2])) * 0.5
+            cyi = (float(box[1]) + float(box[3])) * 0.5
+            for otr in pool.tracks:
+                if otr.local_track_id == tr.local_track_id:
+                    continue
+                obox = otr.current_xyxy()
+                cxj = (float(obox[0]) + float(obox[2])) * 0.5
+                cyj = (float(obox[1]) + float(obox[3])) * 0.5
+                if float(np.hypot(cxi - cxj, cyi - cyj)) < 0.22:
+                    return None
+        tr.reid_hits += 1
+        return tr.cached_outcome, tr.cached_emb_bytes
+
+    def set_cached_reid_outcome(
+        self,
+        session_id: str,
+        local_track_id: int | None,
+        *,
+        outcome: Any,
+        emb_bytes: bytes | None,
+        gallery_seq: int,
+        frame_time_s: float,
+    ) -> None:
+        if not self.config.enabled or local_track_id is None:
+            return
+        pool = self._pools.get(session_id)
+        if pool is None:
+            return
+        tr = next((t for t in pool.tracks if t.local_track_id == int(local_track_id)), None)
+        if tr is None:
+            return
+        tr.cached_outcome = outcome
+        tr.cached_emb_bytes = emb_bytes
+        tr.cached_gallery_seq = int(gallery_seq)
+        tr.cached_at_s = float(frame_time_s)
+
+    def evict_person(self, person_id: int) -> int:
+        """Clear any cached identity / embedding aggregation state tied to a person ID."""
+        pid = int(person_id)
+        cleared = 0
+        for pool in self._pools.values():
+            for tr in pool.tracks:
+                oc = tr.cached_outcome
+                if oc is not None and getattr(oc, "best_person_id", None) == pid:
+                    tr.cached_outcome = None
+                    tr.cached_emb_bytes = None
+                    tr.cached_gallery_seq = -1
+                    cleared += 1
+        return cleared
+
+    def record_track_embedding(
+        self,
+        session_id: str,
+        local_track_id: int | None,
+        *,
+        emb_bytes: bytes,
+        det_score: float,
+        face_px: float,
+    ) -> tuple[bytes | None, int]:
+        """Append normalized embedding in memory for a track and return L2-mean vector once >=3 frames exist."""
+        if not self.config.enabled or local_track_id is None:
+            return None, 0
+        pool = self._pools.get(session_id)
+        if pool is None:
+            return None, 0
+        tr = next((t for t in pool.tracks if t.local_track_id == int(local_track_id)), None)
+        if tr is None:
+            return None, 0
+        unit = _extract_unit_embedding(emb_bytes)
+        if unit is None:
+            return None, len(tr.embedding_samples)
+        weight = max(1e-6, float(det_score) * max(1.0, float(face_px)))
+        if tr.embedding_samples and tr.embedding_samples[0][1].shape != unit.shape:
+            tr.embedding_samples.clear()
+        elif tr.embedding_samples:
+            prev_mean = tr.mean_unit_embedding()
+            if prev_mean is not None and float(np.dot(prev_mean, unit)) < float(
+                self.config.track_agg_min_consistency
+            ):
+                # Appearance discontinuity (ID switch across overlapping IoU): reset buffer cleanly.
+                tr.embedding_samples.clear()
+        tr.embedding_samples.append((weight, unit))
+        count = len(tr.embedding_samples)
+        if count < 3:
+            return None, count
+        agg = tr.mean_unit_embedding()
+        if agg is None:
+            return None, count
+        return agg.tobytes(), count
 
     def _evict_oldest_if_capped(self, pool: _SessionTrackPool) -> None:
         cap = max(1, int(self.config.max_active_per_camera))
@@ -376,14 +602,17 @@ class WithinCameraTracker:
                 tr.predict(dt)
 
         det_boxes: list[np.ndarray] = []
+        det_embs: list[np.ndarray | None] = []
         high_indices: list[int] = []
         low_indices: list[int] = []
         for idx, face in enumerate(faces):
             extracted = _extract_box_xyxy(face.get("bbox_norm"))
             if extracted is None:
                 det_boxes.append(np.array([0.0, 0.0, 1e-3, 1e-3], dtype=np.float64))
+                det_embs.append(None)
                 continue
             det_boxes.append(extracted)
+            det_embs.append(_extract_unit_embedding(face.get("embedding_bytes")))
             score = float(face.get("det_score") or 0.0)
             if score >= float(self.config.high_score):
                 high_indices.append(idx)
@@ -399,6 +628,8 @@ class WithinCameraTracker:
             high_indices,
             det_boxes,
             min_iou=float(self.config.match_iou),
+            det_embs=det_embs,
+            min_emb_cosine=float(self.config.track_agg_min_consistency),
         )
         min_cons = int(self.config.min_consecutive)
         matched_track_ids: set[int] = set()
@@ -427,6 +658,8 @@ class WithinCameraTracker:
             low_indices,
             det_boxes,
             min_iou=float(self.config.match_iou),
+            det_embs=det_embs,
+            min_emb_cosine=float(self.config.track_agg_min_consistency),
         )
         for tr_pos, det_idx in matched2:
             tr = active_rem[tr_pos]
@@ -472,6 +705,7 @@ class WithinCameraTracker:
                 captured_at=captured_at,
                 pts_ms=pts_ms,
                 min_consecutive=min_cons,
+                max_emb_frames=int(self.config.track_agg_max_frames),
             )
             pool.tracks.append(new_tr)
             assignments[det_idx] = TrackAssignment(

@@ -1,9 +1,11 @@
 import '@testing-library/jest-dom/vitest'
 import { cleanup } from '@testing-library/react'
 import { afterEach, vi } from 'vitest'
+import { appQueryClient } from '../utils/queryClient'
 
 afterEach(() => {
   cleanup()
+  appQueryClient.clear()
 })
 
 if (typeof window !== 'undefined' && !window.ResizeObserver) {

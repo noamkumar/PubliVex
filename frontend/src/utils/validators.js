@@ -101,9 +101,6 @@ export function validateCameraForm(form, isEditing = false) {
   if (!['CCTV', 'MOBILE'].includes(form.source_type)) {
     errors.source_type = 'Select CCTV or Mobile phone camera.'
   }
-  if (!['LIVE', 'RECORDED'].includes(form.source_mode)) {
-    errors.source_mode = 'Select Live stream or Recorded video upload.'
-  }
   if (!form.facility_id) {
     errors.facility_id = 'Facility is required.'
   }
@@ -111,12 +108,15 @@ export function validateCameraForm(form, isEditing = false) {
     errors.location_id = 'Specific location is required.'
   }
 
-  if (form.source_type === 'CCTV' && form.source_mode === 'LIVE') {
+  if (form.source_type === 'CCTV' && !form.clear_stream) {
     const protocol = form.protocol || 'RTSP'
     if (protocol === 'RTSP') {
-      const urlErr = validateRtspStreamUrl(form.stream_url || '')
-      if (urlErr) {
-        errors.stream_url = urlErr
+      const trimmedUrl = (form.stream_url || '').trim()
+      if (trimmedUrl) {
+        const urlErr = validateRtspStreamUrl(trimmedUrl)
+        if (urlErr) {
+          errors.stream_url = urlErr
+        }
       }
     } else if (protocol === 'ONVIF') {
       const host = (form.host || '').trim()
@@ -129,13 +129,6 @@ export function validateCameraForm(form, isEditing = false) {
       if (!Number.isInteger(port) || port < 1 || port > 65535) {
         errors.port = 'Port must be between 1 and 65535.'
       }
-    }
-  }
-
-  if (form.source_mode === 'RECORDED' && form.uploadFile) {
-    const uploadErr = validateRecordedUploadFile(form.uploadFile)
-    if (uploadErr) {
-      errors.file = uploadErr
     }
   }
 
@@ -165,6 +158,14 @@ export function validateCameraForm(form, isEditing = false) {
   }
 
   return errors
+}
+
+export function isoToLocalDateTimeInput(isoStr) {
+  if (!isoStr || !String(isoStr).trim()) return ''
+  const dt = new Date(isoStr)
+  if (Number.isNaN(dt.getTime())) return ''
+  const pad = (n) => String(n).padStart(2, '0')
+  return `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}-${pad(dt.getDate())}T${pad(dt.getHours())}:${pad(dt.getMinutes())}`
 }
 
 export function localDateTimeInputToIsoWithOffset(localValue) {
@@ -276,22 +277,11 @@ export function validateLocalVideoFile(file) {
   return ''
 }
 
-export function validateFloorPlanFile(file, maxMb = 10) {
-  if (!file) return 'Choose a floor-plan PNG or JPEG image.'
-  const lower = (file.name || '').toLowerCase()
-  if (lower.endsWith('.svg') || file.type === 'image/svg+xml') {
-    return 'SVG files are rejected for security. Upload PNG or JPEG only.'
+export function resolveSafeRedirectTarget(rawTarget, fallback = '/') {
+  if (typeof rawTarget !== 'string') return fallback
+  const trimmed = rawTarget.trim()
+  if (!trimmed.startsWith('/') || trimmed.startsWith('//') || /[\r\n]/.test(trimmed)) {
+    return fallback
   }
-  const validMime = ALLOWED_IMAGE_TYPES.includes(file.type)
-  const validExt = lower.endsWith('.png') || lower.endsWith('.jpg') || lower.endsWith('.jpeg')
-  if (!validMime && !validExt) {
-    return 'Unsupported file type. Upload a PNG or JPEG floor-plan image only.'
-  }
-  if (file.size === 0) {
-    return 'Selected file is empty.'
-  }
-  if (file.size > maxMb * 1024 * 1024) {
-    return `Floor-plan image exceeds ${maxMb} MB maximum limit.`
-  }
-  return ''
+  return trimmed
 }

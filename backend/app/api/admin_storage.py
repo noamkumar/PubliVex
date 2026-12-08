@@ -16,8 +16,8 @@ from app.database.session import get_db
 from app.errors import AppError
 from app.models.biometric import FaceEmbedding, Person
 from app.models.camera import MediaObject
-from app.models.detection import Detection, DetectionReview, SystemSetting
-from app.models.floor_plan import CameraPlacement, FloorPlan, ReportExport
+from app.models.detection import Detection, DetectionReview, DetectionSample, SystemSetting
+from app.models.report import ReportExport
 from app.models.retention import Alert, ErasureRecord, RetentionRun
 from app.models.user import User
 from app.ops.backup import key_fingerprint, list_backups
@@ -45,6 +45,7 @@ class RetentionPolicyPatchRequest(BaseModel):
     audit_log_days: int | None = Field(default=None, ge=30, le=3650)
     alerts_days: int | None = Field(default=None, ge=0, le=3650)
     report_exports_days: int | None = Field(default=None, ge=0, le=3650)
+    detections_days: int | None = Field(default=None, ge=0, le=3650)
     autorun: bool | None = None
     interval_hours: int | None = Field(default=None, ge=1, le=720)
 
@@ -221,11 +222,10 @@ def get_storage_summary(
         "persons": int(db.scalar(select(func.count(Person.id))) or 0),
         "embeddings": int(db.scalar(select(func.count(FaceEmbedding.id))) or 0),
         "detections": int(db.scalar(select(func.count(Detection.id))) or 0),
+        "detection_samples": int(db.scalar(select(func.count(DetectionSample.id))) or 0),
         "reviews": int(db.scalar(select(func.count(DetectionReview.id))) or 0),
         "media_objects": int(db.scalar(select(func.count(MediaObject.id))) or 0),
         "alerts": int(db.scalar(select(func.count(Alert.id))) or 0),
-        "floor_plans": int(db.scalar(select(func.count(FloorPlan.id))) or 0),
-        "camera_placements": int(db.scalar(select(func.count(CameraPlacement.id))) or 0),
         "report_exports": int(db.scalar(select(func.count(ReportExport.id))) or 0),
         "erasure_records": int(db.scalar(select(func.count(ErasureRecord.id))) or 0),
     }
@@ -244,6 +244,7 @@ def get_storage_summary(
                 "embeddings_deleted": e.embeddings_deleted,
                 "media_marked": e.media_marked,
                 "detections_deleted": e.detections_deleted,
+                "samples_deleted": e.samples_deleted,
                 "alerts_deleted": e.alerts_deleted,
                 "db_verified_clean": bool(e.db_verified_clean),
                 "raw_bytes_verified_clean": bool(e.raw_bytes_verified_clean),

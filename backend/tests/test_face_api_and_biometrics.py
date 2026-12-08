@@ -532,8 +532,13 @@ def test_rbac_encryption_search_reenrollment_rollback_and_leakage(
             assert s_pct.status_code == 200
             assert [item["case_ref"] for item in s_pct.json()["items"]] == ["CASE_50.LITERAL"]
 
-            # Hard delete not exposed
-            assert client.delete(f"/api/persons/{p1_id}", headers=admin_hdr).status_code in (404, 405)
+            # Direct hard delete blocked in operational mode (demo exposes simplified DELETE with enroll permission)
+            orig_mode = app.state.mobile_runtime.settings.DEPLOYMENT_MODE
+            app.state.mobile_runtime.settings.DEPLOYMENT_MODE = "operational"
+            try:
+                assert client.delete(f"/api/persons/{p1_id}", headers=admin_hdr).status_code == 403
+            finally:
+                app.state.mobile_runtime.settings.DEPLOYMENT_MODE = orig_mode
 
             # Verify encryption at rest on disk (no JPEG header, decryptable with BIO key only)
             with SessionLocal() as db:

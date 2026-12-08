@@ -1,5 +1,4 @@
 import { useCallback, useMemo, useState } from 'react'
-import { Link } from 'react-router-dom'
 import {
   Activity,
   Building2,
@@ -13,7 +12,6 @@ import {
   Plus,
   Power,
   StopCircle,
-  Upload,
   Users,
   X,
 } from 'lucide-react'
@@ -36,10 +34,12 @@ import {
   setCameraEnabled,
   testCamera,
   updateCameraClock,
-  uploadCameraSource,
+  deleteCamera,
+  eraseCamera,
+  getCameraDeletePreview,
 } from '../services/api'
-import { formatBytes, formatDateTime, formatRelativeTime } from '../utils/formatters'
-import { MAX_MONITORED_CAMERAS, suggestNextCameraCode, validateCameraForm } from '../utils/validators'
+import { formatDateTime, formatRelativeTime } from '../utils/formatters'
+import { suggestNextCameraCode, validateCameraForm } from '../utils/validators'
 
 function buildFacilityHierarchyHelpers(facility) {
   if (!facility) return { levels: [], byId: {} }
@@ -117,7 +117,6 @@ function createInitialForm(facilities, cameras) {
     name: '',
     camera_code: suggestNextCameraCode(cameras),
     source_type: 'CCTV',
-    source_mode: 'LIVE',
     facility_id: firstFac ? String(firstFac.id) : '',
     level_id: firstLevel ? String(firstLevel.id) : '',
     location_id: areas[0] ? String(areas[0].id) : '',
@@ -128,11 +127,11 @@ function createInitialForm(facilities, cameras) {
     port: '80',
     username: '',
     password: '',
+    clear_stream: false,
     sample_fps: '',
     max_frame_side: '',
     clock_offset_seconds: '0',
     clock_note: '',
-    uploadFile: null,
   }
 }
 
@@ -144,7 +143,6 @@ export function CameraManagementPage() {
     q: '',
     status: 'all',
     source_type: 'all',
-    source_mode: 'all',
     facility_id: 'all',
   })
 
@@ -161,7 +159,6 @@ export function CameraManagementPage() {
   const [serverFieldErrors, setServerFieldErrors] = useState({})
   const [activeLimitError, setActiveLimitError] = useState('')
   const [saving, setSaving] = useState(false)
-  const [uploadProgress, setUploadProgress] = useState(null)
 
   const [testingCameraId, setTestingCameraId] = useState(null)
   const [testResult, setTestResult] = useState(null)
@@ -172,6 +169,17 @@ export function CameraManagementPage() {
   const [clockNoteDraft, setClockNoteDraft] = useState('')
   const [clockError, setClockError] = useState('')
   const [clockSaving, setClockSaving] = useState(false)
+
+  const [deleteTarget, setDeleteTarget] = useState(null)
+  const [deletePreview, setDeletePreview] = useState(null)
+  const [deletePreviewLoading, setDeletePreviewLoading] = useState(false)
+  const [deletePreviewError, setDeletePreviewError] = useState('')
+  const [permanentErase, setPermanentErase] = useState(false)
+  const [eraseConfirmCode, setEraseConfirmCode] = useState('')
+  const [eraseReasonCategory, setEraseReasonCategory] = useState('admin_request')
+  const [eraseReason, setEraseReason] = useState('')
+  const [deleteSubmitting, setDeleteSubmitting] = useState(false)
+  const [deleteSubmitError, setDeleteSubmitError] = useState('')
 
   const { streamStates } = useStreamStatus(true)
   const cameraList = useMemo(() => {
@@ -244,27 +252,25 @@ export function CameraManagementPage() {
     setTouched({})
     setServerFieldErrors({})
     setActiveLimitError('')
-    setUploadProgress(null)
     setFormDraft({
       name: cam.name,
       camera_code: cam.camera_id,
       source_type: cam.source_type,
-      source_mode: cam.source_mode,
       facility_id: String(cam.facility.id),
       level_id: String(levelId),
       location_id: String(cam.location.id),
       is_enabled: cam.is_enabled,
-      protocol: cam.source.protocol === 'ONVIF' ? 'ONVIF' : 'RTSP',
-      stream_url: cam.source.protocol === 'RTSP' ? cam.source.masked_url || '' : '',
-      host: cam.source.protocol === 'ONVIF' ? (cam.source.masked_url || '').replace(/^onvif:\/\//, '').split(':')[0] || '' : '',
-      port: cam.source.protocol === 'ONVIF' ? (cam.source.masked_url || '').split(':')[2] || '80' : '80',
+      protocol: cam.source?.protocol === 'ONVIF' ? 'ONVIF' : 'RTSP',
+      stream_url: cam.source?.protocol === 'RTSP' ? cam.source.masked_url || '' : '',
+      host: cam.source?.protocol === 'ONVIF' ? (cam.source.masked_url || '').replace(/^onvif:\/\//, '').split(':')[0] || '' : '',
+      port: cam.source?.protocol === 'ONVIF' ? (cam.source.masked_url || '').split(':')[2] || '80' : '80',
       username: '',
       password: '',
+      clear_stream: false,
       sample_fps: cam.source?.sample_fps ?? '',
       max_frame_side: cam.source?.max_frame_side ?? '',
       clock_offset_seconds: String(cam.clock_offset_seconds ?? 0),
       clock_note: cam.clock_note || '',
-      uploadFile: null,
     })
   }
 
@@ -274,7 +280,6 @@ export function CameraManagementPage() {
     setTouched({})
     setServerFieldErrors({})
     setActiveLimitError('')
-    setUploadProgress(null)
   }
 
   const buildPayload = (overrideEnabled = null) => {
@@ -282,7 +287,6 @@ export function CameraManagementPage() {
     const base = {
       name: form.name.trim(),
       source_type: form.source_type,
-      source_mode: form.source_mode,
       facility_id: Number(form.facility_id),
       location_id: Number(form.location_id),
       is_enabled: enabledVal,
@@ -290,16 +294,29 @@ export function CameraManagementPage() {
     if (!editingCamera) {
       base.camera_code = form.camera_code.trim().toUpperCase()
     }
-    if (form.source_type === 'CCTV' && form.source_mode === 'LIVE') {
-      base.protocol = form.protocol || 'RTSP'
-      if (base.protocol === 'RTSP') {
-        base.stream_url = form.stream_url.trim()
-      } else {
-        base.host = form.host.trim()
+    if (form.source_type === 'CCTV') {
+      const protocol = form.protocol || 'RTSP'
+      const trimmedUrl = (form.stream_url || '').trim()
+      const trimmedHost = (form.host || '').trim()
+      const wantsClear = Boolean(
+        editingCamera &&
+          editingCamera.has_live_stream &&
+          (form.clear_stream || (protocol === 'RTSP' && !trimmedUrl) || (protocol === 'ONVIF' && !trimmedHost)),
+      )
+      if (wantsClear) {
+        base.clear_stream = true
+      } else if (protocol === 'RTSP' && trimmedUrl) {
+        base.protocol = 'RTSP'
+        base.stream_url = trimmedUrl
+        if (form.username.trim()) base.username = form.username.trim()
+        if (form.password) base.password = form.password
+      } else if (protocol === 'ONVIF' && trimmedHost) {
+        base.protocol = 'ONVIF'
+        base.host = trimmedHost
         base.port = Number(form.port || 80)
+        if (form.username.trim()) base.username = form.username.trim()
+        if (form.password) base.password = form.password
       }
-      if (form.username.trim()) base.username = form.username.trim()
-      if (form.password) base.password = form.password
     }
     base.sample_fps = form.sample_fps === '' || form.sample_fps === null ? null : Number(form.sample_fps)
     base.max_frame_side =
@@ -316,13 +333,7 @@ export function CameraManagementPage() {
     setSaving(true)
     try {
       const saved = await saveCamera(buildPayload(overrideEnabled), editingCamera?.id ?? null)
-      if (form.source_mode === 'RECORDED' && form.uploadFile) {
-        setUploadProgress(0)
-        await uploadCameraSource(saved.id, form.uploadFile, setUploadProgress)
-        addToast(`Saved camera ${saved.camera_id} and uploaded recorded video.`, 'success')
-      } else {
-        addToast(`${editingCamera ? 'Updated' : 'Registered'} camera ${saved.camera_id}.`, 'success')
-      }
+      addToast(`${editingCamera ? 'Updated' : 'Registered'} camera ${saved.camera_id}.`, 'success')
       resetForm()
       reload()
     } catch (err) {
@@ -334,7 +345,6 @@ export function CameraManagementPage() {
       addToast(err?.message || 'Unable to save camera.', 'error')
     } finally {
       setSaving(false)
-      setUploadProgress(null)
     }
   }
 
@@ -348,7 +358,6 @@ export function CameraManagementPage() {
       stream_url: true,
       host: true,
       port: true,
-      file: true,
     })
     if (!isValid) return
     await submitCamera()
@@ -439,30 +448,96 @@ export function CameraManagementPage() {
     }
   }
 
+  const openDeleteModal = async (cam) => {
+    setDeleteTarget(cam)
+    setDeletePreview(null)
+    setDeletePreviewError('')
+    setDeletePreviewLoading(true)
+    setPermanentErase(false)
+    setEraseConfirmCode('')
+    setEraseReasonCategory('request')
+    setEraseReason('')
+    setDeleteSubmitError('')
+    try {
+      const preview = await getCameraDeletePreview(cam.id)
+      setDeletePreview(preview)
+    } catch (err) {
+      setDeletePreviewError(err?.message || 'Unable to load camera deletion impact summary.')
+    } finally {
+      setDeletePreviewLoading(false)
+    }
+  }
+
+  const closeDeleteModal = () => {
+    if (deleteSubmitting) return
+    setDeleteTarget(null)
+    setDeletePreview(null)
+    setDeletePreviewError('')
+    setDeleteSubmitError('')
+  }
+
+  const handleConfirmDelete = async (e) => {
+    e.preventDefault()
+    if (!deleteTarget) return
+    setDeleteSubmitError('')
+    setDeleteSubmitting(true)
+    try {
+      if (permanentErase) {
+        const res = await eraseCamera(deleteTarget.id, {
+          confirm_camera_code: eraseConfirmCode.trim().toUpperCase(),
+          reason_category: eraseReasonCategory,
+          reason: eraseReason.trim(),
+        })
+        addToast(
+          `Permanently erased camera (${res.detections_deleted ?? 0} detections, ${res.samples_deleted ?? 0} box samples deleted).`,
+          'success',
+        )
+      } else {
+        await deleteCamera(deleteTarget.id)
+        addToast(`Deleted camera ${deleteTarget.camera_id}. Historical detections remain labeled (deleted camera).`, 'success')
+      }
+      if (editingCamera && editingCamera.id === deleteTarget.id) {
+        resetForm()
+      }
+      setDeleteTarget(null)
+      setDeletePreview(null)
+      reload()
+    } catch (err) {
+      const msg = err?.message || 'Camera deletion failed.'
+      setDeleteSubmitError(msg)
+      addToast(msg, 'error')
+    } finally {
+      setDeleteSubmitting(false)
+    }
+  }
+
   const handleCopyExampleConfig = async () => {
+    const hasConfiguredStream =
+      form.source_type === 'CCTV' &&
+      !form.clear_stream &&
+      (form.protocol === 'ONVIF' ? Boolean((form.host || '').trim()) : Boolean((form.stream_url || '').trim()))
     const example = {
       camera_code: form.camera_code.trim().toUpperCase() || 'CAM-001',
       name: form.name.trim() || 'Camera Name',
       source_type: form.source_type,
-      source_mode: form.source_mode,
       facility_id: Number(form.facility_id) || null,
       location_id: Number(form.location_id) || null,
       location_path: selectedLocationNode?.path || '',
       is_enabled: Boolean(form.is_enabled),
       source:
-        form.source_type === 'CCTV' && form.source_mode === 'LIVE'
-          ? {
-              protocol: form.protocol,
-              masked_url:
-                form.protocol === 'ONVIF'
-                  ? `onvif://${form.host || '192.168.1.10'}:${form.port || 80}`
-                  : form.stream_url || 'rtsp://192.168.1.10:554/stream',
-              username: form.username ? '***' : null,
-              password: '***',
-            }
-          : form.source_mode === 'RECORDED'
-            ? { protocol: 'UPLOAD', file: form.uploadFile?.name || 'sample.mp4' }
-            : { protocol: 'WEBRTC' },
+        form.source_type === 'CCTV'
+          ? hasConfiguredStream
+            ? {
+                protocol: form.protocol,
+                masked_url:
+                  form.protocol === 'ONVIF'
+                    ? `onvif://${form.host || '192.168.1.10'}:${form.port || 80}`
+                    : form.stream_url || 'rtsp://192.168.1.10:554/stream',
+                username: form.username ? '***' : null,
+                password: '***',
+              }
+            : { status: 'No live stream (offline videos only)' }
+          : { protocol: 'WEBRTC' },
     }
     const text = JSON.stringify(example, null, 2)
     if (navigator?.clipboard?.writeText) {
@@ -488,61 +563,31 @@ export function CameraManagementPage() {
       render: (row) => <span className="font-medium text-slate-900">{row.name}</span>,
     },
     {
-      key: 'type_mode',
-      header: 'Type / Mode',
-      render: (row) => (
-        <span className="text-xs text-slate-700">
-          {row.source_type} / {row.source_mode}
-        </span>
-      ),
+      key: 'source_type',
+      header: 'Type',
+      render: (row) => {
+        const noLiveStream =
+          row.source_type === 'CCTV' &&
+          (row.has_live_stream === false ||
+            (row.has_live_stream === undefined && !row.source?.masked_url && row.source_mode !== 'LIVE'))
+        return (
+          <div className="space-y-0.5 text-xs">
+            <span className="font-medium text-slate-800">
+              {row.source_type === 'MOBILE' ? 'Mobile phone' : 'CCTV'}
+            </span>
+            {noLiveStream && (
+              <p className="text-[11px] text-slate-500">
+                {row.stream_status_label || 'No live stream (offline videos only)'}
+              </p>
+            )}
+          </div>
+        )
+      },
     },
     {
       key: 'location',
       header: 'Facility / Location',
       render: (row) => <span className="text-xs text-slate-700">{row.location?.path}</span>,
-    },
-    {
-      key: 'placement',
-      header: 'Floor Plan Placement',
-      render: (row) => {
-        const pl = row.placement
-        if (!pl || pl.status === 'unplaced') {
-          return (
-            <Link
-              to={`/floor-plans?camera=${row.id}`}
-              className="inline-flex items-center rounded-full border border-slate-200 bg-slate-50 px-2 py-0.5 text-[11px] font-medium text-slate-600 hover:bg-slate-100"
-            >
-              Unplaced
-            </Link>
-          )
-        }
-        if (pl.status === 'stale' || pl.status === 'plan_inactive' || pl.status === 'needs_re_placement') {
-          return (
-            <div className="space-y-0.5">
-              <Link
-                to={`/floor-plans?camera=${row.id}`}
-                className="inline-flex items-center rounded-full border border-amber-300 bg-amber-50 px-2 py-0.5 text-[11px] font-semibold text-amber-900 hover:bg-amber-100"
-                title={pl.reason || 'Floor plan placement no longer matches active plan or camera location'}
-              >
-                {pl.status === 'plan_inactive' ? 'Plan inactive' : 'Needs re-placement'}
-              </Link>
-              {pl.floor_plan_name && (
-                <p className="text-[10px] text-slate-500">{pl.floor_plan_name}</p>
-              )}
-            </div>
-          )
-        }
-        return (
-          <div className="space-y-0.5">
-            <Link
-              to={`/floor-plans?camera=${row.id}`}
-              className="inline-flex items-center rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-800 hover:bg-emerald-100"
-            >
-              Placed on {pl.floor_plan_name || `Plan #${pl.floor_plan_id}`}
-            </Link>
-          </div>
-        )
-      },
     },
     {
       key: 'sampling',
@@ -681,6 +726,16 @@ export function CameraManagementPage() {
               <Power className="h-3.5 w-3.5" />
               {row.is_enabled ? 'Disable' : 'Enable'}
             </button>
+            {!row.is_system && (
+              <button
+                type="button"
+                onClick={() => openDeleteModal(row)}
+                aria-label={`Delete ${row.camera_id}`}
+                className="inline-flex items-center gap-1 rounded-md border border-red-300 bg-red-50 px-2.5 py-1 text-xs font-semibold text-red-700 hover:bg-red-100"
+              >
+                Delete
+              </button>
+            )}
           </div>
         )
       },
@@ -696,8 +751,7 @@ export function CameraManagementPage() {
           <div>
             <h2 className="text-sm sm:text-base font-semibold text-slate-900">Camera Registry & Source Configuration</h2>
             <p className="text-xs text-slate-500">
-              Active enabled sources: {enabledCount} / {MAX_MONITORED_CAMERAS} max. Credentials are encrypted at rest and
-              never returned.
+              Active enabled cameras: {enabledCount}. Credentials are encrypted at rest and never returned.
             </p>
           </div>
         </div>
@@ -771,18 +825,6 @@ export function CameraManagementPage() {
                 ],
               },
               {
-                key: 'source_mode',
-                label: 'Mode',
-                type: 'select',
-                value: filters.source_mode,
-                onChange: (val) => setFilters((p) => ({ ...p, source_mode: val })),
-                options: [
-                  { value: 'all', label: 'All modes' },
-                  { value: 'LIVE', label: 'LIVE' },
-                  { value: 'RECORDED', label: 'RECORDED' },
-                ],
-              },
-              {
                 key: 'facility_id',
                 label: 'Facility',
                 type: 'select',
@@ -794,9 +836,7 @@ export function CameraManagementPage() {
                 ],
               },
             ]}
-            onReset={() =>
-              setFilters({ q: '', status: 'all', source_type: 'all', source_mode: 'all', facility_id: 'all' })
-            }
+            onReset={() => setFilters({ q: '', status: 'all', source_type: 'all', facility_id: 'all' })}
           />
 
           <DataTable
@@ -918,20 +958,7 @@ export function CameraManagementPage() {
                   </select>
                 </FormField>
 
-                {/* 4. Video source */}
-                <FormField id="cam-source-mode" label="Video source" required>
-                  <select
-                    id="cam-source-mode"
-                    value={form.source_mode}
-                    onChange={(e) => updateForm({ source_mode: e.target.value })}
-                    className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus:border-sky-500 focus:outline-none"
-                  >
-                    <option value="LIVE">Live stream</option>
-                    <option value="RECORDED">Recorded video upload</option>
-                  </select>
-                </FormField>
-
-                {/* 5. Facility */}
+                {/* 4. Facility */}
                 <FormField
                   id="cam-facility"
                   label="Facility"
@@ -953,7 +980,7 @@ export function CameraManagementPage() {
                   </select>
                 </FormField>
 
-                {/* 6. Floor / Level */}
+                {/* 5. Floor / Level */}
                 <FormField id="cam-level" label="Floor / Level" required>
                   <select
                     id="cam-level"
@@ -970,13 +997,12 @@ export function CameraManagementPage() {
                   </select>
                 </FormField>
 
-                {/* 7. Specific area / Platform */}
+                {/* 6. Specific area / Platform */}
                 <FormField
                   id="cam-area"
                   label="Specific area / Platform"
                   required
                   error={touched.location_id || serverFieldErrors.location_id ? combinedErrors.location_id : ''}
-                  className="sm:col-span-2"
                 >
                   <select
                     id="cam-area"
@@ -1003,164 +1029,135 @@ export function CameraManagementPage() {
                 </FormField>
               </div>
 
-              {/* 8. Conditional Stream URL or Upload */}
-              {form.source_type === 'CCTV' && form.source_mode === 'LIVE' && (
+              {/* 7. Optional CCTV Stream URL or Mobile info */}
+              {form.source_type === 'CCTV' && (
                 <div className="rounded-lg border border-slate-200 bg-slate-50 p-4 space-y-4">
-                  <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                    <FormField id="cam-protocol" label="Stream protocol" required>
-                      <select
-                        id="cam-protocol"
-                        value={form.protocol}
-                        onChange={(e) => updateForm({ protocol: e.target.value })}
-                        className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus:border-sky-500 focus:outline-none"
-                      >
-                        <option value="RTSP">RTSP</option>
-                        <option value="ONVIF">ONVIF</option>
-                      </select>
-                    </FormField>
-
-                    {form.protocol === 'RTSP' ? (
-                      <FormField
-                        id="cam-stream-url"
-                        label="Stream URL"
-                        required
-                        error={touched.stream_url || serverFieldErrors.stream_url ? combinedErrors.stream_url : ''}
-                      >
-                        <input
-                          id="cam-stream-url"
-                          type="text"
-                          value={form.stream_url}
-                          onChange={(e) => {
-                            setTouched((p) => ({ ...p, stream_url: true }))
-                            setServerFieldErrors((p) => ({ ...p, stream_url: '' }))
-                            updateForm({ stream_url: e.target.value })
-                          }}
-                          placeholder="rtsp://192.168.1.50:554/stream1"
-                          className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-mono focus:border-sky-500 focus:outline-none"
-                        />
+                  <p className="text-xs text-slate-600">
+                    Optional live stream configuration. Leave Stream URL blank for cameras used with offline videos only.
+                  </p>
+                  {editingCamera && editingCamera.has_live_stream && (
+                    <label className="flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer">
+                      <input
+                        id="cam-clear-stream"
+                        type="checkbox"
+                        checked={Boolean(form.clear_stream)}
+                        onChange={(e) =>
+                          updateForm({
+                            clear_stream: e.target.checked,
+                            ...(e.target.checked ? { stream_url: '', host: '', username: '', password: '' } : {}),
+                          })
+                        }
+                        className="h-4 w-4 rounded border-slate-300 text-sky-600 focus:ring-sky-500"
+                      />
+                      <span>Remove live stream (use for offline videos only)</span>
+                    </label>
+                  )}
+                  {!form.clear_stream && (
+                    <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                      <FormField id="cam-protocol" label="Stream protocol">
+                        <select
+                          id="cam-protocol"
+                          value={form.protocol}
+                          onChange={(e) => updateForm({ protocol: e.target.value })}
+                          className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus:border-sky-500 focus:outline-none"
+                        >
+                          <option value="RTSP">RTSP</option>
+                          <option value="ONVIF">ONVIF</option>
+                        </select>
                       </FormField>
-                    ) : (
-                      <>
+
+                      {form.protocol === 'RTSP' ? (
                         <FormField
-                          id="cam-onvif-host"
-                          label="ONVIF Host"
-                          required
-                          error={touched.host || serverFieldErrors.host ? combinedErrors.host : ''}
+                          id="cam-stream-url"
+                          label="Stream URL (optional)"
+                          error={touched.stream_url || serverFieldErrors.stream_url ? combinedErrors.stream_url : ''}
+                          helpText="Leave blank for No live stream (offline videos only)"
                         >
                           <input
-                            id="cam-onvif-host"
+                            id="cam-stream-url"
                             type="text"
-                            value={form.host}
+                            value={form.stream_url}
                             onChange={(e) => {
-                              setTouched((p) => ({ ...p, host: true }))
-                              setServerFieldErrors((p) => ({ ...p, host: '' }))
-                              updateForm({ host: e.target.value })
+                              setTouched((p) => ({ ...p, stream_url: true }))
+                              setServerFieldErrors((p) => ({ ...p, stream_url: '' }))
+                              updateForm({ stream_url: e.target.value })
                             }}
-                            placeholder="192.168.1.50"
+                            placeholder="rtsp://192.168.1.50:554/stream1 (optional)"
                             className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-mono focus:border-sky-500 focus:outline-none"
                           />
                         </FormField>
-                        <FormField
-                          id="cam-onvif-port"
-                          label="ONVIF Port"
-                          required
-                          error={touched.port || serverFieldErrors.port ? combinedErrors.port : ''}
-                        >
-                          <input
+                      ) : (
+                        <>
+                          <FormField
+                            id="cam-onvif-host"
+                            label="ONVIF Host"
+                            required
+                            error={touched.host || serverFieldErrors.host ? combinedErrors.host : ''}
+                          >
+                            <input
+                              id="cam-onvif-host"
+                              type="text"
+                              value={form.host}
+                              onChange={(e) => {
+                                setTouched((p) => ({ ...p, host: true }))
+                                setServerFieldErrors((p) => ({ ...p, host: '' }))
+                                updateForm({ host: e.target.value })
+                              }}
+                              placeholder="192.168.1.50"
+                              className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-mono focus:border-sky-500 focus:outline-none"
+                            />
+                          </FormField>
+                          <FormField
                             id="cam-onvif-port"
-                            type="number"
-                            min={1}
-                            max={65535}
-                            value={form.port}
-                            onChange={(e) => {
-                              setTouched((p) => ({ ...p, port: true }))
-                              updateForm({ port: e.target.value })
-                            }}
-                            className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus:border-sky-500 focus:outline-none"
-                          />
-                        </FormField>
-                      </>
-                    )}
+                            label="ONVIF Port"
+                            required
+                            error={touched.port || serverFieldErrors.port ? combinedErrors.port : ''}
+                          >
+                            <input
+                              id="cam-onvif-port"
+                              type="number"
+                              min={1}
+                              max={65535}
+                              value={form.port}
+                              onChange={(e) => {
+                                setTouched((p) => ({ ...p, port: true }))
+                                updateForm({ port: e.target.value })
+                              }}
+                              className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus:border-sky-500 focus:outline-none"
+                            />
+                          </FormField>
+                        </>
+                      )}
 
-                    <FormField id="cam-username" label="Username (optional)">
-                      <input
-                        id="cam-username"
-                        type="text"
-                        autoComplete="off"
-                        value={form.username}
-                        onChange={(e) => updateForm({ username: e.target.value })}
-                        placeholder={editingCamera?.source?.has_credentials ? 'Leave blank to keep current' : 'Optional'}
-                        className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus:border-sky-500 focus:outline-none"
-                      />
-                    </FormField>
+                      <FormField id="cam-username" label="Username (optional)">
+                        <input
+                          id="cam-username"
+                          type="text"
+                          autoComplete="off"
+                          value={form.username}
+                          onChange={(e) => updateForm({ username: e.target.value })}
+                          placeholder={editingCamera?.source?.has_credentials ? 'Leave blank to keep current' : 'Optional'}
+                          className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus:border-sky-500 focus:outline-none"
+                        />
+                      </FormField>
 
-                    <FormField id="cam-password" label="Password (optional, encrypted)">
-                      <input
-                        id="cam-password"
-                        type="password"
-                        autoComplete="new-password"
-                        value={form.password}
-                        onChange={(e) => updateForm({ password: e.target.value })}
-                        placeholder={editingCamera ? 'Leave blank to keep current' : 'Optional'}
-                        className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus:border-sky-500 focus:outline-none"
-                      />
-                    </FormField>
-                  </div>
-                </div>
-              )}
-
-              {form.source_mode === 'RECORDED' && (
-                <div className="rounded-lg border border-slate-200 bg-slate-50 p-4 space-y-3">
-                  <FormField
-                    id="cam-upload-file"
-                    label="Recorded video upload (.mp4, .avi, .mkv, .mov)"
-                    error={touched.file || serverFieldErrors.file ? combinedErrors.file : ''}
-                    helpText="Optional during creation; test requires a valid video file."
-                  >
-                    <label
-                      htmlFor="cam-upload-file"
-                      className="inline-flex w-fit cursor-pointer items-center gap-2 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-100"
-                    >
-                      <Upload className="h-4 w-4 text-sky-600" />
-                      <span>{form.uploadFile ? form.uploadFile.name : 'Choose recorded video file...'}</span>
-                      <input
-                        id="cam-upload-file"
-                        type="file"
-                        accept=".mp4,.avi,.mkv,.mov"
-                        onChange={(e) => {
-                          const picked = e.target.files?.[0] || null
-                          setTouched((p) => ({ ...p, file: true }))
-                          setServerFieldErrors((p) => ({ ...p, file: '' }))
-                          updateForm({ uploadFile: picked })
-                        }}
-                        className="sr-only"
-                      />
-                    </label>
-                  </FormField>
-
-                  {editingCamera?.source?.media && (
-                    <p className="text-xs text-slate-600">
-                      Current media: <span className="font-semibold">{editingCamera.source.media.original_filename}</span> (
-                      {formatBytes(editingCamera.source.media.size_bytes)},{' '}
-                      {editingCamera.source.media.duration_seconds ?? '?'}s)
-                    </p>
-                  )}
-
-                  {uploadProgress !== null && (
-                    <div className="space-y-1">
-                      <div className="flex justify-between text-xs font-medium text-sky-800">
-                        <span>Uploading video...</span>
-                        <span>{uploadProgress}%</span>
-                      </div>
-                      <div className="h-2 w-full rounded-full bg-slate-200 overflow-hidden">
-                        <div className="h-full bg-sky-600 transition-all" style={{ width: `${uploadProgress}%` }} />
-                      </div>
+                      <FormField id="cam-password" label="Password (optional, encrypted)">
+                        <input
+                          id="cam-password"
+                          type="password"
+                          autoComplete="new-password"
+                          value={form.password}
+                          onChange={(e) => updateForm({ password: e.target.value })}
+                          placeholder={editingCamera ? 'Leave blank to keep current' : 'Optional'}
+                          className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus:border-sky-500 focus:outline-none"
+                        />
+                      </FormField>
                     </div>
                   )}
                 </div>
               )}
 
-              {form.source_type === 'MOBILE' && form.source_mode === 'LIVE' && (
+              {form.source_type === 'MOBILE' && (
                 <div className="rounded-lg border border-sky-200 bg-sky-50 px-4 py-3 text-xs font-medium text-sky-900">
                   The operator grants camera permission on the phone (Phase 3)
                 </div>
@@ -1289,7 +1286,7 @@ export function CameraManagementPage() {
                     onChange={(e) => updateForm({ is_enabled: e.target.checked })}
                     className="h-4 w-4 rounded border-slate-300 text-sky-600 focus:ring-sky-500"
                   />
-                  <span>Enable camera (max {MAX_MONITORED_CAMERAS} active sources)</span>
+                  <span>Enable camera</span>
                 </label>
               </div>
 
@@ -1371,9 +1368,9 @@ export function CameraManagementPage() {
                   <dd className="font-medium text-slate-900 text-right">{form.name || '—'}</dd>
                 </div>
                 <div className="flex justify-between gap-2">
-                  <dt className="text-slate-500">Type / Source</dt>
+                  <dt className="text-slate-500">Camera Type</dt>
                   <dd className="font-medium text-slate-900">
-                    {form.source_type} / {form.source_mode}
+                    {form.source_type === 'MOBILE' ? 'Mobile phone' : 'CCTV'}
                   </dd>
                 </div>
                 <div className="flex justify-between gap-2">
@@ -1386,22 +1383,30 @@ export function CameraManagementPage() {
                   <dt className="text-slate-500">Selected Location</dt>
                   <dd className="text-right text-slate-800">{selectedLocationNode?.path || '—'}</dd>
                 </div>
-                {form.source_type === 'CCTV' && form.source_mode === 'LIVE' && (
+                {form.source_type === 'CCTV' && (
                   <>
                     <div>
-                      <dt className="text-slate-500 mb-0.5">Endpoint ({form.protocol})</dt>
+                      <dt className="text-slate-500 mb-0.5">Live Stream</dt>
                       <dd className="rounded bg-slate-50 p-2 font-mono text-[11px] text-slate-700 break-all border border-slate-200">
-                        {form.protocol === 'ONVIF'
-                          ? `onvif://${form.host || 'host'}:${form.port || 80}`
-                          : form.stream_url || 'Not configured'}
+                        {form.clear_stream
+                          ? 'No live stream (offline videos only)'
+                          : form.protocol === 'ONVIF'
+                            ? form.host?.trim()
+                              ? `onvif://${form.host.trim()}:${form.port || 80}`
+                              : 'No live stream (offline videos only)'
+                            : form.stream_url?.trim()
+                              ? form.stream_url.trim()
+                              : 'No live stream (offline videos only)'}
                       </dd>
                     </div>
-                    <div className="flex justify-between gap-2">
-                      <dt className="text-slate-500">Password</dt>
-                      <dd className="font-mono text-slate-700">
-                        {form.password || editingCamera?.source?.has_credentials ? '*** (encrypted)' : 'Not set'}
-                      </dd>
-                    </div>
+                    {(form.protocol === 'ONVIF' ? form.host?.trim() : form.stream_url?.trim()) && !form.clear_stream && (
+                      <div className="flex justify-between gap-2">
+                        <dt className="text-slate-500">Password</dt>
+                        <dd className="font-mono text-slate-700">
+                          {form.password || editingCamera?.source?.has_credentials ? '*** (encrypted)' : 'Not set'}
+                        </dd>
+                      </div>
+                    )}
                   </>
                 )}
               </dl>
@@ -1440,7 +1445,7 @@ export function CameraManagementPage() {
                   Camera Clock Offset — {clockCamera.camera_id}
                 </h3>
                 <p className="text-xs text-slate-500">
-                  {clockCamera.name} ({clockCamera.source_type} / {clockCamera.source_mode})
+                  {clockCamera.name} ({clockCamera.source_type})
                 </p>
               </div>
               <button
@@ -1513,6 +1518,184 @@ export function CameraManagementPage() {
                 className="rounded-lg bg-sky-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-sky-700 disabled:opacity-50"
               >
                 {clockSaving ? 'Saving...' : 'Save Clock Offset'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {deleteTarget && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={`Delete camera ${deleteTarget.camera_id}`}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4"
+        >
+          <form
+            noValidate
+            onSubmit={handleConfirmDelete}
+            className="w-full max-w-lg rounded-xl border border-slate-200 bg-white p-5 shadow-xl space-y-4 max-h-[90vh] overflow-y-auto"
+          >
+            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900">
+                  Delete Camera — {deleteTarget.camera_id}
+                </h3>
+                <p className="text-xs text-slate-500">{deleteTarget.name}</p>
+              </div>
+              <button
+                type="button"
+                disabled={deleteSubmitting}
+                onClick={closeDeleteModal}
+                aria-label="Close delete camera dialog"
+                className="rounded p-1 text-slate-400 hover:bg-slate-100"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            {deletePreviewLoading ? (
+              <LoadingSpinner label="Checking camera history and active sessions..." />
+            ) : deletePreviewError ? (
+              <p role="alert" className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800">
+                {deletePreviewError}
+              </p>
+            ) : deletePreview ? (
+              <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 space-y-2 text-xs">
+                <p className="font-semibold text-slate-800">Records linked to this camera</p>
+                <div className="grid grid-cols-3 gap-2">
+                  <div className="rounded bg-white border border-slate-200 p-2">
+                    <p className="text-slate-500">Detections</p>
+                    <p className="font-mono font-bold text-slate-900">{deletePreview.detections_count ?? 0}</p>
+                  </div>
+                  <div className="rounded bg-white border border-slate-200 p-2">
+                    <p className="text-slate-500">Sessions</p>
+                    <p className="font-mono font-bold text-slate-900">
+                      {deletePreview.sessions_count ?? 0}
+                      {(deletePreview.active_sessions_count ?? 0) > 0
+                        ? ` (${deletePreview.active_sessions_count} active)`
+                        : ''}
+                    </p>
+                  </div>
+                  <div className="rounded bg-white border border-slate-200 p-2">
+                    <p className="text-slate-500">Videos</p>
+                    <p className="font-mono font-bold text-slate-900">{deletePreview.videos_count ?? 0}</p>
+                  </div>
+                </div>
+                <p className="text-slate-600 leading-relaxed">
+                  Deleting removes this camera from lists, panels, selectors, and operator scope, stops any running
+                  sessions, queues camera-only uploaded videos for deletion, frees ID{' '}
+                  <span className="font-mono font-semibold">{deleteTarget.camera_id}</span> for reuse, and keeps
+                  historical detections labeled as <span className="font-semibold">(deleted camera)</span>.
+                </p>
+              </div>
+            ) : null}
+
+            <div className="rounded-lg border border-red-200 bg-red-50/50 p-3 space-y-3">
+              <label className="flex items-start gap-2 text-xs font-medium text-red-900 cursor-pointer">
+                <input
+                  id="cam-permanent-erase"
+                  type="checkbox"
+                  checked={permanentErase}
+                  onChange={(e) => {
+                    setPermanentErase(e.target.checked)
+                    setDeleteSubmitError('')
+                  }}
+                  className="mt-0.5 h-4 w-4 rounded border-red-300 text-red-600 focus:ring-red-500"
+                />
+                <span>
+                  Also permanently delete this camera&apos;s detections, snapshots, samples, tracks, alerts and videos
+                </span>
+              </label>
+
+              {permanentErase && (
+                <div className="space-y-3 border-t border-red-200 pt-3 text-xs">
+                  <p className="text-red-800">
+                    Irreversible action: removes all linked detections, encrypted snapshots, replay box samples, reviews,
+                    tracks, alerts, sessions, and camera-only videos, deletes the camera record, and stores a
+                    counts-only tombstone.
+                  </p>
+                  <div>
+                    <label htmlFor="erase-confirm-code" className="block font-medium text-slate-800 mb-1">
+                      Confirm Camera ID ({deleteTarget.camera_id})
+                    </label>
+                    <input
+                      id="erase-confirm-code"
+                      type="text"
+                      value={eraseConfirmCode}
+                      onChange={(e) => setEraseConfirmCode(e.target.value.toUpperCase())}
+                      placeholder={deleteTarget.camera_id}
+                      className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-mono focus:border-red-500 focus:outline-none"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="erase-reason-category" className="block font-medium text-slate-800 mb-1">
+                      Reason category
+                    </label>
+                    <select
+                      id="erase-reason-category"
+                      value={eraseReasonCategory}
+                      onChange={(e) => setEraseReasonCategory(e.target.value)}
+                      className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus:border-red-500 focus:outline-none"
+                    >
+                      <option value="request">Admin request</option>
+                      <option value="retention_policy">Retention policy</option>
+                      <option value="error_entry">Entered in error</option>
+                      <option value="test_data">Test data cleanup</option>
+                      <option value="court_order">Court / legal order</option>
+                      <option value="other">Other</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label htmlFor="erase-reason-text" className="block font-medium text-slate-800 mb-1">
+                      Reason (min 10 characters, no personal names)
+                    </label>
+                    <textarea
+                      id="erase-reason-text"
+                      rows={2}
+                      value={eraseReason}
+                      onChange={(e) => setEraseReason(e.target.value)}
+                      placeholder="Document administrative reason for permanent erasure..."
+                      className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus:border-red-500 focus:outline-none"
+                    />
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {deleteSubmitError && (
+              <p role="alert" className="text-xs font-medium text-red-700">
+                {deleteSubmitError}
+              </p>
+            )}
+
+            <div className="flex justify-end gap-2 border-t border-slate-100 pt-3">
+              <button
+                type="button"
+                disabled={deleteSubmitting}
+                onClick={closeDeleteModal}
+                className="rounded-lg border border-slate-300 px-3.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={
+                  deleteSubmitting ||
+                  deletePreviewLoading ||
+                  (permanentErase &&
+                    (eraseConfirmCode.trim().toUpperCase() !== deleteTarget.camera_id ||
+                      eraseReason.trim().length < 10))
+                }
+                className="rounded-lg bg-red-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-red-700 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {deleteSubmitting
+                  ? permanentErase
+                    ? 'Erasing...'
+                    : 'Deleting...'
+                  : permanentErase
+                    ? 'Permanently Erase Camera'
+                    : 'Delete Camera'}
               </button>
             </div>
           </form>

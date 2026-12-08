@@ -7,6 +7,8 @@ from app.auth.access import CameraScope, get_camera_scope, require_permission
 from app.auth.security import get_current_user, require_admin
 from app.config import Settings, get_settings
 from app.database.session import get_db
+from app.errors import AppError
+from app.models.camera import Camera
 from app.models.user import User
 from app.schemas.camera import CameraOut
 from app.schemas.processing import (
@@ -32,6 +34,9 @@ async def start_camera_processing(
     runtime: MobileRuntime = Depends(get_mobile_runtime),
 ) -> ProcessingSessionOut:
     scope.require_camera(camera_id)
+    cam = db.get(Camera, camera_id)
+    if cam is not None and getattr(cam, "is_system", False):
+        raise AppError(403, "SYSTEM_CAMERA_READONLY", "System virtual cameras cannot be modified.")
     return await processing_service.start_processing(
         db,
         camera_id=camera_id,
@@ -45,6 +50,7 @@ async def start_camera_processing(
 @router.post("/api/cameras/{camera_id}/processing/stop", response_model=ProcessingStopResponse)
 async def stop_camera_processing(
     camera_id: int,
+    session_id: str | None = Query(default=None),
     current_user: User = Depends(require_permission("processing_control")),
     scope: CameraScope = Depends(get_camera_scope),
     db: Session = Depends(get_db),
@@ -55,6 +61,24 @@ async def stop_camera_processing(
         db,
         camera_id=camera_id,
         actor=current_user,
+        runtime=runtime,
+        session_id=session_id,
+    )
+
+
+@router.post("/api/processing/sessions/{session_id}/stop", response_model=ProcessingStopResponse)
+async def stop_processing_session(
+    session_id: str,
+    current_user: User = Depends(require_permission("processing_control")),
+    scope: CameraScope = Depends(get_camera_scope),
+    db: Session = Depends(get_db),
+    runtime: MobileRuntime = Depends(get_mobile_runtime),
+) -> ProcessingStopResponse:
+    return await processing_service.stop_processing_by_session_id(
+        db,
+        session_id=session_id,
+        actor=current_user,
+        scope=scope,
         runtime=runtime,
     )
 

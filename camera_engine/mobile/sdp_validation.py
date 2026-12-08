@@ -39,6 +39,23 @@ def count_ice_candidates(sdp: str) -> dict[str, int]:
     return counts
 
 
+def count_ice_candidate_families(sdp: str) -> dict[str, int]:
+    """Count ICE candidates by IP family (ipv4/ipv6) and type without retaining IP addresses."""
+    counts: dict[str, int] = {"ipv4": 0, "ipv6": 0}
+    for raw_line in sdp.splitlines():
+        line = raw_line.strip()
+        if not line.startswith("a=candidate:"):
+            continue
+        parts = line.split()
+        if len(parts) >= 5:
+            addr = parts[4]
+            if ":" in addr:
+                counts["ipv6"] += 1
+            elif "." in addr:
+                counts["ipv4"] += 1
+    return counts
+
+
 def validate_sdp_offer(
     sdp: str,
     sdp_type: str,

@@ -73,7 +73,9 @@ class Settings(BaseSettings):
     DEFAULT_SAMPLE_FPS: float = 2.0
     MAX_FRAME_SIDE: int = 960
     FRAME_JPEG_QUALITY: int = 80
-    MAX_CONCURRENT_PROCESSING: int = 4
+    MAX_CONCURRENT_PROCESSING: int = 8
+    MAX_LIVE_PANEL_SESSIONS: int = 4
+    MAX_BATCH_VIDEO_SESSIONS: int = 4
     LIVE_RECONNECT_MAX_SECONDS: float = 30.0
     RTSP_OPEN_TIMEOUT_MS: int = 5000
     RTSP_READ_TIMEOUT_MS: int = 5000
@@ -92,12 +94,13 @@ class Settings(BaseSettings):
     PROBE_MIN_FACE_PX: int = 50
     ANALYSIS_DET_SIZE: int = 640
     MAX_FACES_PER_FRAME: int = 20
-    FACE_WORKERS: int = 1
+    FACE_WORKERS: int = 2
     DEDUP_WINDOW_SECONDS: float = 30.0
     EVIDENCE_REPLACE_MIN_GAIN: float = 0.03
     MAX_EVIDENCE_REPLACEMENTS: int = 5
     EVIDENCE_CROP_MARGIN: float = 0.4
-    EVIDENCE_MAX_SIDE: int = 512
+    EVIDENCE_CONTEXT_MARGIN: float = 0.4
+    EVIDENCE_MAX_SIDE: int = 480
     EVIDENCE_JPEG_QUALITY: int = 90
     EVENT_WRITE_QUEUE_MAX: int = 100
     ANALYSIS_MAILBOX_RECORDED: int = 1
@@ -137,16 +140,13 @@ class Settings(BaseSettings):
     BACKUP_RETENTION_COUNT: int = 7
     BACKUP_MAX_AGE_HOURS: int = 48
 
-    # Phase 9: Live dashboard, alerts, floor plans & reports
+    # Phase 9: Live dashboard, alerts & reports
     ALERT_COOLDOWN_SECONDS: float = 300.0
     ALERT_RECONCILE_INTERVAL_SECONDS: float = 60.0
     ALERT_UNACKED_WARN_SECONDS: int = 300
     OFFLINE_ALERT_GRACE_SECONDS: float = 30.0
     HEALTH_MONITOR_INTERVAL_SECONDS: float = 5.0
     NOTIFY_MAX_CLIENTS: int = 20
-    FLOORPLAN_MAX_MB: int = 10
-    FLOORPLAN_MAX_PIXELS: int = 25_000_000
-    FLOORPLAN_MAX_SIDE: int = 4096
     REPORT_EXPORT_ROLES: str = "admin"
     REPORT_MAX_CSV_ROWS: int = 50000
     REPORT_MAX_PDF_ROWS: int = 2000
@@ -155,6 +155,7 @@ class Settings(BaseSettings):
     DASHBOARD_CACHE_SECONDS: float = 3.0
     RETENTION_ALERTS_DAYS: int = 0
     RETENTION_REPORT_EXPORTS_DAYS: int = 0
+    RETENTION_DETECTIONS_DAYS: int = 0
     PDF_FONT_DIR: str = "./assets/fonts"
 
     # Phase 10A: Security hardening and local deployment
@@ -183,6 +184,29 @@ class Settings(BaseSettings):
     # Phase 10B: Demo experience & live overlay
     DEMO_VIDEO_SAMPLE_FPS: float = 3.0
     PUBLIC_BASE_URL: str = ""
+    PUBLIC_FRONTEND_URL: str = ""
+
+    # Update Pass U1: Short-lived media playback ticket lifetime
+    VIDEO_PLAYBACK_TICKET_MINUTES: int = 15
+
+    # Update Pass U2: OCR time overlay, track embedding aggregation, multi-reference photos
+    OCR_SAMPLE_FRAMES: int = 7
+    OCR_FIT_TOLERANCE_SECONDS: float = 3.0
+    TRACK_AGG_MAX_FRAMES: int = 8
+    # Update Pass U4: plain snapshots, speed gates/caches, thumb cache
+    SNAPSHOT_DRAW_BOX: bool = False
+    GATE_MAX_IDLE_SECONDS: float = 1.0
+    GATE_MOTION_THRESHOLD: float = 0.015
+    FRAME_GATE_ENABLED: bool = True
+    REID_INTERVAL_SECONDS: float = 2.0
+    REID_CACHE_ENABLED: bool = True
+    DETECTOR_PROFILE: str = "balanced"
+    THUMB_CACHE_MB: int = 64
+    MAX_REFERENCE_PHOTOS: int = 5
+
+    # Cooperative shutdown timeouts
+    SHUTDOWN_GRACE_SECONDS: float = 5.0
+    SHUTDOWN_HARD_TIMEOUT_SECONDS: float = 12.0
 
     @staticmethod
     def _resolve_relative(raw: str, anchor: Path) -> Path:
@@ -229,10 +253,6 @@ class Settings(BaseSettings):
         return self.storage_root_path / "reports"
 
     @property
-    def storage_floor_plans_dir(self) -> Path:
-        return self.storage_root_path / "floor_plans"
-
-    @property
     def pdf_font_dir_path(self) -> Path:
         raw = Path(self.PDF_FONT_DIR or "./assets/fonts")
         if not raw.is_absolute():
@@ -256,8 +276,17 @@ class Settings(BaseSettings):
         return raw
 
     @property
+    def effective_public_frontend_url(self) -> str:
+        raw = (self.PUBLIC_FRONTEND_URL or self.PUBLIC_BASE_URL or "").strip().rstrip("/")
+        return raw
+
+    @property
     def cors_origins_list(self) -> list[str]:
-        return [origin.strip() for origin in self.CORS_ORIGINS.split(",") if origin.strip()]
+        origins = [origin.strip() for origin in self.CORS_ORIGINS.split(",") if origin.strip()]
+        public_origin = self.effective_public_frontend_url
+        if public_origin and public_origin not in origins:
+            origins.append(public_origin)
+        return origins
 
     @property
     def ice_stun_urls_list(self) -> list[str]:
@@ -338,8 +367,16 @@ def validate_security_settings(settings: Settings) -> None:
 
     if not (settings.FACE_MODEL_NAME or "").strip():
         raise RuntimeError("FACE_MODEL_NAME cannot be empty.")
-    if (settings.FACE_DEVICE or "").lower() not in {"auto", "cpu", "cuda"}:
-        raise RuntimeError("FACE_DEVICE must be one of: auto, cpu, cuda.")
+    if (settings.FACE_DEVICE or "").lower() not in {"auto", "cpu", "cuda", "directml"}:
+        raise RuntimeError("FACE_DEVICE must be one of: auto, cpu, cuda, directml.")
+    if settings.GATE_MAX_IDLE_SECONDS < 0.0:
+        raise RuntimeError("GATE_MAX_IDLE_SECONDS must be non-negative.")
+    if settings.REID_INTERVAL_SECONDS < 0.0:
+        raise RuntimeError("REID_INTERVAL_SECONDS must be non-negative.")
+    if (settings.DETECTOR_PROFILE or "").lower() not in {"accurate", "balanced", "fast"}:
+        raise RuntimeError("DETECTOR_PROFILE must be one of: accurate, balanced, fast.")
+    if settings.THUMB_CACHE_MB < 0:
+        raise RuntimeError("THUMB_CACHE_MB must be non-negative.")
     if settings.FACE_DET_SIZE < 128 or settings.FACE_DET_SIZE > 2048 or settings.FACE_DET_SIZE % 32 != 0:
         raise RuntimeError("FACE_DET_SIZE must be a multiple of 32 between 128 and 2048.")
     if not (0.1 <= settings.FACE_MIN_DET_SCORE <= 0.99):
@@ -515,12 +552,6 @@ def validate_security_settings(settings: Settings) -> None:
         raise RuntimeError("HEALTH_MONITOR_INTERVAL_SECONDS must be between 0.1 and 3600.")
     if not (1 <= settings.NOTIFY_MAX_CLIENTS <= 500):
         raise RuntimeError("NOTIFY_MAX_CLIENTS must be between 1 and 500.")
-    if not (1 <= settings.FLOORPLAN_MAX_MB <= 100):
-        raise RuntimeError("FLOORPLAN_MAX_MB must be between 1 and 100.")
-    if not (10_000 <= settings.FLOORPLAN_MAX_PIXELS <= 100_000_000):
-        raise RuntimeError("FLOORPLAN_MAX_PIXELS must be between 10000 and 100000000.")
-    if not (256 <= settings.FLOORPLAN_MAX_SIDE <= 16384):
-        raise RuntimeError("FLOORPLAN_MAX_SIDE must be between 256 and 16384.")
     if not settings.report_export_roles_set or not settings.report_export_roles_set.issubset({"admin", "operator"}):
         raise RuntimeError("REPORT_EXPORT_ROLES must contain one or more of: admin, operator.")
     if not (1 <= settings.REPORT_MAX_CSV_ROWS <= 500_000):
@@ -541,6 +572,8 @@ def validate_security_settings(settings: Settings) -> None:
         raise RuntimeError("RETENTION_ALERTS_DAYS must be between 0 and 3650.")
     if settings.RETENTION_REPORT_EXPORTS_DAYS < 0 or settings.RETENTION_REPORT_EXPORTS_DAYS > 3650:
         raise RuntimeError("RETENTION_REPORT_EXPORTS_DAYS must be between 0 and 3650.")
+    if settings.RETENTION_DETECTIONS_DAYS < 0 or settings.RETENTION_DETECTIONS_DAYS > 3650:
+        raise RuntimeError("RETENTION_DETECTIONS_DAYS must be between 0 and 3650.")
 
     if settings.deployment_mode_normalized not in {"demo", "operational"}:
         raise RuntimeError("DEPLOYMENT_MODE must be 'demo' or 'operational'.")
@@ -575,6 +608,24 @@ def validate_security_settings(settings: Settings) -> None:
     pub_url = (settings.PUBLIC_BASE_URL or "").strip()
     if pub_url and not (pub_url.startswith("https://") or pub_url.startswith("http://")):
         raise RuntimeError("PUBLIC_BASE_URL must start with https:// or http:// when configured.")
+    if not (0.5 <= float(settings.SHUTDOWN_GRACE_SECONDS) <= 120.0):
+        raise RuntimeError("SHUTDOWN_GRACE_SECONDS must be between 0.5 and 120.")
+    if not (1.0 <= float(settings.SHUTDOWN_HARD_TIMEOUT_SECONDS) <= 300.0):
+        raise RuntimeError("SHUTDOWN_HARD_TIMEOUT_SECONDS must be between 1 and 300.")
+    if not (1 <= settings.MAX_LIVE_PANEL_SESSIONS <= 16):
+        raise RuntimeError("MAX_LIVE_PANEL_SESSIONS must be between 1 and 16.")
+    if not (1 <= settings.MAX_BATCH_VIDEO_SESSIONS <= 16):
+        raise RuntimeError("MAX_BATCH_VIDEO_SESSIONS must be between 1 and 16.")
+    if not (0.0 <= float(settings.EVIDENCE_CONTEXT_MARGIN) <= 3.0):
+        raise RuntimeError("EVIDENCE_CONTEXT_MARGIN must be between 0.0 and 3.0.")
+    if not (3 <= settings.OCR_SAMPLE_FRAMES <= 30):
+        raise RuntimeError("OCR_SAMPLE_FRAMES must be between 3 and 30.")
+    if not (0.5 <= float(settings.OCR_FIT_TOLERANCE_SECONDS) <= 30.0):
+        raise RuntimeError("OCR_FIT_TOLERANCE_SECONDS must be between 0.5 and 30.0.")
+    if not (1 <= settings.TRACK_AGG_MAX_FRAMES <= 32):
+        raise RuntimeError("TRACK_AGG_MAX_FRAMES must be between 1 and 32.")
+    if not (1 <= settings.MAX_REFERENCE_PHOTOS <= 20):
+        raise RuntimeError("MAX_REFERENCE_PHOTOS must be between 1 and 20.")
 
 
 @lru_cache

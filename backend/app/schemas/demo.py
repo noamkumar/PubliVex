@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from app.schemas.camera import CameraOut
 from app.schemas.detection import LiveOverlaySettingsOut
@@ -46,6 +46,9 @@ class DemoQuickPhoneOut(BaseModel):
     enrolled_person_count: int
     urls: list[DemoPhoneUrlItem]
     qr_url: str
+    lan_ips: list[str] = Field(default_factory=list)
+    phone_path: str = "/mobile-camera?camera=DEMO-PHONE"
+    public_frontend_url: str | None = None
     https_note: str | None = None
     requires_login: bool = True
     camera: CameraOut
@@ -60,11 +63,15 @@ class DemoStatusOut(BaseModel):
     live_overlay: LiveOverlaySettingsOut
     enrolled_person_count: int
     active_camera_count: int
-    max_active_sources: int
+    max_active_sources: int | None = None
     quick_video_camera: CameraOut | None = None
     quick_video_processing: dict[str, Any] | None = None
     quick_phone_camera: CameraOut | None = None
     quick_phone_processing: dict[str, Any] | None = None
     phone_urls: list[DemoPhoneUrlItem]
     phone_qr_url: str
+    lan_ips: list[str] = Field(default_factory=list)
+    phone_path: str = "/mobile-camera?camera=DEMO-PHONE"
+    camera_code: str = "DEMO-PHONE"
+    public_frontend_url: str | None = None
     https_note: str | None = None

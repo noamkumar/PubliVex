@@ -7,9 +7,10 @@ import threading
 import uuid
 from pathlib import Path
 from typing import Any
+import uuid
 
 from fastapi import UploadFile
-from sqlalchemy import func, or_, select
+from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.orm import Session, joinedload
 
 from app.auth.access import CameraScope, load_camera_scope
@@ -21,20 +22,23 @@ from app.database.backend import (
 from app.database.base import to_utc_iso, utc_now
 from app.errors import AppError
 from app.models.camera import Camera, MediaObject, ProtectedConfig, VideoSource
+from app.models.detection import Detection, DetectionSample, Track
 from app.models.facility import Facility, Location
-from app.models.floor_plan import CameraPlacement, FloorPlan
-from app.models.mobile import CameraAssignment
-from app.models.user import User
+from app.models.mobile import CameraAssignment, StreamSession
+from app.models.processing import ProcessingSession
+from app.models.retention import Alert
+from app.models.user import User, UserCameraAccess
 from app.schemas.camera import (
+    CameraArchiveDeleteResponse,
     CameraClockUpdate,
     CameraCreate,
+    CameraDeletePreviewResponse,
     CameraOut,
     CameraTestResponse,
     CameraUpdate,
     FacilityRef,
     LocationRef,
     MediaRef,
-    PlacementRef,
     ProbeDetails,
     SourceOut,
 )
@@ -42,7 +46,7 @@ from app.schemas.mobile import AssignedOperatorOut, StreamSummaryOut
 from app.schemas.processing import ProcessingSummaryOut
 from app.services.audit_service import record_audit_log
 from app.services.facility_service import build_location_path
-from app.services.floorplan_service import evaluate_placement_status
+from app.services.retention_service import purge_pending_media_sync
 from app.storage import InvalidStorageKeyError, MediaStorageError, MediaStore, build_media_store
 from app.services.secrets_service import (
     decrypt_secret_payload,
@@ -60,27 +64,6 @@ UPLOAD_CHUNK_BYTES = 1024 * 1024
 _write_lock = threading.Lock()
 _test_registry_lock = threading.Lock()
 _active_camera_tests: set[int] = set()
-
-
-def _enforce_active_source_limit(
-    db: Session,
-    settings: Settings,
-    will_be_enabled: bool,
-    exclude_camera_id: int | None = None,
-) -> None:
-    if not will_be_enabled:
-        return
-    stmt = select(func.count(Camera.id)).where(Camera.is_enabled.is_(True))
-    if exclude_camera_id is not None:
-        stmt = stmt.where(Camera.id != exclude_camera_id)
-    enabled_count = db.scalar(stmt) or 0
-    if enabled_count >= settings.MAX_ACTIVE_SOURCES:
-        raise AppError(
-            409,
-            "ACTIVE_SOURCE_LIMIT",
-            f"Maximum of {settings.MAX_ACTIVE_SOURCES} enabled cameras reached. Disable another camera or save as disabled.",
-            {"is_enabled": f"Maximum of {settings.MAX_ACTIVE_SOURCES} enabled cameras reached."},
-        )
 
 
 def _validate_location_for_camera(db: Session, facility_id: int | None, location_id: int) -> tuple[Location, Facility]:
@@ -134,8 +117,8 @@ def serialize_camera(
     current_user: User | None = None,
     gateway: Any = None,
     stream_manager: Any = None,
+    analysis_scheduler: Any = None,
     assignments_override: list[tuple[CameraAssignment, User]] | None = None,
-    placement_override: tuple[CameraPlacement | None, FloorPlan | None] | None = None,
 ) -> CameraOut:
     loc = camera.location or db.scalar(select(Location).where(Location.id == camera.location_id))
     assert loc is not None
@@ -205,16 +188,20 @@ def serialize_camera(
 
     processing_out: ProcessingSummaryOut | None = None
     if stream_manager is not None:
-        processing_dict = stream_manager.get_camera_processing_summary(camera.id)
+        processing_dict = dict(stream_manager.get_camera_processing_summary(camera.id) or {})
+        if analysis_scheduler is not None and not processing_dict.get("analysis"):
+            processing_dict["analysis"] = analysis_scheduler.get_camera_analysis_summary(camera.id)
         processing_out = ProcessingSummaryOut(**processing_dict)
 
-    if placement_override is not None:
-        pl_row, fp_row = placement_override
+    if camera.source_type == "MOBILE":
+        has_live_stream = True
+        stream_status_label = "Mobile live stream"
+    elif camera.source_mode == "LIVE" or (vs is not None and vs.protocol in {"RTSP", "ONVIF"} and bool(vs.masked_url)):
+        has_live_stream = True
+        stream_status_label = "Live stream configured"
     else:
-        pl_row = db.scalar(select(CameraPlacement).where(CameraPlacement.camera_id == camera.id))
-        fp_row = db.get(FloorPlan, pl_row.floor_plan_id) if pl_row is not None else None
-    eval_pl = evaluate_placement_status(camera, pl_row, fp_row, by_id)
-    placement_out = PlacementRef(**eval_pl)
+        has_live_stream = False
+        stream_status_label = "No live stream (offline videos only)"
 
     return CameraOut(
         id=camera.id,
@@ -222,7 +209,10 @@ def serialize_camera(
         name=camera.name,
         source_type=camera.source_type,
         source_mode=camera.source_mode,
+        has_live_stream=has_live_stream,
+        stream_status_label=stream_status_label,
         is_enabled=camera.is_enabled,
+        is_system=bool(getattr(camera, "is_system", False)),
         status=effective_status,
         last_tested_at=to_utc_iso(camera.last_tested_at),
         last_test_message=camera.last_test_message,
@@ -237,12 +227,11 @@ def serialize_camera(
         processing=processing_out,
         assigned_operators=assigned_operators,
         is_assigned_to_me=is_assigned_to_me,
-        placement=placement_out,
     )
 
 
-def _load_camera_or_404(db: Session, camera_id: int) -> Camera:
-    cam = db.scalar(
+def _load_camera_or_404(db: Session, camera_id: int, *, include_deleted: bool = False) -> Camera:
+    stmt = (
         select(Camera)
         .options(
             joinedload(Camera.location),
@@ -251,6 +240,9 @@ def _load_camera_or_404(db: Session, camera_id: int) -> Camera:
         )
         .where(Camera.id == camera_id)
     )
+    if not include_deleted:
+        stmt = stmt.where(Camera.deleted_at.is_(None))
+    cam = db.scalar(stmt)
     if not cam:
         raise AppError(404, "CAMERA_NOT_FOUND", "Camera not found.")
     return cam
@@ -267,6 +259,8 @@ def list_cameras(
     current_user: User | None = None,
     gateway: Any = None,
     stream_manager: Any = None,
+    analysis_scheduler: Any = None,
+    include_system: bool = False,
 ) -> list[CameraOut]:
     stmt = (
         select(Camera)
@@ -275,7 +269,10 @@ def list_cameras(
             joinedload(Camera.location),
             joinedload(Camera.video_source).joinedload(VideoSource.upload_media),
         )
+        .where(Camera.deleted_at.is_(None))
     )
+    if not include_system:
+        stmt = stmt.where(Camera.is_system.is_(False))
     if status:
         stmt = stmt.where(Camera.status == status)
     if source_type:
@@ -297,18 +294,6 @@ def list_cameras(
     cameras = list(db.scalars(stmt.order_by(Camera.id.asc())).unique().all())
     cam_ids = [cam.id for cam in cameras]
     assignments_map = _load_assignments_map(db, cam_ids)
-    pl_rows = (
-        list(db.scalars(select(CameraPlacement).where(CameraPlacement.camera_id.in_(cam_ids))).all())
-        if cam_ids
-        else []
-    )
-    fp_ids = sorted({p.floor_plan_id for p in pl_rows})
-    fp_map = (
-        {fp.id: fp for fp in db.scalars(select(FloorPlan).where(FloorPlan.id.in_(fp_ids))).all()}
-        if fp_ids
-        else {}
-    )
-    pl_by_cam = {p.camera_id: (p, fp_map.get(p.floor_plan_id)) for p in pl_rows}
     return [
         serialize_camera(
             db,
@@ -316,8 +301,8 @@ def list_cameras(
             current_user=current_user,
             gateway=gateway,
             stream_manager=stream_manager,
+            analysis_scheduler=analysis_scheduler,
             assignments_override=assignments_map.get(cam.id, []),
-            placement_override=pl_by_cam.get(cam.id, (None, None)),
         )
         for cam in cameras
     ]
@@ -330,6 +315,7 @@ def get_camera(
     current_user: User | None = None,
     gateway: Any = None,
     stream_manager: Any = None,
+    analysis_scheduler: Any = None,
 ) -> CameraOut:
     if current_user is not None:
         load_camera_scope(db, current_user).require_camera(camera_id)
@@ -339,7 +325,79 @@ def get_camera(
         current_user=current_user,
         gateway=gateway,
         stream_manager=stream_manager,
+        analysis_scheduler=analysis_scheduler,
     )
+
+
+def _derive_camera_source_mode(
+    *,
+    source_type: str,
+    requested_mode: str | None,
+    protocol: str | None,
+    stream_url: str | None,
+    host: str | None,
+    clear_stream: bool = False,
+    existing_source: VideoSource | None = None,
+    existing_mode: str | None = None,
+) -> str:
+    if requested_mode is not None:
+        return requested_mode
+    if source_type == "MOBILE":
+        return "LIVE"
+    if clear_stream:
+        return "RECORDED"
+    if stream_url is not None:
+        return "LIVE" if stream_url.strip() else "RECORDED"
+    if host is not None:
+        return "LIVE" if host.strip() else "RECORDED"
+    if existing_source is not None and existing_source.protocol in {"RTSP", "ONVIF"} and existing_source.masked_url:
+        return "LIVE"
+    if protocol == "UPLOAD":
+        return "RECORDED"
+    if existing_mode in {"LIVE", "RECORDED"} and existing_source is None:
+        return existing_mode
+    return "RECORDED"
+
+
+def _collect_camera_exclusive_video_ids(
+    session: Session,
+    *,
+    camera_id: int,
+    video_source: VideoSource | None,
+) -> list[int]:
+    candidate_ids: set[int] = set()
+    if video_source is not None and video_source.upload_media_id is not None:
+        candidate_ids.add(int(video_source.upload_media_id))
+    for mid in session.scalars(
+        select(ProcessingSession.upload_media_id).where(
+            ProcessingSession.camera_id == camera_id,
+            ProcessingSession.upload_media_id.is_not(None),
+        )
+    ).all():
+        if mid is not None:
+            candidate_ids.add(int(mid))
+    if not candidate_ids:
+        return []
+    shared_ids = set(
+        int(x)
+        for x in session.scalars(
+            select(VideoSource.upload_media_id).where(
+                VideoSource.camera_id != camera_id,
+                VideoSource.upload_media_id.in_(candidate_ids),
+            )
+        ).all()
+        if x is not None
+    ) | set(
+        int(x)
+        for x in session.scalars(
+            select(ProcessingSession.upload_media_id).where(
+                ProcessingSession.camera_id != camera_id,
+                ProcessingSession.upload_media_id.in_(candidate_ids),
+            )
+        ).all()
+        if x is not None
+    )
+    return sorted(candidate_ids - shared_ids)
 
 
 def _resolve_source_config(
@@ -421,7 +479,12 @@ def create_camera(
     stream_manager: Any = None,
 ) -> CameraOut:
     with _write_lock, immediate_transaction(db, auto_commit=False):
-        dup = db.scalar(select(Camera).where(func.upper(Camera.camera_code) == payload.camera_code))
+        dup = db.scalar(
+            select(Camera).where(
+                func.upper(Camera.camera_code) == payload.camera_code,
+                Camera.deleted_at.is_(None),
+            )
+        )
         if dup:
             db.rollback()
             raise AppError(
@@ -432,11 +495,18 @@ def create_camera(
             )
 
         _validate_location_for_camera(db, payload.facility_id, payload.location_id)
-        _enforce_active_source_limit(db, settings, payload.is_enabled)
+
+        effective_mode = _derive_camera_source_mode(
+            source_type=payload.source_type,
+            requested_mode=payload.source_mode,
+            protocol=payload.protocol,
+            stream_url=payload.stream_url,
+            host=payload.host,
+        )
 
         protocol, masked_url, has_credentials, secret_payload = _resolve_source_config(
             source_type=payload.source_type,
-            source_mode=payload.source_mode,
+            source_mode=effective_mode,
             protocol=payload.protocol,
             stream_url=payload.stream_url,
             host=payload.host,
@@ -455,13 +525,20 @@ def create_camera(
             protected_ref = pc.id
 
         initial_status = "configured" if payload.is_enabled else "disabled"
-        initial_msg = "No video uploaded" if (payload.source_mode == "RECORDED" and payload.is_enabled) else None
+        if effective_mode == "RECORDED" and payload.is_enabled:
+            initial_msg = (
+                "No video uploaded"
+                if payload.source_mode == "RECORDED"
+                else "No live stream (offline videos only)"
+            )
+        else:
+            initial_msg = None
 
         camera = Camera(
             camera_code=payload.camera_code,
             name=payload.name,
             source_type=payload.source_type,
-            source_mode=payload.source_mode,
+            source_mode=effective_mode,
             location_id=payload.location_id,
             is_enabled=payload.is_enabled,
             status=initial_status,
@@ -518,6 +595,9 @@ def update_camera(
 ) -> CameraOut:
     with _write_lock, immediate_transaction(db, auto_commit=False):
         camera = _load_camera_or_404(db, camera_id)
+        if getattr(camera, "is_system", False):
+            db.rollback()
+            raise AppError(403, "SYSTEM_CAMERA_READONLY", "System virtual cameras cannot be modified.")
 
         if payload.camera_code is not None and payload.camera_code.strip().upper() != camera.camera_code:
             db.rollback()
@@ -534,11 +614,19 @@ def update_camera(
             _validate_location_for_camera(db, target_facility_id, target_location_id)
 
         next_enabled = payload.is_enabled if payload.is_enabled is not None else camera.is_enabled
-        if next_enabled and not camera.is_enabled:
-            _enforce_active_source_limit(db, settings, True, exclude_camera_id=camera.id)
 
         next_type = payload.source_type or camera.source_type
-        next_mode = payload.source_mode or camera.source_mode
+        vs = camera.video_source
+        next_mode = _derive_camera_source_mode(
+            source_type=next_type,
+            requested_mode=payload.source_mode,
+            protocol=payload.protocol,
+            stream_url=payload.stream_url,
+            host=payload.host,
+            clear_stream=bool(getattr(payload, "clear_stream", False)),
+            existing_source=vs,
+            existing_mode=camera.source_mode,
+        )
         if gateway is not None and gateway.get_session_info(camera.id) is not None:
             if next_type != camera.source_type or next_mode != camera.source_mode:
                 db.rollback()
@@ -548,7 +636,7 @@ def update_camera(
                     "Stop or release the active mobile stream before changing camera source type or mode.",
                 )
 
-        stream_changed = any(
+        stream_changed = bool(getattr(payload, "clear_stream", False)) or any(
             v is not None
             for v in (
                 payload.source_type,
@@ -560,20 +648,20 @@ def update_camera(
                 payload.username,
                 payload.password,
             )
-        )
+        ) or (next_type != camera.source_type or next_mode != camera.source_mode)
 
-        vs = camera.video_source
+        old_protected_ref: int | None = vs.protected_config_ref if vs is not None else None
         if stream_changed:
             protocol, masked_url, has_credentials, secret_payload = _resolve_source_config(
                 source_type=next_type,
                 source_mode=next_mode,
                 protocol=payload.protocol,
-                stream_url=payload.stream_url,
-                host=payload.host,
+                stream_url=None if payload.clear_stream else payload.stream_url,
+                host=None if payload.clear_stream else payload.host,
                 port=payload.port,
                 username=payload.username,
                 password=payload.password,
-                existing_source=vs,
+                existing_source=None if payload.clear_stream else vs,
                 settings=settings,
             )
             if vs is None:
@@ -589,6 +677,8 @@ def update_camera(
                 vs.protected_config_ref = pc.id
             else:
                 vs.protected_config_ref = None
+            if old_protected_ref is not None and vs.protected_config_ref != old_protected_ref:
+                db.execute(delete(ProtectedConfig).where(ProtectedConfig.id == old_protected_ref))
             if next_mode != "RECORDED":
                 vs.upload_media_id = None
 
@@ -625,7 +715,14 @@ def update_camera(
         elif stream_changed:
             camera.status = "configured" if camera.is_enabled else "disabled"
             camera.last_tested_at = None
-            camera.last_test_message = "No video uploaded" if (next_mode == "RECORDED" and not vs.upload_media_id) else None
+            if next_mode == "RECORDED" and (vs is None or not vs.upload_media_id):
+                camera.last_test_message = (
+                    "No video uploaded"
+                    if payload.source_mode == "RECORDED"
+                    else "No live stream (offline videos only)"
+                )
+            else:
+                camera.last_test_message = None
 
         old_clock_offset = int(getattr(camera, "clock_offset_seconds", 0) or 0)
         old_clock_note = getattr(camera, "clock_note", None)
@@ -683,6 +780,9 @@ def update_camera_clock(
 ) -> CameraOut:
     with _write_lock, immediate_transaction(db, auto_commit=False):
         camera = _load_camera_or_404(db, camera_id)
+        if getattr(camera, "is_system", False):
+            db.rollback()
+            raise AppError(403, "SYSTEM_CAMERA_READONLY", "System virtual cameras cannot be modified.")
         old_offset = int(getattr(camera, "clock_offset_seconds", 0) or 0)
         old_note = getattr(camera, "clock_note", None)
         camera.clock_offset_seconds = int(payload.clock_offset_seconds)
@@ -719,9 +819,9 @@ def set_camera_enabled(
 ) -> CameraOut:
     with _write_lock, immediate_transaction(db, auto_commit=False):
         camera = _load_camera_or_404(db, camera_id)
-
-        if enabled and not camera.is_enabled:
-            _enforce_active_source_limit(db, settings, True, exclude_camera_id=camera.id)
+        if getattr(camera, "is_system", False):
+            db.rollback()
+            raise AppError(403, "SYSTEM_CAMERA_READONLY", "System virtual cameras cannot be modified.")
 
         camera.is_enabled = enabled
         camera.status = "configured" if enabled else "disabled"
@@ -812,7 +912,12 @@ def run_probe_blocking(
 
     if source_mode == "RECORDED":
         if media_path is None:
-            return ProbeResult(status="error", message="No video uploaded", latency_ms=0, details=None)
+            return ProbeResult(
+                status="configured",
+                message="No live stream (offline videos only)",
+                latency_ms=0,
+                details=None,
+            )
         return validate_recorded_video(media_path, timeout_seconds=timeout_seconds)
 
     # CCTV + LIVE
@@ -927,6 +1032,8 @@ def finalize_camera_test(
 
 def validate_upload_preconditions(db: Session, camera_id: int, filename: str | None) -> tuple[Camera, str]:
     camera = _load_camera_or_404(db, camera_id)
+    if getattr(camera, "is_system", False):
+        raise AppError(403, "SYSTEM_CAMERA_READONLY", "System virtual cameras cannot be modified.")
     if camera.source_mode != "RECORDED":
         raise AppError(
             422,
@@ -998,6 +1105,7 @@ def commit_uploaded_media(
     original_filename: str | None,
     mime_type: str | None,
     duration_seconds: float | None,
+    metadata_json: dict[str, Any] | None = None,
     actor: User,
     settings: Settings,
     gateway: Any = None,
@@ -1033,7 +1141,11 @@ def commit_uploaded_media(
                 size_bytes=stored_media.size_bytes,
                 checksum=stored_media.checksum,
                 original_filename=safe_name,
+                title=safe_name,
                 duration_seconds=duration_seconds,
+                recording_started_at=None,
+                recording_time_unknown=True,
+                metadata_json=metadata_json,
                 is_active=True,
             )
             db.add(media)
@@ -1086,6 +1198,8 @@ def resolve_recorded_video_file(
     store: MediaStore | None = None,
 ) -> tuple[Path, str, int]:
     """Resolve and verify an active uploaded recorded video file for streaming/playback."""
+    from app.services import video_service
+
     camera = _load_camera_or_404(db, camera_id)
     if camera.source_mode != "RECORDED":
         raise AppError(
@@ -1097,22 +1211,314 @@ def resolve_recorded_video_file(
     mo = vs.upload_media if vs else None
     if mo is None or not mo.is_active or mo.delete_state != "active":
         raise AppError(404, "MEDIA_NOT_FOUND", "No active uploaded video file is attached to this camera.")
+    return video_service.resolve_media_video_file_by_object(
+        mo,
+        settings,
+        store=store,
+        require_is_active=True,
+    )
 
-    eff_store = store or build_media_store(settings)
-    try:
-        full_path = eff_store.resolve_path("video", mo.storage_key)
-    except InvalidStorageKeyError as exc:
-        raise AppError(404, "MEDIA_NOT_FOUND", "Video media file not found.") from exc
-    if not full_path.is_file():
-        raise AppError(404, "MEDIA_NOT_FOUND", "Video media file is missing from storage.")
 
-    ext = full_path.suffix.lower()
-    ext_mime = {
-        ".mp4": "video/mp4",
-        ".mov": "video/quicktime",
-        ".avi": "video/x-msvideo",
-        ".mkv": "video/x-matroska",
-    }.get(ext)
-    guessed, _ = mimetypes.guess_type(full_path.name)
-    mime = ext_mime or mo.mime_type or guessed or "video/mp4"
-    return full_path, mime, int(full_path.stat().st_size)
+def get_or_allocate_offline_video_camera(
+    db: Session,
+    *,
+    actor: User,
+    settings: Settings,
+) -> Camera:
+    """Lazily ensure and allocate a free system virtual camera (OFFLINE-VIDEO-1..8) under 'Offline videos'."""
+    _ = settings
+    ACTIVE = ("starting", "running", "reconnecting", "waiting_for_source", "stopping")
+
+    with _write_lock, immediate_transaction(db, auto_commit=False):
+        fac = db.scalar(select(Facility).where(func.lower(Facility.name) == "offline videos"))
+        if fac is None:
+            fac = Facility(
+                name="Offline videos",
+                facility_type="other",
+                address_label="Local Offline Video Library",
+            )
+            db.add(fac)
+            db.flush()
+            record_audit_log(
+                db,
+                user_id=actor.id,
+                action="FACILITY_CREATED",
+                entity_type="facility",
+                entity_id=fac.id,
+                details={"name": fac.name, "facility_type": fac.facility_type, "source": "offline_videos_system"},
+            )
+
+        loc = db.scalar(
+            select(Location).where(
+                Location.facility_id == fac.id,
+                func.lower(Location.name) == "offline library",
+            )
+        )
+        if loc is None:
+            loc = Location(
+                facility_id=fac.id,
+                parent_id=None,
+                name="Offline Library",
+                location_type="room",
+                is_active=True,
+            )
+            db.add(loc)
+            db.flush()
+        elif not loc.is_active:
+            loc.is_active = True
+            db.flush()
+
+        existing = {
+            c.camera_code.upper(): c
+            for c in db.scalars(
+                select(Camera)
+                .options(joinedload(Camera.location), joinedload(Camera.video_source))
+                .where(
+                    Camera.is_system.is_(True),
+                    Camera.deleted_at.is_(None),
+                    Camera.camera_code.like("OFFLINE-VIDEO-%"),
+                )
+            ).unique().all()
+        }
+        busy_ids = set(
+            int(cid)
+            for cid in db.scalars(
+                select(ProcessingSession.camera_id).where(ProcessingSession.status.in_(ACTIVE))
+            ).all()
+        )
+
+        selected: Camera | None = None
+        for idx in range(1, 9):
+            code = f"OFFLINE-VIDEO-{idx}"
+            cam = existing.get(code)
+            if cam is None:
+                cam = Camera(
+                    camera_code=code,
+                    name=f"Offline Video {idx}",
+                    source_type="CCTV",
+                    source_mode="RECORDED",
+                    location_id=loc.id,
+                    is_enabled=True,
+                    is_system=True,
+                    status="configured",
+                    last_test_message="System virtual camera for offline videos",
+                )
+                db.add(cam)
+                db.flush()
+                vs = VideoSource(
+                    camera_id=cam.id,
+                    protocol="UPLOAD",
+                    enabled=True,
+                )
+                db.add(vs)
+                db.flush()
+                selected = cam
+                break
+            if cam.id not in busy_ids:
+                selected = cam
+                break
+
+        if selected is None:
+            selected = existing["OFFLINE-VIDEO-1"]
+
+        db.commit()
+        cam_id = int(selected.id)
+
+    db.expire_all()
+    return _load_camera_or_404(db, cam_id)
+
+
+def get_camera_delete_preview_sync(db: Session, camera_id: int) -> CameraDeletePreviewResponse:
+    camera = _load_camera_or_404(db, camera_id, include_deleted=True)
+    if camera.deleted_at is not None:
+        raise AppError(404, "CAMERA_NOT_FOUND", "Camera not found.")
+
+    active_statuses = ("starting", "running", "reconnecting", "waiting_for_source", "stopping")
+    detections_count = int(
+        db.scalar(select(func.count(Detection.id)).where(Detection.camera_id == camera_id)) or 0
+    )
+    sessions_count = int(
+        db.scalar(select(func.count(ProcessingSession.id)).where(ProcessingSession.camera_id == camera_id)) or 0
+    )
+    active_sessions_count = int(
+        db.scalar(
+            select(func.count(ProcessingSession.id)).where(
+                ProcessingSession.camera_id == camera_id,
+                ProcessingSession.status.in_(active_statuses),
+            )
+        )
+        or 0
+    )
+    tracks_count = int(db.scalar(select(func.count(Track.id)).where(Track.camera_id == camera_id)) or 0)
+    alerts_count = int(db.scalar(select(func.count(Alert.id)).where(Alert.camera_id == camera_id)) or 0)
+    samples_count = int(
+        db.scalar(select(func.count(DetectionSample.id)).where(DetectionSample.camera_id == camera_id)) or 0
+    )
+    exclusive_videos = _collect_camera_exclusive_video_ids(
+        db,
+        camera_id=camera_id,
+        video_source=camera.video_source,
+    )
+    return CameraDeletePreviewResponse(
+        camera_id=camera.id,
+        camera_code=camera.camera_code,
+        name=camera.name,
+        is_system=bool(getattr(camera, "is_system", False)),
+        detections_count=detections_count,
+        sessions_count=sessions_count,
+        active_sessions_count=active_sessions_count,
+        videos_count=len(exclusive_videos),
+        tracks_count=tracks_count,
+        alerts_count=alerts_count,
+        samples_count=samples_count,
+    )
+
+
+def archive_camera_sync(
+    db: Session,
+    *,
+    camera_id: int,
+    actor: User,
+    settings: Settings,
+    store: MediaStore | None = None,
+) -> CameraArchiveDeleteResponse:
+    """Default Delete = archive camera cleanly, free camera_code for reuse, keep detections."""
+    active_statuses = ("starting", "running", "reconnecting", "waiting_for_source", "stopping")
+    stream_active = ("connecting", "connected", "reconnecting")
+    captured_video_ids: list[int] = []
+    result_data: dict[str, Any] = {}
+
+    with _write_lock, immediate_transaction(db, auto_commit=False):
+        camera = _load_camera_or_404(db, camera_id, include_deleted=False)
+        if getattr(camera, "is_system", False):
+            db.rollback()
+            raise AppError(403, "SYSTEM_CAMERA_READONLY", "System virtual cameras cannot be deleted.")
+
+        now = utc_now()
+        original_code = camera.original_code or camera.camera_code
+        suffix = uuid.uuid4().hex[:8]
+        archived_code = f"__DEL_{camera.id}_{suffix}"[:32]
+
+        detections_kept = int(
+            db.scalar(select(func.count(Detection.id)).where(Detection.camera_id == camera.id)) or 0
+        )
+
+        # Ensure any DB processing/stream rows not yet stopped are cleanly transitioned
+        sess_res = db.execute(
+            update(ProcessingSession)
+            .where(
+                ProcessingSession.camera_id == camera.id,
+                ProcessingSession.status.in_(active_statuses),
+            )
+            .values(status="stopped", end_reason="camera_deleted", ended_at=now)
+        )
+        sessions_stopped = int(sess_res.rowcount or 0)
+        db.execute(
+            update(StreamSession)
+            .where(
+                StreamSession.camera_id == camera.id,
+                StreamSession.status.in_(stream_active),
+            )
+            .values(status="ended", end_reason="camera_deleted", ended_at=now)
+        )
+
+        # Clear mobile assignments and restricted camera-scope grants
+        assign_res = db.execute(delete(CameraAssignment).where(CameraAssignment.camera_id == camera.id))
+        assignments_removed = int(assign_res.rowcount or 0)
+        scope_res = db.execute(delete(UserCameraAccess).where(UserCameraAccess.camera_id == camera.id))
+        scope_removed = int(scope_res.rowcount or 0)
+
+        vs = camera.video_source
+        exclusive_video_ids = _collect_camera_exclusive_video_ids(
+            db,
+            camera_id=camera.id,
+            video_source=vs,
+        )
+        captured_video_ids.extend(exclusive_video_ids)
+
+        if exclusive_video_ids:
+            bound_sess_ids = list(
+                db.scalars(
+                    select(ProcessingSession.id).where(
+                        ProcessingSession.camera_id == camera.id,
+                        ProcessingSession.upload_media_id.in_(exclusive_video_ids),
+                    )
+                ).all()
+            )
+            if bound_sess_ids:
+                db.execute(
+                    delete(DetectionSample).where(DetectionSample.processing_session_id.in_(bound_sess_ids))
+                )
+            db.execute(
+                update(ProcessingSession)
+                .where(
+                    ProcessingSession.camera_id == camera.id,
+                    ProcessingSession.upload_media_id.in_(exclusive_video_ids),
+                )
+                .values(upload_media_id=None)
+            )
+            db.execute(
+                update(MediaObject)
+                .where(MediaObject.id.in_(exclusive_video_ids))
+                .values(
+                    delete_state="pending",
+                    is_active=False,
+                    deleted_at=now,
+                    purge_reason="camera_deleted",
+                )
+            )
+
+        if vs is not None:
+            old_protected = vs.protected_config_ref
+            vs.upload_media_id = None
+            vs.masked_url = None
+            vs.has_credentials = False
+            vs.protected_config_ref = None
+            vs.enabled = False
+            if old_protected is not None:
+                db.execute(delete(ProtectedConfig).where(ProtectedConfig.id == old_protected))
+
+        camera.original_code = original_code
+        camera.camera_code = archived_code
+        camera.deleted_at = now
+        camera.deleted_by = actor.id
+        camera.is_enabled = False
+        camera.status = "disabled"
+        camera.last_test_message = "Camera deleted"
+        camera.updated_at = now
+
+        # Strict non-PII audit entry: IDs & counts only (never camera_code, name, or URL)
+        record_audit_log(
+            db,
+            user_id=actor.id,
+            action="camera_deleted",
+            entity_type="camera",
+            entity_id=str(camera.id),
+            details={
+                "camera_id": camera.id,
+                "detections_kept": detections_kept,
+                "sessions_stopped": sessions_stopped,
+                "videos_marked": len(exclusive_video_ids),
+                "assignments_removed": assignments_removed,
+                "scope_removed": scope_removed,
+            },
+        )
+        db.commit()
+
+        result_data = {
+            "deleted": True,
+            "archived": True,
+            "camera_id": camera.id,
+            "original_code": original_code,
+            "detections_kept": detections_kept,
+            "sessions_stopped": sessions_stopped,
+            "videos_marked": len(exclusive_video_ids),
+            "assignments_removed": assignments_removed,
+            "scope_removed": scope_removed,
+        }
+
+    if captured_video_ids:
+        media_store = store or build_media_store(settings)
+        purge_pending_media_sync(db, media_store, media_ids=captured_video_ids)
+
+    return CameraArchiveDeleteResponse(**result_data)

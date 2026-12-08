@@ -2,7 +2,7 @@ import { Inbox } from 'lucide-react'
 
 export function EmptyState({
   title = 'No matching records',
-  description = 'Try adjusting your filters or adding a new demo record.',
+  description = 'Try adjusting your filters or enrolling a reference profile first.',
   icon: Icon = Inbox,
   action = null,
 }) {

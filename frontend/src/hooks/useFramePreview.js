@@ -32,6 +32,8 @@ export function useFramePreview(cameraId, enabled = false, options = {}) {
   onAnalysisRef.current = options?.onAnalysisResult
 
   const activeUrlRef = useRef(null)
+  const latestUnpairedRef = useRef(null)
+  const wsAnalysisEnabledRef = useRef(null)
   const pendingMetaRef = useRef(null)
   const frameCacheRef = useRef([])
   const analysisCacheRef = useRef(new Map())
@@ -65,9 +67,13 @@ export function useFramePreview(cameraId, enabled = false, options = {}) {
     }
 
     if (!enabled || !cameraId || typeof window === 'undefined' || typeof window.WebSocket !== 'function') {
+      wsAnalysisEnabledRef.current = null
+      latestUnpairedRef.current = null
       clearAllUrls()
       return undefined
     }
+    wsAnalysisEnabledRef.current = null
+    latestUnpairedRef.current = null
     if (!getStoredToken()) {
       return undefined
     }
@@ -129,11 +135,12 @@ export function useFramePreview(cameraId, enabled = false, options = {}) {
       const objectUrl = URL.createObjectURL(blob)
       const frameObj = { ...meta, dataUrl: objectUrl }
 
-      if (!analysisEnabledRef.current) {
+      if (!analysisEnabledRef.current && !wsAnalysisEnabledRef.current) {
         if (activeUrlRef.current) {
           safeRevokeUrl(activeUrlRef.current)
         }
         activeUrlRef.current = objectUrl
+        latestUnpairedRef.current = frameObj
         setState((prev) => ({
           ...prev,
           cameraId,
@@ -144,7 +151,19 @@ export function useFramePreview(cameraId, enabled = false, options = {}) {
         return
       }
 
-      if (activeUrlRef.current) {
+      if (latestUnpairedRef.current && latestUnpairedRef.current.dataUrl !== objectUrl) {
+        if (
+          frameCacheRef.current.length === 0 &&
+          latestUnpairedRef.current.dataUrl === activeUrlRef.current
+        ) {
+          frameCacheRef.current.push(latestUnpairedRef.current)
+          activeUrlRef.current = null
+        } else if (activeUrlRef.current) {
+          safeRevokeUrl(activeUrlRef.current)
+          activeUrlRef.current = null
+        }
+        latestUnpairedRef.current = null
+      } else if (activeUrlRef.current) {
         safeRevokeUrl(activeUrlRef.current)
         activeUrlRef.current = null
       }
@@ -167,6 +186,19 @@ export function useFramePreview(cameraId, enabled = false, options = {}) {
       const seq = Number(msg.seq)
       if (!Number.isFinite(seq)) return
       onAnalysisRef.current?.(msg)
+      if (wsAnalysisEnabledRef.current === null) {
+        wsAnalysisEnabledRef.current = true
+      }
+      if (
+        latestUnpairedRef.current &&
+        activeUrlRef.current &&
+        latestUnpairedRef.current.dataUrl === activeUrlRef.current &&
+        !frameCacheRef.current.some((f) => f.seq === latestUnpairedRef.current.seq)
+      ) {
+        frameCacheRef.current.push(latestUnpairedRef.current)
+        activeUrlRef.current = null
+        latestUnpairedRef.current = null
+      }
       const nowMs = Date.now()
       analysisCacheRef.current.set(seq, msg)
       while (analysisCacheRef.current.size > ANALYSIS_MAP_CAP) {
@@ -244,11 +276,15 @@ export function useFramePreview(cameraId, enabled = false, options = {}) {
               } else if (msg?.type === 'analysis_result') {
                 handleAnalysisResult(msg)
               } else if (msg?.type === 'processing_status') {
+                const nextAnalysis = msg.analysis || msg.processing?.analysis || null
+                if (nextAnalysis && typeof nextAnalysis.enabled === 'boolean') {
+                  wsAnalysisEnabledRef.current = nextAnalysis.enabled
+                }
                 setState((prev) => ({
                   ...prev,
                   cameraId,
                   processing: msg.processing || prev.processing,
-                  analysis: msg.analysis || msg.processing?.analysis || prev.analysis,
+                  analysis: nextAnalysis || prev.analysis,
                   error: msg.error_message || '',
                 }))
               }
@@ -289,8 +325,10 @@ export function useFramePreview(cameraId, enabled = false, options = {}) {
       latestFrame: null,
       matchedFrame: null,
       latestAnalysis: null,
+      latestAnalysisAtMs: 0,
       recentCandidates: [],
       processing: null,
+      analysis: null,
       error: '',
     }
   }

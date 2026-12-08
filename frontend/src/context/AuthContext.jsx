@@ -173,15 +173,21 @@ export function AuthProvider({
     [user],
   )
 
-  const reviewPolicy = user?.review_policy || (user?.deployment_mode === 'operational' ? 'required' : 'optional')
+  const reviewPolicy = user?.review_policy || (user?.deployment_mode === 'operational' ? 'required' : 'off')
   const liveOverlay = useMemo(
-    () =>
-      user?.live_overlay || {
-        show_names: user?.deployment_mode !== 'operational',
-        show_score: true,
-        show_no_match_label: user?.deployment_mode !== 'operational',
-        show_landmarks: false,
-      },
+    () => ({
+      show_names: user?.deployment_mode !== 'operational',
+      uncertain_shows_name: user?.deployment_mode !== 'operational',
+      show_score: false,
+      show_no_match_label: false,
+      show_landmarks: false,
+      overlay_style: 'reference',
+      name_bar_size: 'standard',
+      show_unregistered_boxes: false,
+      show_case_type_tag: false,
+      snapshot_draw_box: false,
+      ...(user?.live_overlay || {}),
+    }),
     [user?.live_overlay, user?.deployment_mode],
   )
 

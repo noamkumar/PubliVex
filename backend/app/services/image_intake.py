@@ -30,16 +30,6 @@ class ProcessedFaceImage:
     decode_ms: float
 
 
-@dataclass(frozen=True, slots=True)
-class ProcessedFloorPlanImage:
-    image_bytes: bytes
-    mime_type: str
-    ext: str
-    width: int
-    height: int
-    sha256: str
-
-
 async def stream_image_upload_bytes(upload_file: UploadFile, max_mb: int, *, field_name: str = "photo") -> bytes:
     """Stream upload into a spooled temp file enforcing byte cap without trusting Content-Length."""
     max_bytes = int(max_mb) * 1024 * 1024
@@ -220,55 +210,6 @@ def normalize_and_reencode_image(raw_bytes: bytes, settings: Settings) -> Proces
     )
 
 
-def normalize_and_reencode_floorplan_bytes(raw_bytes: bytes, settings: Settings) -> ProcessedFloorPlanImage:
-    """Validate floor-plan PNG/JPEG, EXIF-orient, resize to FLOORPLAN_MAX_SIDE, and re-encode without metadata."""
-    max_pixels = int(settings.FLOORPLAN_MAX_PIXELS)
-    max_side = int(settings.FLOORPLAN_MAX_SIDE)
-    oriented, orig_format = _decode_exif_oriented_pil(raw_bytes, max_pixels=max_pixels, field_name="file")
-
-    if orig_format == "PNG":
-        target_img = oriented.convert("RGBA" if oriented.mode in {"RGBA", "LA", "P"} else "RGB")
-        mime_type = "image/png"
-        ext = "png"
-    else:
-        target_img = oriented.convert("RGB")
-        mime_type = "image/jpeg"
-        ext = "jpg"
-
-    w, h = target_img.size
-    long_side = max(w, h)
-    if long_side > max_side:
-        scale = max_side / float(long_side)
-        new_w = max(1, int(round(w * scale)))
-        new_h = max(1, int(round(h * scale)))
-        target_img = target_img.resize((new_w, new_h), Image.Resampling.LANCZOS)
-
-    # Fresh Image strips all EXIF, ICC, XMP, and text metadata chunks cleanly
-    clean_img = Image.new(target_img.mode, target_img.size)
-    clean_img.paste(target_img)
-
-    out_buf = io.BytesIO()
-    if orig_format == "PNG":
-        clean_img.save(out_buf, format="PNG", optimize=True)
-    else:
-        clean_img.save(out_buf, format="JPEG", quality=92)
-    out_bytes = out_buf.getvalue()
-    final_w, final_h = clean_img.size
-    return ProcessedFloorPlanImage(
-        image_bytes=out_bytes,
-        mime_type=mime_type,
-        ext=ext,
-        width=final_w,
-        height=final_h,
-        sha256=hashlib.sha256(out_bytes).hexdigest(),
-    )
-
-
 async def intake_uploaded_face_image(upload_file: UploadFile, settings: Settings) -> ProcessedFaceImage:
     raw_bytes = await stream_image_upload_bytes(upload_file, settings.FACE_MAX_UPLOAD_MB, field_name="photo")
     return await asyncio.to_thread(normalize_and_reencode_image, raw_bytes, settings)
-
-
-async def intake_uploaded_floorplan_image(upload_file: UploadFile, settings: Settings) -> ProcessedFloorPlanImage:
-    raw_bytes = await stream_image_upload_bytes(upload_file, settings.FLOORPLAN_MAX_MB, field_name="file")
-    return await asyncio.to_thread(normalize_and_reencode_floorplan_bytes, raw_bytes, settings)

@@ -178,6 +178,8 @@ def test_phase10b_real_browser_quick_start_names_in_boxes_and_policy_flows(tmp_p
                         "-y",
                         "-i",
                         str(raw_clip),
+                        "-filter:v",
+                        "setpts=2.5*PTS",
                         "-c:v",
                         "libx264",
                         "-pix_fmt",
@@ -222,18 +224,17 @@ def test_phase10b_real_browser_quick_start_names_in_boxes_and_policy_flows(tmp_p
                 page.get_by_test_id("getting-started-card").wait_for(state="visible", timeout=15000)
                 page.get_by_test_id("quick-start-card").wait_for(state="visible", timeout=15000)
 
-                # Connect Phone tab renders QR cleanly & MobileCamera preselects ?camera=DEMO-PHONE
-                page.get_by_role("tab", name="Connect Phone").click()
+                # Quick Start Phone renders QR cleanly & MobileCamera preselects ?camera=DEMO-PHONE
                 page.get_by_test_id("quick-phone-btn").click()
                 page.get_by_test_id("quick-phone-qr").wait_for(state="visible", timeout=15000)
                 page.goto(f"{base_url}/mobile-camera?camera=DEMO-PHONE", wait_until="domcontentloaded")
                 page.locator("select").first.wait_for(state="visible", timeout=15000)
 
-                # Settings shows Review Policy (optional, unlocked) and Live Overlay Preferences
+                # Settings shows Review Policy (off, unlocked) and Live Overlay Preferences
                 page.goto(f"{base_url}/settings", wait_until="domcontentloaded")
                 rp_sel = page.get_by_test_id("settings-review-policy")
                 rp_sel.wait_for(state="visible", timeout=15000)
-                assert rp_sel.input_value() == "optional"
+                assert rp_sel.input_value() == "off"
                 assert not rp_sel.is_disabled()
                 page.get_by_test_id("live-overlay-settings-form").wait_for(state="visible", timeout=15000)
 
@@ -257,82 +258,60 @@ def test_phase10b_real_browser_quick_start_names_in_boxes_and_policy_flows(tmp_p
                     save_btn.click()
                     page.get_by_text("Enrolled profile CASE-PW-10B.", exact=False).wait_for(timeout=15000)
 
-                    # Return to Dashboard and run Local Video Quick Start
+                    # Return to Dashboard, switch Panel 1 to Offline video, and upload synthetic video
                     page.goto(f"{base_url}/", wait_until="domcontentloaded")
-                    page.get_by_test_id("quick-start-card").wait_for(state="visible", timeout=15000)
-                    page.get_by_test_id("quick-video-input").set_input_files(str(h264_clip))
+                    page.locator("#panel-select-1").select_option("__OFFLINE_VIDEO__")
+                    page.get_by_test_id("panel-offline-upload-1").set_input_files(str(h264_clip))
 
-                    # Observe green candidate box & exact machine-match tag (retrying Replay once if clip completed fast)
+                    # Observe green candidate box & concise name tag (retrying Replay once if short clip finished fast)
                     lbl = page.get_by_test_id("face-label-candidate").first
                     try:
                         lbl.wait_for(state="visible", timeout=25000)
                     except Exception as first_exc:
-                        replay_btn = page.get_by_role("button", name="Replay").first
-                        if replay_btn.is_visible():
-                            replay_btn.click()
+                        replay_btn = page.get_by_test_id("panel-offline-replay-1")
+                        if replay_btn.count() > 0 and replay_btn.first.is_visible():
+                            replay_btn.first.click()
                         try:
                             lbl.wait_for(state="visible", timeout=15000)
                         except Exception as second_exc:
                             srv_err.flush()
                             srv_out.flush()
                             diag = page.evaluate(
-                                """async () => {
-                                    const p1 = document.querySelector('section[aria-label="Monitoring panel 1"]');
-                                    const qs = document.querySelector('[data-testid="quick-start-card"]');
+                                """() => {
+                                    const p1 = document.querySelector('[data-testid="live-panel-1"]');
                                     const vid = p1 ? p1.querySelector('video') : null;
-                                    const ov = document.querySelector('[data-testid="synced-face-overlay-1"]');
-                                    const tok = sessionStorage.getItem('publivex_access_token') || '';
-                                    let demoRes = null;
-                                    let ovRes = null;
-                                    let detRes = null;
-                                    try {
-                                        const r1 = await fetch('/api/demo/status', { headers: tok ? { Authorization: 'Bearer ' + tok } : {} });
-                                        demoRes = await r1.json();
-                                        const cid = demoRes?.quick_video_camera?.id;
-                                        if (cid) {
-                                            const r2 = await fetch('/api/cameras/' + cid + '/recorded-overlays', { headers: tok ? { Authorization: 'Bearer ' + tok } : {} });
-                                            ovRes = await r2.json();
-                                        }
-                                        const r3 = await fetch('/api/detections', { headers: tok ? { Authorization: 'Bearer ' + tok } : {} });
-                                        detRes = await r3.json();
-                                    } catch (e) { demoRes = String(e); }
+                                    const ov = document.querySelector('[data-testid="offline-face-overlay-1"]');
                                     return {
                                         p1Text: p1 ? p1.innerText : null,
-                                        qsText: qs ? qs.innerText : null,
                                         vid: vid ? { paused: vid.paused, ended: vid.ended, currentTime: vid.currentTime, readyState: vid.readyState, error: vid.error ? vid.error.message : null, src: Boolean(vid.src) } : null,
                                         ovHtml: ov ? ov.innerHTML : null,
-                                        demoQuickVideoProc: demoRes?.quick_video_processing,
-                                        ovFramesCount: ovRes?.frames?.length,
-                                        ovSample: ovRes?.frames?.slice(0, 4),
-                                        detTotal: detRes?.total,
                                     };
                                 }"""
                             )
                             stderr_tail = srv_err_path.read_text(encoding="utf-8", errors="replace")[-3000:]
-                            raise AssertionError(f"Overlay label not visible: {diag}; stderr_tail={stderr_tail}; console={console_errors}") from second_exc
+                            raise AssertionError(f"Offline overlay not visible: {diag}; stderr_tail={stderr_tail}; console={console_errors}") from second_exc
 
                     lbl_txt = lbl.inner_text()
                     assert "Alice Playwright" in lbl_txt
-                    assert "machine match - sim" in lbl_txt
-                    assert "(not a probability)" in lbl_txt
                     assert "%" not in lbl_txt
 
                     body_txt = page.locator("main").inner_text()
-                    assert "Names are machine matches from enrolled faces, not human-verified." in body_txt
+                    assert "Names shown are machine matches from enrolled faces." in body_txt
                     assert not FORBIDDEN_UI_RE.search(body_txt), f"Forbidden UI word found: {body_txt}"
 
-                    # Visit /tracking -> confirm optional-mode caption when unreviewed
+                    # Visit /tracking -> confirm 'off'-mode clean detected sighting wording (zero review text)
                     page.goto(f"{base_url}/tracking", wait_until="domcontentloaded")
-                    page.get_by_text("No human-verified sighting (review is optional in demo mode)", exact=False).wait_for(
+                    page.get_by_text("LAST DETECTED SIGHTING", exact=False).wait_for(
                         state="visible", timeout=15000
                     )
+                    tr_txt = page.locator("main").inner_text()
+                    assert not re.search(r"\b(review|verify|verified|rejected|pending|confirm sighting)\b", tr_txt, re.I)
 
-                    # Clean up Quick Video via UI button
+                    # Return to Dashboard and stop active Offline video session cleanly
                     page.goto(f"{base_url}/", wait_until="domcontentloaded")
-                    clear_btn = page.get_by_test_id("quick-video-clear-btn")
-                    clear_btn.wait_for(state="visible", timeout=15000)
-                    clear_btn.click()
-                    clear_btn.wait_for(state="hidden", timeout=15000)
+                    stop_btn = page.get_by_test_id("panel-stop-processing-1")
+                    if stop_btn.count() > 0 and stop_btn.first.is_visible():
+                        stop_btn.first.click()
 
                 csp_violations.extend(page.evaluate("() => window.__pvxCspViolations || []"))
             finally:

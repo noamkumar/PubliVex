@@ -375,11 +375,101 @@ def test_admin_person_erasure_removes_all_records_files_gallery_and_raw_sqlite_b
             alignment_spec="arcface",
             face_px=120.0,
             det_score=0.92,
-            bbox_json={"x1": 0.1, "y1": 0.1, "x2": 0.3, "y2": 0.4},
+            bbox_json={
+                "x1": 0.123456789012,
+                "y1": 0.2,
+                "x2": 0.4,
+                "y2": 0.6,
+                "bbox_marker": "0.123456789012",
+            },
             review_status="verified",
         )
         db.add(det)
         db.flush()
+
+        import struct
+        from app.models.detection import DetectionSample
+
+        bbox_marker_str = "0.123456789012"
+        bbox_marker_val = 0.123456789012
+        det_keep = Detection(
+            person_id=p_keep.id,
+            case_ref_snapshot=p_keep.case_ref,
+            camera_id=cam["id"],
+            location_id=cam["location"]["id"],
+            camera_code_snapshot=cam["camera_id"],
+            camera_name_snapshot=cam["name"],
+            facility_snapshot=cam["facility"]["name"],
+            location_path_snapshot=cam["location"]["path"],
+            processing_session_id="s-era-1",
+            event_time=utc_now(),
+            timestamp_source="recording_start",
+            ingested_at=utc_now(),
+            similarity_score=0.91,
+            threshold_used=0.55,
+            model_name="buffalo_l/w600k_r50",
+            model_version="v1",
+            detector_version="det",
+            alignment_spec="arcface",
+            face_px=110.0,
+            det_score=0.90,
+            bbox_json={"x1": 0.5, "y1": 0.5, "x2": 0.7, "y2": 0.8},
+            review_status="verified",
+        )
+        db.add(det_keep)
+        db.flush()
+
+        smp_target_1 = DetectionSample(
+            processing_session_id="s-era-1",
+            camera_id=cam["id"],
+            person_id=p_target.id,
+            detection_id=det.id,
+            video_time_ms=100.0,
+            frame_index=1,
+            kind="candidate",
+            score=0.92,
+            ambiguous=False,
+            uncertain=False,
+            bbox_x1=bbox_marker_val,
+            bbox_y1=0.2,
+            bbox_x2=0.4,
+            bbox_y2=0.6,
+        )
+        smp_target_2 = DetectionSample(
+            processing_session_id="s-era-1",
+            camera_id=cam["id"],
+            person_id=None,
+            detection_id=det.id,
+            video_time_ms=200.0,
+            frame_index=2,
+            kind="candidate",
+            score=0.91,
+            ambiguous=False,
+            uncertain=False,
+            bbox_x1=bbox_marker_val,
+            bbox_y1=0.25,
+            bbox_x2=0.45,
+            bbox_y2=0.65,
+        )
+        smp_keep = DetectionSample(
+            processing_session_id="s-era-1",
+            camera_id=cam["id"],
+            person_id=p_keep.id,
+            detection_id=det_keep.id,
+            video_time_ms=350.0,
+            frame_index=3,
+            kind="candidate",
+            score=0.91,
+            ambiguous=False,
+            uncertain=False,
+            bbox_x1=0.5,
+            bbox_y1=0.5,
+            bbox_x2=0.7,
+            bbox_y2=0.8,
+        )
+        db.add_all([smp_target_1, smp_target_2, smp_keep])
+        db.flush()
+        smp_keep_id = smp_keep.id
 
         trk = Track(processing_session_id="s-era-1", camera_id=cam["id"], local_track_id=1)
         db.add(trk)
@@ -424,6 +514,7 @@ def test_admin_person_erasure_removes_all_records_files_gallery_and_raw_sqlite_b
         preview = get_person_erasure_preview_sync(db, p_target_id)
         assert preview["embeddings_count"] == 1
         assert preview["detections_count"] == 1
+        assert preview["samples_count"] == 2
         assert preview["media_count"] == 2
         assert preview["reviews_count"] == 1
 
@@ -486,6 +577,7 @@ def test_admin_person_erasure_removes_all_records_files_gallery_and_raw_sqlite_b
         assert erase_res["embeddings_deleted"] == 1
         assert erase_res["media_marked"] == 2
         assert erase_res["detections_deleted"] == 1
+        assert erase_res["samples_deleted"] == 2
         assert erase_res["reviews_deleted"] == 1
         assert erase_res["tracks_deleted"] == 1
         assert erase_res["media_files_purged"] == 2
@@ -499,15 +591,20 @@ def test_admin_person_erasure_removes_all_records_files_gallery_and_raw_sqlite_b
         assert db.get(Person, p_keep_id) is not None
         assert db.get(Track, trk_id) is None
         assert db.get(Detection, det_id) is None
+        assert db.scalar(select(func.count(DetectionSample.id)).where(DetectionSample.person_id == p_target_id)) == 0
+        assert db.scalar(select(func.count(DetectionSample.id)).where(DetectionSample.detection_id == det_id)) == 0
+        assert db.get(DetectionSample, smp_keep_id) is not None
         assert not store.exists("reference_face", ref_obj.storage_key)
         assert not store.exists("detection_evidence", ev_obj.storage_key)
 
         # Tombstone stores 'redacted' only; tombstone & audit log contain ZERO personal data or reason markers
         tomb = db.scalar(select(ErasureRecord).where(ErasureRecord.erasure_ref == erase_res["erasure_ref"]))
         assert tomb is not None
+        assert tomb.samples_deleted == 2
         assert tomb.reason == "redacted"
         aud = db.scalar(select(AuditLog).where(AuditLog.action == "person_erased", AuditLog.entity_id == tomb.erasure_ref))
         assert aud is not None
+        assert aud.details["samples_deleted"] == 2
         for marker in (
             secret_case_ref,
             secret_name,
@@ -516,20 +613,26 @@ def test_admin_person_erasure_removes_all_records_files_gallery_and_raw_sqlite_b
             ev_obj.storage_key,
             reason_ascii_marker,
             reason_telugu_marker,
+            bbox_marker_str,
         ):
             assert marker not in str(aud.details or "")
             assert marker not in (tomb.reason or "")
 
-    # Independent raw file & WAL byte scan in UTF-8 (seeded person markers + typed ASCII/Telugu reason markers)
-    all_scan_tokens = (
-        secret_case_ref,
-        secret_name,
-        secret_notes,
-        ref_obj.storage_key,
-        ev_obj.storage_key,
-        reason_ascii_marker,
-        reason_telugu_marker,
-    )
+    # Independent raw file & WAL byte scan in UTF-8 + IEEE-754 float64 for seeded markers
+    all_scan_needles: dict[str, bytes] = {
+        tok: tok.encode("utf-8")
+        for tok in (
+            secret_case_ref,
+            secret_name,
+            secret_notes,
+            ref_obj.storage_key,
+            ev_obj.storage_key,
+            reason_ascii_marker,
+            reason_telugu_marker,
+            bbox_marker_str,
+        )
+    }
+    all_scan_needles["bbox_marker_f64_be"] = struct.pack(">d", bbox_marker_val)
     wal_file = Path(f"{db_file}-wal")
     scan_summary = {}
     for p_scan in (db_file, wal_file):
@@ -537,7 +640,7 @@ def test_admin_person_erasure_removes_all_records_files_gallery_and_raw_sqlite_b
             scan_summary[p_scan.name] = {"exists": False, "bytes": 0, "hits": {}}
             continue
         blob = p_scan.read_bytes()
-        hits = {tok: blob.count(tok.encode("utf-8")) for tok in all_scan_tokens}
+        hits = {tok: blob.count(needle) for tok, needle in all_scan_needles.items()}
         scan_summary[p_scan.name] = {"exists": True, "bytes": len(blob), "hits": hits}
         for tok, cnt in hits.items():
             assert cnt == 0, f"Found {cnt} raw bytes match for {tok!r} in {p_scan.name}"
@@ -724,3 +827,552 @@ def test_phase8_transaction_fault_injection_and_erase_race(app_ctx, tmp_path: Pa
     assert set(store.list_keys("detection_evidence")) == files_before
     with SessionLocal() as db:
         assert db.scalar(select(func.count(Detection.id)).where(Detection.case_ref_snapshot == "CASE-FLT-1")) == 0
+
+
+
+def test_retention_detection_samples_lifecycle_and_rbac(app_ctx, tmp_path: Path, monkeypatch) -> None:
+    """Enforce detection_samples retention lifecycle: (a) with detection, (b) with video, (c) orphaned, evidence-only keep, crash & RBAC."""
+    import sqlite3
+    from datetime import datetime, timedelta, timezone
+    from sqlalchemy import text as _sa_text
+    from app.models.biometric import Person
+    from app.models.camera import MediaObject
+    from app.models.detection import Detection, DetectionSample
+    from app.models.processing import ProcessingSession
+    from app.services.retention_service import (
+        evaluate_retention_dry_run_sync,
+        execute_retention_sync,
+        purge_pending_media_sync,
+    )
+    from tests.test_phase6_api_review_and_privacy import _setup_site_and_camera
+
+    client: TestClient = app_ctx["client"]
+    SessionLocal = app_ctx["SessionLocal"]
+    settings = app_ctx["settings"]
+    admin_hdr = auth_header(client, "admin", "admin123")
+    op_hdr = auth_header(client, "operator", "operator123")
+
+    # RBAC: operator cannot configure, dry-run, or execute retention
+    assert client.put("/api/admin/retention", headers=op_hdr, json={"detections_days": 20}).status_code == 403
+    assert client.post("/api/admin/retention/dry-run", headers=op_hdr).status_code == 403
+    assert (
+        client.post("/api/admin/retention/execute", headers=op_hdr, json={"confirm_phrase": "RUN RETENTION"}).status_code
+        == 403
+    )
+
+    # Admin configures retention policy including detections_days=20
+    put_res = client.put(
+        "/api/admin/retention",
+        headers=admin_hdr,
+        json={
+            "evidence_unverified_days": 5,
+            "evidence_verified_days": 180,
+            "evidence_rejected_days": 7,
+            "uploaded_video_days": 10,
+            "detections_days": 20,
+        },
+    )
+    assert put_res.status_code == 200, put_res.text
+    assert put_res.json()["policy"]["detections_days"] == 20
+
+    _, _, cam = _setup_site_and_camera(client, admin_hdr, code="CAM-RETDS", source_mode="RECORDED")
+    store = build_media_store(settings)
+    store.ensure_dirs()
+
+    t0 = datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)
+    vid_stay_obj = store.put_bytes("video", b"\x00\x00\x00\x18ftypmp42stay-active", ext="mp4")
+    vid_exp_obj = store.put_bytes("video", b"\x00\x00\x00\x18ftypmp42expired-vid", ext="mp4")
+    ev_keep_obj = store.put_bytes("detection_evidence", b"enc-evidence-crop-stays-only-crop-expires")
+    ev_detexp_obj = store.put_bytes("detection_evidence", b"enc-evidence-crop-of-expired-det")
+
+    with SessionLocal() as db:
+        admin_user = db.scalar(select(User).where(User.username == "admin"))
+        assert admin_user is not None
+        p = Person(
+            case_ref="CASE-RETDS-1",
+            display_name="Retention Sample Person",
+            case_type="missing_child",
+            status="active",
+            created_by=admin_user.id,
+            created_at=t0,
+        )
+        db.add(p)
+        db.flush()
+
+        mo_vid_stay = MediaObject(
+            storage_key=vid_stay_obj.storage_key,
+            media_type="video",
+            mime_type="video/mp4",
+            size_bytes=vid_stay_obj.size_bytes,
+            checksum=vid_stay_obj.checksum,
+            original_filename="stay.mp4",
+            is_encrypted=False,
+            delete_state="active",
+            is_active=True,
+            created_at=t0 + timedelta(days=15),
+        )
+        mo_vid_exp = MediaObject(
+            storage_key=vid_exp_obj.storage_key,
+            media_type="video",
+            mime_type="video/mp4",
+            size_bytes=vid_exp_obj.size_bytes,
+            checksum=vid_exp_obj.checksum,
+            original_filename="expired.mp4",
+            is_encrypted=False,
+            delete_state="active",
+            is_active=True,
+            created_at=t0,
+        )
+        mo_ev_keep = MediaObject(
+            storage_key=ev_keep_obj.storage_key,
+            media_type="detection_evidence",
+            mime_type="application/octet-stream",
+            size_bytes=ev_keep_obj.size_bytes,
+            checksum=ev_keep_obj.checksum,
+            is_encrypted=True,
+            delete_state="active",
+            is_active=True,
+            created_at=t0 + timedelta(days=2),
+        )
+        mo_ev_detexp = MediaObject(
+            storage_key=ev_detexp_obj.storage_key,
+            media_type="detection_evidence",
+            mime_type="application/octet-stream",
+            size_bytes=ev_detexp_obj.size_bytes,
+            checksum=ev_detexp_obj.checksum,
+            is_encrypted=True,
+            delete_state="active",
+            is_active=True,
+            created_at=t0,
+        )
+        db.add_all([mo_vid_stay, mo_vid_exp, mo_ev_keep, mo_ev_detexp])
+        db.flush()
+
+        sess_stay = ProcessingSession(
+            id="sess-retds-stay",
+            camera_id=cam["id"],
+            source_type="CCTV",
+            source_mode="RECORDED",
+            upload_media_id=mo_vid_stay.id,
+            status="completed",
+            sample_fps=2.0,
+            max_frame_side=960,
+            started_at=t0 + timedelta(days=15),
+            ended_at=t0 + timedelta(days=15),
+            started_by=admin_user.id,
+        )
+        sess_exp = ProcessingSession(
+            id="sess-retds-exp",
+            camera_id=cam["id"],
+            source_type="CCTV",
+            source_mode="RECORDED",
+            upload_media_id=mo_vid_exp.id,
+            status="completed",
+            sample_fps=2.0,
+            max_frame_side=960,
+            started_at=t0,
+            ended_at=t0,
+            started_by=admin_user.id,
+        )
+        db.add_all([sess_stay, sess_exp])
+        db.flush()
+
+        # 1) Detection whose crop expires at t0+8d, while Detection & active video survive past t0+21d
+        det_ev_only = Detection(
+            person_id=p.id,
+            case_ref_snapshot=p.case_ref,
+            camera_id=cam["id"],
+            location_id=cam["location"]["id"],
+            camera_code_snapshot=cam["camera_id"],
+            camera_name_snapshot=cam["name"],
+            facility_snapshot=cam["facility"]["name"],
+            location_path_snapshot=cam["location"]["path"],
+            processing_session_id=sess_stay.id,
+            media_id=mo_ev_keep.id,
+            evidence_state="active",
+            event_time=t0 + timedelta(days=2),
+            timestamp_source="recording_start",
+            ingested_at=t0 + timedelta(days=2),
+            similarity_score=0.90,
+            threshold_used=0.55,
+            model_name="buffalo_l/w600k_r50",
+            model_version="v1",
+            detector_version="det",
+            alignment_spec="arcface",
+            face_px=120.0,
+            det_score=0.95,
+            bbox_json={"x1": 0.1, "y1": 0.1, "x2": 0.3, "y2": 0.3},
+            review_status="pending",
+            created_at=t0 + timedelta(days=2),
+        )
+        # 2) Recent Detection recorded on expiring video -> Detection survives video purge, samples deleted!
+        det_recent_on_exp_vid = Detection(
+            person_id=p.id,
+            case_ref_snapshot=p.case_ref,
+            camera_id=cam["id"],
+            location_id=cam["location"]["id"],
+            camera_code_snapshot=cam["camera_id"],
+            camera_name_snapshot=cam["name"],
+            facility_snapshot=cam["facility"]["name"],
+            location_path_snapshot=cam["location"]["path"],
+            processing_session_id=sess_exp.id,
+            media_id=None,
+            evidence_state="purged",
+            event_time=t0 + timedelta(days=19),
+            timestamp_source="recording_start",
+            ingested_at=t0 + timedelta(days=19),
+            similarity_score=0.88,
+            threshold_used=0.55,
+            model_name="buffalo_l/w600k_r50",
+            model_version="v1",
+            detector_version="det",
+            alignment_spec="arcface",
+            face_px=110.0,
+            det_score=0.91,
+            bbox_json={"x1": 0.2, "y1": 0.2, "x2": 0.4, "y2": 0.4},
+            review_status="verified",
+            created_at=t0 + timedelta(days=19),
+        )
+        # 3) Expired Detection (t0) -> expires at t0+21d together with its sample (a)
+        det_exp = Detection(
+            person_id=p.id,
+            case_ref_snapshot=p.case_ref,
+            camera_id=cam["id"],
+            location_id=cam["location"]["id"],
+            camera_code_snapshot=cam["camera_id"],
+            camera_name_snapshot=cam["name"],
+            facility_snapshot=cam["facility"]["name"],
+            location_path_snapshot=cam["location"]["path"],
+            processing_session_id=sess_stay.id,
+            media_id=mo_ev_detexp.id,
+            evidence_state="active",
+            event_time=t0,
+            timestamp_source="recording_start",
+            ingested_at=t0,
+            similarity_score=0.86,
+            threshold_used=0.55,
+            model_name="buffalo_l/w600k_r50",
+            model_version="v1",
+            detector_version="det",
+            alignment_spec="arcface",
+            face_px=100.0,
+            det_score=0.89,
+            bbox_json={"x1": 0.3, "y1": 0.3, "x2": 0.5, "y2": 0.5},
+            review_status="verified",
+            created_at=t0,
+        )
+        db.add_all([det_ev_only, det_recent_on_exp_vid, det_exp])
+        db.flush()
+
+        s_ev_only = DetectionSample(
+            processing_session_id=sess_stay.id,
+            camera_id=cam["id"],
+            person_id=p.id,
+            detection_id=det_ev_only.id,
+            video_time_ms=100.0,
+            frame_index=1,
+            kind="candidate",
+            score=0.90,
+            bbox_x1=0.1,
+            bbox_y1=0.1,
+            bbox_x2=0.3,
+            bbox_y2=0.3,
+        )
+        s_det_exp = DetectionSample(
+            processing_session_id=sess_stay.id,
+            camera_id=cam["id"],
+            person_id=p.id,
+            detection_id=det_exp.id,
+            video_time_ms=200.0,
+            frame_index=2,
+            kind="candidate",
+            score=0.86,
+            bbox_x1=0.3,
+            bbox_y1=0.3,
+            bbox_x2=0.5,
+            bbox_y2=0.5,
+        )
+        s_vid_cand = DetectionSample(
+            processing_session_id=sess_exp.id,
+            camera_id=cam["id"],
+            person_id=p.id,
+            detection_id=det_recent_on_exp_vid.id,
+            video_time_ms=300.0,
+            frame_index=3,
+            kind="candidate",
+            score=0.88,
+            bbox_x1=0.2,
+            bbox_y1=0.2,
+            bbox_x2=0.4,
+            bbox_y2=0.4,
+        )
+        s_vid_nomatch = DetectionSample(
+            processing_session_id=sess_exp.id,
+            camera_id=cam["id"],
+            person_id=None,
+            detection_id=None,
+            video_time_ms=400.0,
+            frame_index=4,
+            kind="no_match",
+            score=None,
+            bbox_x1=0.5,
+            bbox_y1=0.5,
+            bbox_x2=0.7,
+            bbox_y2=0.7,
+        )
+        s_orphan_null = DetectionSample(
+            processing_session_id=sess_stay.id,
+            camera_id=cam["id"],
+            person_id=None,
+            detection_id=None,
+            video_time_ms=500.0,
+            frame_index=5,
+            kind="candidate",
+            score=0.80,
+            bbox_x1=0.1,
+            bbox_y1=0.2,
+            bbox_x2=0.3,
+            bbox_y2=0.4,
+        )
+        db.add_all([s_ev_only, s_det_exp, s_vid_cand, s_vid_nomatch, s_orphan_null])
+        db.commit()
+        s_ev_only_id = s_ev_only.id
+        det_ev_only_id = det_ev_only.id
+        det_recent_id = det_recent_on_exp_vid.id
+        det_exp_id = det_exp.id
+        mo_vid_exp_id = mo_vid_exp.id
+
+        # Step A: Evidence-only purge at t0 + 8 days MUST KEEP s_ev_only!
+        ev_dry = evaluate_retention_dry_run_sync(
+            db, settings=settings, actor=admin_user, now=t0 + timedelta(days=8)
+        )
+        assert ev_dry["candidates"]["evidence_unverified"] == 1
+        assert ev_dry["candidates"]["samples_to_delete"] == {
+            "with_detections": 0,
+            "with_video": 0,
+            "orphaned": 1,
+            "total": 1,
+        }
+        # Re-check keeping evidence-only separate by deferring orphan insertion until Step B!
+        db.delete(db.get(DetectionSample, s_orphan_null.id))
+        db.commit()
+
+        ev_dry2 = evaluate_retention_dry_run_sync(
+            db, settings=settings, actor=admin_user, now=t0 + timedelta(days=8)
+        )
+        assert ev_dry2["candidates"]["evidence_unverified"] == 1
+        assert ev_dry2["candidates"]["samples_to_delete"] == {
+            "with_detections": 0,
+            "with_video": 0,
+            "orphaned": 0,
+            "total": 0,
+        }
+        ev_exec = execute_retention_sync(
+            db,
+            settings=settings,
+            store=store,
+            actor=admin_user,
+            confirm_phrase="RUN RETENTION",
+            now=t0 + timedelta(days=8),
+        )
+        assert ev_exec["purged_counts"]["samples_deleted"] == 0
+        db.expire_all()
+        d_ev = db.get(Detection, det_ev_only_id)
+        assert d_ev is not None and d_ev.evidence_state == "purged" and d_ev.media_id is None
+        assert not store.exists("detection_evidence", ev_keep_obj.storage_key)
+        assert db.get(DetectionSample, s_ev_only_id) is not None
+
+        # Step B: Inject both orphans (NULL detection on candidate + dangling FK bypass)
+        s_orphan_null2 = DetectionSample(
+            processing_session_id=sess_stay.id,
+            camera_id=cam["id"],
+            person_id=None,
+            detection_id=None,
+            video_time_ms=500.0,
+            frame_index=5,
+            kind="candidate",
+            score=0.80,
+            bbox_x1=0.1,
+            bbox_y1=0.2,
+            bbox_x2=0.3,
+            bbox_y2=0.4,
+        )
+        db.add(s_orphan_null2)
+        db.commit()
+
+    # Insert dangling detection_id orphan via raw SQLite FK=OFF
+    from app.database.sqlite_support import resolve_sqlite_db_path
+
+    raw_db_path = resolve_sqlite_db_path(settings.DATABASE_URL)
+    conn = sqlite3.connect(str(raw_db_path))
+    try:
+        conn.execute("PRAGMA foreign_keys=OFF")
+        conn.execute(
+            "INSERT INTO detection_samples "
+            "(processing_session_id, camera_id, person_id, detection_id, video_time_ms, frame_index, "
+            "kind, score, ambiguous, uncertain, bbox_x1, bbox_y1, bbox_x2, bbox_y2, created_at) "
+            "VALUES (?, ?, NULL, 777777, 600.0, 6, 'candidate', 0.85, 0, 0, 0.1, 0.1, 0.2, 0.2, ?)",
+            ("sess-retds-stay", cam["id"], "2026-01-01T12:00:00.000000Z"),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    with SessionLocal() as db:
+        admin_user = db.scalar(select(User).where(User.username == "admin"))
+        assert admin_user is not None
+        t_eval = t0 + timedelta(days=21)
+
+        # Dry-run at t0+21d must report per-reason sample counts AND modify nothing
+        dry_full = evaluate_retention_dry_run_sync(db, settings=settings, actor=admin_user, now=t_eval)
+        assert dry_full["candidates"]["detections"] == 1
+        assert dry_full["candidates"]["uploaded_videos"] == 1
+        assert dry_full["candidates"]["samples_to_delete"] == {
+            "with_detections": 1,
+            "with_video": 2,
+            "orphaned": 2,
+            "total": 5,
+        }
+        assert db.scalar(select(func.count(DetectionSample.id))) == 6
+        assert db.get(Detection, det_exp_id) is not None
+        assert store.exists("video", vid_exp_obj.storage_key)
+
+        # Simulate crash between DB commit and video file delete
+        orig_del = store.delete
+
+        def _crash_video_delete(kind: str, storage_key: str) -> bool:
+            if kind == "video":
+                raise OSError("Simulated crash after commit before video unlink")
+            return orig_del(kind, storage_key)
+
+        monkeypatch.setattr(store, "delete", _crash_video_delete)
+        exec_crash = execute_retention_sync(
+            db,
+            settings=settings,
+            store=store,
+            actor=admin_user,
+            confirm_phrase="RUN RETENTION",
+            now=t_eval,
+        )
+        monkeypatch.setattr(store, "delete", orig_del)
+
+        assert exec_crash["purged_counts"]["detections_deleted"] == 1
+        assert exec_crash["purged_counts"]["samples_deleted"] == 5
+        assert exec_crash["purged_counts"]["samples_deleted_by_reason"] == {
+            "with_detections": 1,
+            "with_video": 2,
+            "orphaned": 2,
+        }
+        # File delete failed, YET ZERO samples remain for deleted video/detection/orphans!
+        assert store.exists("video", vid_exp_obj.storage_key)
+        assert db.get(MediaObject, mo_vid_exp_id).delete_state == "failed"
+        assert db.get(Detection, det_exp_id) is None
+        assert db.get(Detection, det_recent_id) is not None
+        assert db.scalar(select(func.count(DetectionSample.id))) == 1
+        assert db.get(DetectionSample, s_ev_only_id) is not None
+
+        # Restore file deletion and re-run retention: completely idempotent + cleans up failed video file
+        exec_retry = execute_retention_sync(
+            db,
+            settings=settings,
+            store=store,
+            actor=admin_user,
+            confirm_phrase="RUN RETENTION",
+            now=t_eval,
+        )
+        assert exec_retry["candidates"]["samples_to_delete"]["total"] == 0
+        assert exec_retry["purged_counts"]["samples_deleted"] == 0
+        assert not store.exists("video", vid_exp_obj.storage_key)
+        assert db.scalar(select(func.count(DetectionSample.id))) == 1
+
+        # Audit log contains counts only (zero PII)
+        aud = db.scalar(
+            select(AuditLog).where(AuditLog.action == "retention_executed").order_by(AuditLog.id.desc()).limit(1)
+        )
+        assert aud is not None
+        prev_aud = db.scalars(
+            select(AuditLog).where(AuditLog.action == "retention_executed").order_by(AuditLog.id.desc())
+        ).all()[1]
+        assert prev_aud.details["samples_deleted"] == 5
+        assert prev_aud.details["samples_deleted_with_detections"] == 1
+        assert prev_aud.details["samples_deleted_with_video"] == 2
+        assert prev_aud.details["samples_deleted_orphaned"] == 2
+        assert "Retention Sample Person" not in str(prev_aud.details)
+        assert "CASE-RETDS-1" not in str(prev_aud.details)
+
+        # Step C: Admin removes uploaded video -> crash between commit and file delete -> zero samples left!
+        vid_admin_obj = store.put_bytes("video", b"\x00\x00\x00\x18ftypmp42admin-remove", ext="mp4")
+        mo_vid_admin = MediaObject(
+            storage_key=vid_admin_obj.storage_key,
+            media_type="video",
+            mime_type="video/mp4",
+            size_bytes=vid_admin_obj.size_bytes,
+            checksum=vid_admin_obj.checksum,
+            original_filename="admin_remove.mp4",
+            is_encrypted=False,
+            delete_state="active",
+            is_active=True,
+            created_at=t0 + timedelta(days=18),
+        )
+        db.add(mo_vid_admin)
+        db.flush()
+        sess_admin = ProcessingSession(
+            id="sess-retds-admin-del",
+            camera_id=cam["id"],
+            source_type="CCTV",
+            source_mode="RECORDED",
+            upload_media_id=mo_vid_admin.id,
+            status="completed",
+            sample_fps=2.0,
+            max_frame_side=960,
+            started_at=t0 + timedelta(days=18),
+            ended_at=t0 + timedelta(days=18),
+            started_by=admin_user.id,
+        )
+        db.add(sess_admin)
+        db.flush()
+        db.add(
+            DetectionSample(
+                processing_session_id=sess_admin.id,
+                camera_id=cam["id"],
+                person_id=None,
+                detection_id=None,
+                video_time_ms=50.0,
+                frame_index=1,
+                kind="no_match",
+                bbox_x1=0.2,
+                bbox_y1=0.2,
+                bbox_x2=0.4,
+                bbox_y2=0.4,
+            )
+        )
+        db.commit()
+        admin_vid_id = mo_vid_admin.id
+
+    from app.storage.local_store import LocalMediaStore
+
+    orig_cls_del = LocalMediaStore.delete
+
+    def _crash_cls_video_delete(self_store, kind: str, storage_key: str) -> bool:
+        if kind == "video":
+            raise OSError("Crash during admin video delete")
+        return orig_cls_del(self_store, kind, storage_key)
+
+    monkeypatch.setattr(LocalMediaStore, "delete", _crash_cls_video_delete)
+    del_resp = client.delete(f"/api/videos/{admin_vid_id}", headers=admin_hdr)
+    monkeypatch.setattr(LocalMediaStore, "delete", orig_cls_del)
+    assert del_resp.status_code == 200, del_resp.text
+    assert store.exists("video", vid_admin_obj.storage_key)
+
+    with SessionLocal() as db:
+        assert (
+            db.scalar(
+                select(func.count(DetectionSample.id)).where(
+                    DetectionSample.processing_session_id == "sess-retds-admin-del"
+                )
+            )
+            == 0
+        )
+        rec_admin = purge_pending_media_sync(db, store)
+        assert rec_admin["purged"] >= 1
+        assert not store.exists("video", vid_admin_obj.storage_key)
