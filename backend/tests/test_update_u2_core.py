@@ -668,20 +668,20 @@ def test_u2_match_profiles_persistence_and_track_embedding_aggregation(app_ctx) 
     assert res["settings"]["profile_warning"] == MATCH_PROFILE_WARNING
     avail = res["settings"]["available_profiles"]
     assert avail["strict"]["match_threshold"] == 0.55 and avail["strict"]["det_size"] == 640 and avail["strict"]["probe_min_face_px"] == 50
-    assert avail["balanced"]["match_threshold"] == 0.50 and avail["balanced"]["det_size"] == 800 and avail["balanced"]["probe_min_face_px"] == 40
-    assert avail["cctv_relaxed"]["match_threshold"] == 0.45 and avail["cctv_relaxed"]["det_size"] == 960 and avail["cctv_relaxed"]["probe_min_face_px"] == 32
+    assert avail["balanced"]["match_threshold"] == 0.55 and avail["balanced"]["det_size"] == 800 and avail["balanced"]["probe_min_face_px"] == 40
+    assert avail["cctv_relaxed"]["match_threshold"] == 0.55 and avail["cctv_relaxed"]["det_size"] == 960 and avail["cctv_relaxed"]["probe_min_face_px"] == 32
 
     upd = client.patch("/api/settings/matching", headers=admin_hdr, json={"match_profile": "cctv_relaxed"})
     assert upd.status_code == 200, upd.text
     assert upd.json()["settings"]["match_profile"] == "cctv_relaxed"
-    assert upd.json()["settings"]["match_threshold"] == 0.45
+    assert upd.json()["settings"]["match_threshold"] == 0.55
 
     # Reload from DB in a fresh manager instance
     mgr2 = MatchingSettingsManager(settings)
     with SessionLocal() as db:
         reloaded = mgr2.load_from_db(db)
         assert reloaded.match_profile == "cctv_relaxed"
-        assert reloaded.match_threshold == 0.45
+        assert reloaded.match_threshold == 0.55
         assert reloaded.det_size == 960
 
     # In-memory track embedding aggregation unit test

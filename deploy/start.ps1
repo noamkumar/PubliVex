@@ -7,33 +7,80 @@ param(
     [string]$RepoRoot = "",
     [switch]$Supervise,
     [switch]$Background,
-    [int]$MaxRestarts = 10
+    [int]$MaxRestarts = 10,
+    [switch]$Gpu,
+    [switch]$Cpu
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
+
+if ($Gpu -and $Cpu) {
+    throw "Cannot specify both -Gpu and -Cpu."
+}
 
 if (-not $RepoRoot) {
     $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 }
 
 $BackendDir = Join-Path $RepoRoot "backend"
-$PythonExe = Join-Path $BackendDir ".venv\Scripts\python.exe"
-if (-not (Test-Path -LiteralPath $PythonExe)) {
-    $ScriptRepo = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
-    $FallbackPy = Join-Path $ScriptRepo "backend\.venv\Scripts\python.exe"
-    if (Test-Path -LiteralPath $FallbackPy) {
-        $PythonExe = $FallbackPy
+$CpuPy = Join-Path $BackendDir ".venv\Scripts\python.exe"
+$GpuPy = Join-Path $BackendDir ".venv-gpu\Scripts\python.exe"
+$SelectedMode = "cpu"
+
+function Test-HasGpuOrt([string]$PyPath) {
+    if (-not $PyPath -or -not (Test-Path -LiteralPath $PyPath)) { return $false }
+    try {
+        $provs = & $PyPath -c "import onnxruntime as ort; print(','.join(ort.get_available_providers()))" 2>$null
+        return ($LASTEXITCODE -eq 0 -and ($provs -match "CUDAExecutionProvider|DmlExecutionProvider"))
+    } catch {
+        return $false
+    }
+}
+
+if ($Cpu) {
+    $PythonExe = if (Test-Path -LiteralPath $CpuPy) { $CpuPy } else { "python" }
+    $SelectedMode = "cpu"
+    $env:FACE_DEVICE = "cpu"
+} elseif ($Gpu) {
+    if (Test-Path -LiteralPath $GpuPy) {
+        $PythonExe = $GpuPy
+    } elseif (Test-HasGpuOrt $CpuPy) {
+        $PythonExe = $CpuPy
+    } else {
+        throw "GPU virtualenv not found at $GpuPy and backend\.venv does not provide CUDA/DirectML. Use -Cpu or create backend\.venv-gpu."
+    }
+    $SelectedMode = "gpu"
+    if (-not $env:FACE_DEVICE) {
+        $env:FACE_DEVICE = "auto"
+    }
+} else {
+    if (Test-HasGpuOrt $CpuPy) {
+        $PythonExe = $CpuPy
+        $SelectedMode = "auto-gpu"
+    } elseif (Test-HasGpuOrt $GpuPy) {
+        $PythonExe = $GpuPy
+        $SelectedMode = "auto-gpu"
+    } elseif (Test-Path -LiteralPath $CpuPy) {
+        $PythonExe = $CpuPy
+        $SelectedMode = "auto-cpu"
     } else {
         $PythonExe = "python"
+        $SelectedMode = "auto-python"
     }
+    if (-not $env:FACE_DEVICE) {
+        $env:FACE_DEVICE = "auto"
+    }
+}
+if (-not $env:FACE_PRELOAD) {
+    $env:FACE_PRELOAD = "true"
 }
 $LogDir = Join-Path $BackendDir "logs"
 $PidFile = Join-Path $LogDir "publivex.pid"
 $StopSentinel = Join-Path $LogDir "publivex.stop"
 
 if ($WhatIfPreference) {
-    Write-Host "[DRY-RUN] Would start server via: `"$PythonExe`" -m app.serve in $BackendDir (Supervise=$Supervise Background=$Background)"
+    Write-Host "[DRY-RUN] Would start server via: `"$PythonExe`" -m app.serve in $BackendDir (Supervise=$Supervise Background=$Background Mode=$SelectedMode FACE_DEVICE=$($env:FACE_DEVICE) FACE_PRELOAD=$($env:FACE_PRELOAD))"
     return
 }
 
@@ -59,6 +106,8 @@ if (Test-Path -LiteralPath $StopSentinel) {
 if ($Background) {
     $ArgList = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$PSCommandPath`"", "-RepoRoot", "`"$RepoRoot`"")
     if ($Supervise) { $ArgList += "-Supervise" }
+    if ($Gpu) { $ArgList += "-Gpu" }
+    if ($Cpu) { $ArgList += "-Cpu" }
     $Proc = Start-Process -FilePath "powershell.exe" -ArgumentList $ArgList -WorkingDirectory $BackendDir -PassThru
     Write-Host "Started PubliVex launcher in background (PID $($Proc.Id)). Check deploy/status.ps1."
     return

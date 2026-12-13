@@ -36,6 +36,7 @@ router = APIRouter(tags=["mobile-streaming"])
 @router.get("/api/mobile/config", response_model=MobileConfigOut)
 def get_mobile_config(
     _current_user: User = Depends(get_current_user),
+    settings: Settings = Depends(get_settings),
     runtime: MobileRuntime = Depends(get_mobile_runtime),
 ) -> MobileConfigOut:
     webrtc_ok, webrtc_err = check_webrtc_available()
@@ -48,6 +49,11 @@ def get_mobile_config(
         max_width=int(cfg.max_width),
         max_height=int(cfg.max_height),
         max_fps=int(cfg.max_fps),
+        max_bitrate_bps=int(getattr(settings, "MOBILE_VIDEO_MAX_BITRATE_BPS", 2_000_000)),
+        hd_max_width=int(getattr(cfg, "hd_max_width", 1920)),
+        hd_max_height=int(getattr(cfg, "hd_max_height", 1080)),
+        hd_max_fps=int(getattr(cfg, "max_fps", 30)),
+        hd_max_bitrate_bps=int(getattr(cfg, "hd_max_bitrate_bps", 4_000_000)),
         video_only=True,
     )
 

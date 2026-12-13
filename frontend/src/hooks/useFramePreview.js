@@ -26,12 +26,18 @@ function safeRevokeUrl(url) {
  */
 export function useFramePreview(cameraId, enabled = false, options = {}) {
   const analysisEnabled = Boolean(options?.analysisEnabled)
+  const includeFrames = options?.includeFrames ?? true
   const analysisEnabledRef = useRef(analysisEnabled)
   analysisEnabledRef.current = analysisEnabled
+  const includeFramesRef = useRef(includeFrames)
+  includeFramesRef.current = includeFrames
   const onAnalysisRef = useRef(options?.onAnalysisResult)
   onAnalysisRef.current = options?.onAnalysisResult
+  const lastSessionIdRef = useRef('')
 
   const activeUrlRef = useRef(null)
+  const activePreviewUrlRef = useRef(null)
+  const previewTimesRef = useRef([])
   const latestUnpairedRef = useRef(null)
   const wsAnalysisEnabledRef = useRef(null)
   const pendingMetaRef = useRef(null)
@@ -43,6 +49,8 @@ export function useFramePreview(cameraId, enabled = false, options = {}) {
     connected: false,
     latestFrame: null,
     matchedFrame: null,
+    smoothPreviewActive: false,
+    previewFps: 0,
     latestAnalysis: null,
     latestAnalysisAtMs: 0,
     recentCandidates: [],
@@ -57,6 +65,11 @@ export function useFramePreview(cameraId, enabled = false, options = {}) {
         safeRevokeUrl(activeUrlRef.current)
         activeUrlRef.current = null
       }
+      if (activePreviewUrlRef.current) {
+        safeRevokeUrl(activePreviewUrlRef.current)
+        activePreviewUrlRef.current = null
+      }
+      previewTimesRef.current = []
       if (frameCacheRef.current.length > 0) {
         for (const entry of frameCacheRef.current) {
           safeRevokeUrl(entry.dataUrl)
@@ -135,6 +148,33 @@ export function useFramePreview(cameraId, enabled = false, options = {}) {
       const objectUrl = URL.createObjectURL(blob)
       const frameObj = { ...meta, dataUrl: objectUrl }
 
+      if (meta.preview_only) {
+        if (activePreviewUrlRef.current) {
+          safeRevokeUrl(activePreviewUrlRef.current)
+        }
+        activePreviewUrlRef.current = objectUrl
+        const nowMs = Date.now()
+        const times = previewTimesRef.current
+        times.push(nowMs)
+        const cutoff = nowMs - 2000
+        while (times.length > 0 && times[0] < cutoff) {
+          times.shift()
+        }
+        const fpsEst =
+          times.length >= 2
+            ? Math.round(((times.length - 1) / Math.max(0.1, (times[times.length - 1] - times[0]) / 1000)) * 10) / 10
+            : 0
+        setState((prev) => ({
+          ...prev,
+          cameraId,
+          error: '',
+          smoothPreviewActive: true,
+          previewFps: fpsEst,
+          latestFrame: frameObj,
+        }))
+        return
+      }
+
       if (!analysisEnabledRef.current && !wsAnalysisEnabledRef.current) {
         if (activeUrlRef.current) {
           safeRevokeUrl(activeUrlRef.current)
@@ -173,18 +213,31 @@ export function useFramePreview(cameraId, enabled = false, options = {}) {
         safeRevokeUrl(evicted?.dataUrl)
       }
       const matched = findBestMatchedEntry()
-      setState((prev) => ({
-        ...prev,
-        cameraId,
-        error: '',
-        latestFrame: frameObj,
-        matchedFrame: matched || prev.matchedFrame,
-      }))
+      setState((prev) => {
+        const prevMatchedStillCached =
+          prev.matchedFrame?.frame?.dataUrl &&
+          frameCacheRef.current.some((f) => f.dataUrl === prev.matchedFrame.frame.dataUrl)
+        return {
+          ...prev,
+          cameraId,
+          error: '',
+          latestFrame: frameObj,
+          matchedFrame: matched || (prevMatchedStillCached ? prev.matchedFrame : null),
+        }
+      })
     }
 
     const handleAnalysisResult = (msg) => {
       const seq = Number(msg.seq)
       if (!Number.isFinite(seq)) return
+      if (msg.session_id && lastSessionIdRef.current && lastSessionIdRef.current !== msg.session_id) {
+        frameCacheRef.current.forEach((entry) => safeRevokeUrl(entry.dataUrl))
+        frameCacheRef.current = []
+        analysisCacheRef.current.clear()
+      }
+      if (msg.session_id) {
+        lastSessionIdRef.current = msg.session_id
+      }
       onAnalysisRef.current?.(msg)
       if (wsAnalysisEnabledRef.current === null) {
         wsAnalysisEnabledRef.current = true
@@ -209,8 +262,22 @@ export function useFramePreview(cameraId, enabled = false, options = {}) {
       const matched = findBestMatchedEntry()
       const candidateFaces = (msg.faces || []).filter((f) => f.kind === 'candidate')
       setState((prev) => {
+        const prevMatchedStillCached =
+          prev.matchedFrame?.frame?.dataUrl &&
+          frameCacheRef.current.some((f) => f.dataUrl === prev.matchedFrame.frame.dataUrl)
+        const prevLatest = prev.latestAnalysis
+        const sameSession =
+          prevLatest &&
+          prevLatest.session_id &&
+          msg.session_id &&
+          prevLatest.session_id === msg.session_id
+        const isOlderSeq =
+          prevLatest &&
+          (!prevLatest.session_id || !msg.session_id || sameSession) &&
+          Number.isFinite(Number(prevLatest.seq)) &&
+          Number(prevLatest.seq) > seq
         let nextRecent = prev.recentCandidates
-        if (candidateFaces.length > 0) {
+        if (candidateFaces.length > 0 && !isOlderSeq) {
           const stamped = candidateFaces.map((f, idx) => ({
             key: `${msg.session_id || 's'}-${seq}-${idx}`,
             seq,
@@ -225,9 +292,9 @@ export function useFramePreview(cameraId, enabled = false, options = {}) {
         return {
           ...prev,
           cameraId,
-          latestAnalysis: msg,
-          latestAnalysisAtMs: nowMs,
-          matchedFrame: matched || prev.matchedFrame,
+          latestAnalysis: isOlderSeq ? prevLatest : msg,
+          latestAnalysisAtMs: isOlderSeq ? prev.latestAnalysisAtMs : nowMs,
+          matchedFrame: matched || (prevMatchedStillCached ? prev.matchedFrame : null),
           recentCandidates: nextRecent,
         }
       })
@@ -236,10 +303,11 @@ export function useFramePreview(cameraId, enabled = false, options = {}) {
     const connect = async () => {
       if (cancelled || !getStoredToken()) return
       try {
+        const wsPath = includeFramesRef.current ? `/ws/frames/${cameraId}` : `/ws/frames/${cameraId}?frames=0`
         const socket = await connectAuthenticatedWs({
           purpose: 'frames',
           cameraId,
-          path: `/ws/frames/${cameraId}`,
+          path: wsPath,
           onOpen: () => {
             if (cancelled) return
             attempt = 0
@@ -324,6 +392,8 @@ export function useFramePreview(cameraId, enabled = false, options = {}) {
       connected: false,
       latestFrame: null,
       matchedFrame: null,
+      smoothPreviewActive: false,
+      previewFps: 0,
       latestAnalysis: null,
       latestAnalysisAtMs: 0,
       recentCandidates: [],

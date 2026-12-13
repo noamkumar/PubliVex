@@ -621,17 +621,32 @@ def review_detection_sync(
     eff_settings = settings or get_settings()
     with immediate_transaction(db, auto_commit=False):
         row_state = db.execute(
-            select(Detection.id, Detection.review_status, Detection.person_id, Detection.camera_id).where(
-                Detection.id == detection_id
-            )
+            select(
+                Detection.id,
+                Detection.review_status,
+                Detection.person_id,
+                Detection.camera_id,
+                Detection.uncertain,
+                Detection.ambiguous,
+                Detection.track_conflict,
+            ).where(Detection.id == detection_id)
         ).first()
         if row_state is None or (scope is not None and not scope.allows(row_state.camera_id)):
             raise AppError(404, "DETECTION_NOT_FOUND", "Detection event not found.")
-        if get_effective_review_policy(db, eff_settings) == "off":
+        eff_policy = get_effective_review_policy(db, eff_settings)
+        if eff_policy == "off":
             raise AppError(
                 409,
                 "REVIEW_DISABLED",
                 "Human review is disabled while review policy is off.",
+            )
+        if eff_policy == "uncertain_only" and not (
+            bool(row_state.uncertain) or bool(row_state.ambiguous) or bool(row_state.track_conflict)
+        ):
+            raise AppError(
+                409,
+                "REVIEW_NOT_REQUIRED",
+                "Under uncertain-only review policy, only uncertain or ambiguous matches require human review.",
             )
         current_status = row_state.review_status
         expected_status = (

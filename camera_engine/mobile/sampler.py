@@ -9,10 +9,21 @@ from typing import Any, Awaitable, Callable
 from camera_engine.daemon_executor import OwnedDaemonExecutor, sleep_with_stop_event, stop_cooperative_worker
 from camera_engine.frame_bus import FrameBus
 from camera_engine.frame_packet import FramePacket
-from camera_engine.frame_processor import av_frame_to_bgr, normalize_bgr_frame, utc_now
+from camera_engine.frame_processor import MotionOnsetDetector, av_frame_to_bgr, normalize_bgr_frame, utc_now
 from camera_engine.mobile.gateway import MobileStreamManager
 
 logger = logging.getLogger(__name__)
+
+
+def _decode_and_normalize_av_frame(frame: Any, max_frame_side: int) -> tuple[Any, int, int, int, int]:
+    orig_w_hint = int(getattr(frame, "width", 0) or 0)
+    orig_h_hint = int(getattr(frame, "height", 0) or 0)
+    has_reformat = callable(getattr(frame, "reformat", None))
+    bgr_raw = av_frame_to_bgr(frame, max_side=max_frame_side) if has_reformat else av_frame_to_bgr(frame)
+    out, w, h, orig_w, orig_h = normalize_bgr_frame(bgr_raw, max_side=max_frame_side)
+    if has_reformat and orig_w_hint > 0 and orig_h_hint > 0 and max(orig_w_hint, orig_h_hint) > int(max_frame_side):
+        orig_w, orig_h = orig_w_hint, orig_h_hint
+    return out, w, h, orig_w, orig_h
 
 
 class MobileSlotSampler:
@@ -88,13 +99,16 @@ class MobileSlotSampler:
 
     async def _run_loop(self) -> None:
         interval = 1.0 / max(0.2, self.sample_fps)
+        poll_wait = min(0.015, max(0.005, interval * 0.1))
+        motion_onset = MotionOnsetDetector(sample_fps=self.sample_fps)
+        next_due = time.monotonic()
         last_slot_obj: Any = None
         last_slot_seq = 0
         last_reported_state: str | None = None
 
         try:
             while not self._stop_event.is_set():
-                loop_start = time.monotonic()
+                sampled_now = False
                 sess_info = self._gateway.get_session_info(self.camera_id)
                 slot = self._gateway.get_frame_slot(self.camera_id)
 
@@ -118,6 +132,7 @@ class MobileSlotSampler:
                 if slot is not last_slot_obj:
                     last_slot_obj = slot
                     last_slot_seq = 0
+                    motion_onset.reset()
 
                 gw_state = sess_info.get("state")
                 self.frames_decoded = int(sess_info.get("frames_received") or self.frames_decoded)
@@ -161,19 +176,32 @@ class MobileSlotSampler:
                         )
 
                 snap = slot.get_latest()
-                if snap is not None and snap.sequence > last_slot_seq and gw_state == "connected":
+                now_mono = time.monotonic()
+                due_timer = (
+                    snap is not None
+                    and snap.sequence > last_slot_seq
+                    and gw_state == "connected"
+                    and now_mono >= next_due
+                )
+                due_burst = (
+                    not due_timer
+                    and snap is not None
+                    and snap.sequence > last_slot_seq
+                    and gw_state == "connected"
+                    and motion_onset.should_burst(snap.frame, now_mono)
+                )
+                if due_timer or due_burst:
                     last_slot_seq = snap.sequence
+                    sampled_now = True
                     executor = self._ensure_executor()
-                    bgr_raw = await executor.run(av_frame_to_bgr, snap.frame)
-                    if self._thread_stop_event.is_set():
-                        break
                     norm_bgr, w, h, orig_w, orig_h = await executor.run(
-                        normalize_bgr_frame, bgr_raw, max_side=self.max_frame_side
+                        _decode_and_normalize_av_frame, snap.frame, self.max_frame_side
                     )
                     if self._thread_stop_event.is_set():
                         break
                     self.frames_sampled += 1
                     sample_mono = time.monotonic()
+                    motion_onset.record_emitted(norm_bgr, sample_mono)
                     if self._on_frame_sampled is not None:
                         self._on_frame_sampled(self.frames_sampled, sample_mono)
                     pkt = FramePacket(
@@ -197,9 +225,15 @@ class MobileSlotSampler:
                         sampled_mono=sample_mono,
                     )
                     await self._frame_bus.publish(pkt)
+                    next_due = (sample_mono + interval) if due_burst else max(sample_mono, next_due + interval)
 
-                elapsed = time.monotonic() - loop_start
-                sleep_time = max(0.02, interval - elapsed)
+                now_after = time.monotonic()
+                if sampled_now:
+                    sleep_time = min(0.035, max(0.005, next_due - now_after))
+                elif now_after < next_due:
+                    sleep_time = min(0.035, max(0.005, next_due - now_after))
+                else:
+                    sleep_time = poll_wait
                 await sleep_with_stop_event(self._stop_event, self._thread_stop_event, sleep_time)
         except asyncio.CancelledError:
             raise

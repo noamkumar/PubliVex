@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import inspect
+import math
 import time
 from typing import Any
 
@@ -11,7 +13,7 @@ from ai_engine.cnn_model.recognizer import (
     EMBEDDING_NORMALIZATION,
     SIMILARITY_METRIC,
 )
-from ai_engine.face_detection.detector import DetectedFace
+from ai_engine.face_detection.detector import DetectedFace, compute_rectangular_det_size
 from ai_engine.face_matching.similarity import NORM_TOLERANCE
 from ai_engine.feature_extraction.color import encode_png_data_url
 
@@ -20,6 +22,8 @@ from ai_engine.feature_extraction.color import encode_png_data_url
 class QualityThresholds:
     min_det_score: float = 0.70
     min_face_px: int = 80
+    min_provisional_face_px: int = 52
+    min_provisional_sharpness: float = 50.0
     multi_face_ratio: float = 0.25
     blur_warn_laplacian: float = 40.0
     brightness_min: float = 50.0
@@ -37,14 +41,82 @@ def compute_crop_metrics(aligned_bgr: np.ndarray) -> tuple[float, float]:
     return laplacian_var, mean_brightness
 
 
+def compute_pose_metrics(landmarks: list[tuple[float, float]]) -> dict[str, Any]:
+    """Estimate roll-invariant yaw asymmetry, vertical pitch ratio, roll angle, and pose category from 5 keypoints."""
+    if not landmarks or len(landmarks) < 3:
+        return {
+            "yaw_ratio": 0.0,
+            "yaw_signed": 0.0,
+            "pitch_ratio": 0.45,
+            "roll_deg": 0.0,
+            "pose_category": "frontal",
+            "pose_label": "Frontal",
+        }
+    lx, ly = float(landmarks[0][0]), float(landmarks[0][1])
+    rx, ry = float(landmarks[1][0]), float(landmarks[1][1])
+    nx, ny = float(landmarks[2][0]), float(landmarks[2][1])
+
+    dx = rx - lx
+    dy = ry - ly
+    eye_dist = math.hypot(dx, dy)
+    if eye_dist < 1.0:
+        return {
+            "yaw_ratio": 0.0,
+            "yaw_signed": 0.0,
+            "pitch_ratio": 0.45,
+            "roll_deg": 0.0,
+            "pose_category": "frontal",
+            "pose_label": "Frontal",
+        }
+
+    ux, uy = dx / eye_dist, dy / eye_dist
+    # Perpendicular downward facial axis in image coords (rotation by +90 deg)
+    px, py = -uy, ux
+    mx, my = 0.5 * (lx + rx), 0.5 * (ly + ry)
+    vx, vy = nx - mx, ny - my
+
+    yaw_signed = float((vx * ux + vy * uy) / eye_dist)
+    yaw_ratio = abs(yaw_signed)
+    roll_deg = float(math.degrees(math.atan2(dy, dx)))
+
+    pitch_ratio = 0.45
+    if len(landmarks) >= 5:
+        mouth_mx = 0.5 * (float(landmarks[3][0]) + float(landmarks[4][0]))
+        mouth_my = 0.5 * (float(landmarks[3][1]) + float(landmarks[4][1]))
+        eye_to_mouth = (mouth_mx - mx) * px + (mouth_my - my) * py
+        eye_to_nose = vx * px + vy * py
+        if abs(eye_to_mouth) >= 1.0:
+            pitch_ratio = float(eye_to_nose / eye_to_mouth)
+
+    if yaw_ratio >= 0.45:
+        pose_category = "right_profile" if yaw_signed < 0 else "left_profile"
+        pose_label = "Right profile" if yaw_signed < 0 else "Left profile"
+    elif yaw_ratio >= 0.22:
+        pose_category = "right_three_quarter" if yaw_signed < 0 else "left_three_quarter"
+        pose_label = "Right 3/4 view" if yaw_signed < 0 else "Left 3/4 view"
+    elif pitch_ratio < 0.22:
+        pose_category = "looking_up"
+        pose_label = "Looking upward"
+    elif pitch_ratio > 0.72:
+        pose_category = "looking_down"
+        pose_label = "Looking downward"
+    else:
+        pose_category = "frontal"
+        pose_label = "Frontal"
+
+    return {
+        "yaw_ratio": round(yaw_ratio, 4),
+        "yaw_signed": round(yaw_signed, 4),
+        "pitch_ratio": round(pitch_ratio, 4),
+        "roll_deg": round(roll_deg, 1),
+        "pose_category": pose_category,
+        "pose_label": pose_label,
+    }
+
+
 def compute_yaw_ratio(landmarks: list[tuple[float, float]]) -> float:
-    """Rough yaw ratio heuristic from 5-point landmarks (eyes + nose tip)."""
-    left_eye_x = landmarks[0][0]
-    right_eye_x = landmarks[1][0]
-    nose_x = landmarks[2][0]
-    eye_mid_x = (left_eye_x + right_eye_x) / 2.0
-    eye_dist = max(abs(right_eye_x - left_eye_x), 1.0)
-    return float(abs(nose_x - eye_mid_x) / eye_dist)
+    """Roll-invariant yaw asymmetry ratio from 5-point landmarks (eyes + nose tip)."""
+    return float(compute_pose_metrics(landmarks)["yaw_ratio"])
 
 
 def run_face_pipeline(
@@ -59,7 +131,16 @@ def run_face_pipeline(
     height, width = int(bgr_image.shape[0]), int(bgr_image.shape[1])
 
     t0 = time.perf_counter()
-    faces: list[DetectedFace] = detector.detect(bgr_image)
+    det_params = set()
+    try:
+        det_params = set(inspect.signature(detector.detect).parameters.keys())
+    except (TypeError, ValueError):
+        det_params = set()
+    if "det_thresh" in det_params:
+        enroll_det_floor = round(max(0.25, min(0.50, float(thresholds.min_det_score) * 0.42)), 4)
+        faces: list[DetectedFace] = detector.detect(bgr_image, det_thresh=enroll_det_floor)
+    else:
+        faces = detector.detect(bgr_image)
     t_detect_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
     checks: list[dict[str, Any]] = []
@@ -164,19 +245,35 @@ def run_face_pipeline(
             }
         )
 
-    # Face size check
+    # Face size check (differentiate HIGH >= min_face_px vs provisional MEDIUM >= min_provisional_face_px)
     face_px_rounded = round(primary.face_px, 1)
-    if primary.face_px < thresholds.min_face_px:
+    provisional_size_band = False
+    if primary.face_px < thresholds.min_provisional_face_px:
         size_item = {
             "id": "face_size",
             "code": "FACE_TOO_SMALL",
             "status": "fail",
-            "message": f"Detected face minimum side ({face_px_rounded} px) is below {thresholds.min_face_px} px.",
+            "message": f"Detected face minimum side ({face_px_rounded} px) is below minimum {thresholds.min_provisional_face_px} px.",
             "measured": face_px_rounded,
             "threshold": thresholds.min_face_px,
         }
         checks.append(size_item)
         hard_failures.append(size_item)
+    elif primary.face_px < thresholds.min_face_px:
+        provisional_size_band = True
+        size_warn = {
+            "id": "face_size",
+            "code": "MEDIUM_RESOLUTION_PROVISIONAL",
+            "status": "warn",
+            "message": (
+                f"Detected face ({face_px_rounded} px) is below {thresholds.min_face_px} px; "
+                "allowed as provisional or supplementary evidence only when image sharpness is high."
+            ),
+            "measured": face_px_rounded,
+            "threshold": thresholds.min_face_px,
+        }
+        checks.append(size_warn)
+        warnings.append(size_warn)
     elif primary.face_px < 112.0:
         size_warn = {
             "id": "face_size",
@@ -194,7 +291,7 @@ def run_face_pipeline(
                 "id": "face_size",
                 "code": "FACE_SIZE_OK",
                 "status": "pass",
-                "message": f"Detected face size ({face_px_rounded} px) meets recommended resolution.",
+                "message": f"Detected face size ({face_px_rounded} px) meets recommended primary resolution.",
                 "measured": face_px_rounded,
                 "threshold": thresholds.min_face_px,
             }
@@ -226,15 +323,19 @@ def run_face_pipeline(
             }
         )
 
-    # Pose yaw heuristic check
-    yaw_ratio = compute_yaw_ratio(primary.landmarks)
+    # Roll-invariant pose evaluation (supports multi-angle side/3-4 enrollment)
+    pose_info = compute_pose_metrics(primary.landmarks)
+    yaw_ratio = float(pose_info["yaw_ratio"])
     yaw_rounded = round(yaw_ratio, 3)
     if yaw_ratio > thresholds.max_yaw_ratio:
         yaw_warn = {
             "id": "pose_yaw_heuristic",
             "code": "HIGH_YAW_HEURISTIC",
             "status": "warn",
-            "message": f"Rough 5-keypoint pose heuristic ({yaw_rounded}) exceeds {thresholds.max_yaw_ratio}; frontal pose recommended.",
+            "message": (
+                f"{pose_info['pose_label']} detected (yaw {yaw_rounded}). "
+                "Usable for multi-angle recognition; will not overwrite a sharper frontal primary photo."
+            ),
             "measured": yaw_rounded,
             "threshold": thresholds.max_yaw_ratio,
         }
@@ -246,7 +347,7 @@ def run_face_pipeline(
                 "id": "pose_yaw_heuristic",
                 "code": "POSE_HEURISTIC_OK",
                 "status": "pass",
-                "message": f"Rough 5-keypoint pose heuristic ({yaw_rounded}) within frontal cutoff.",
+                "message": f"{pose_info['pose_label']} detected (yaw {yaw_rounded}) within frontal cutoff.",
                 "measured": yaw_rounded,
                 "threshold": thresholds.max_yaw_ratio,
             }
@@ -264,12 +365,29 @@ def run_face_pipeline(
     t_embed_ms = round((time.perf_counter() - t1) * 1000.0, 2)
 
     aligned_preview = encode_png_data_url(aligned_bgr) if aligned_bgr is not None else None
+    lap_rounded: float | None = None
+    bright_rounded: float | None = None
     if aligned_bgr is not None:
         laplacian_var, mean_brightness = compute_crop_metrics(aligned_bgr)
         lap_rounded = round(laplacian_var, 2)
         bright_rounded = round(mean_brightness, 2)
 
-        if laplacian_var < thresholds.blur_warn_laplacian:
+        if provisional_size_band and laplacian_var < thresholds.min_provisional_sharpness:
+            low_res_blur_fail = {
+                "id": "blur_laplacian",
+                "code": "LOW_RESOLUTION_BLURRY",
+                "status": "fail",
+                "message": (
+                    f"Face ({face_px_rounded} px) is below {thresholds.min_face_px} px and aligned sharpness "
+                    f"({lap_rounded}) is below provisional requirement {thresholds.min_provisional_sharpness}."
+                ),
+                "measured": lap_rounded,
+                "threshold": thresholds.min_provisional_sharpness,
+            }
+            checks.append(low_res_blur_fail)
+            hard_failures.append(low_res_blur_fail)
+            vector = None
+        elif laplacian_var < thresholds.blur_warn_laplacian:
             blur_warn = {
                 "id": "blur_laplacian",
                 "code": "LOW_SHARPNESS",
@@ -358,6 +476,50 @@ def run_face_pipeline(
         for pt in primary.landmarks
     ]
 
+    if hard_failures or embedding_bytes is None:
+        quality_tier = "low"
+        recommended_role = "rejected"
+        primary_eligible = False
+        tier_explanation = (
+            hard_failures[0]["message"]
+            if hard_failures
+            else "Low quality image: unable to extract trusted biometric features."
+        )
+    elif (
+        primary.face_px >= thresholds.min_face_px
+        and not touches_border
+        and yaw_ratio <= thresholds.max_yaw_ratio
+        and (lap_rounded is None or lap_rounded >= thresholds.blur_warn_laplacian)
+    ):
+        quality_tier = "high"
+        recommended_role = "primary"
+        primary_eligible = True
+        tier_explanation = "High quality frontal image suitable as a primary reference."
+    else:
+        quality_tier = "medium"
+        recommended_role = "provisional" if provisional_size_band else "supplementary"
+        primary_eligible = bool(primary.face_px >= thresholds.min_face_px and (lap_rounded is None or lap_rounded >= thresholds.blur_warn_laplacian))
+        if provisional_size_band:
+            tier_explanation = (
+                f"Medium quality ({face_px_rounded} px, sharpness {lap_rounded}): accepted as provisional or supplementary reference; does not replace a higher-quality primary reference."
+            )
+        else:
+            tier_explanation = (
+                f"Medium quality ({pose_info['pose_label']}): suitable as supplementary angle reference (or single available photo)."
+            )
+
+    quality_summary = {
+        "quality_tier": quality_tier,
+        "recommended_role": recommended_role,
+        "primary_eligible": primary_eligible,
+        "explanation": tier_explanation,
+        "face_px": face_px_rounded,
+        "det_score": round(primary.det_score, 4),
+        "sharpness_laplacian": lap_rounded,
+        "brightness": bright_rounded,
+        "pose": pose_info,
+    }
+
     return {
         "engine": {
             **model_meta,
@@ -372,7 +534,13 @@ def run_face_pipeline(
             "landmarks_norm": landmarks_norm,
             "det_score": round(primary.det_score, 4),
             "face_px": face_px_rounded,
+            "pose": pose_info,
+            "sharpness_laplacian": lap_rounded,
+            "brightness": bright_rounded,
+            "quality_tier": quality_tier,
+            "recommended_role": recommended_role,
         },
+        "quality_summary": quality_summary,
         "checks": checks,
         "warnings": warnings,
         "hard_failures": hard_failures,
@@ -431,26 +599,75 @@ def _norm_box_iou(a: tuple[float, float, float, float], b: tuple[float, float, f
     return inter / max(1e-9, area_a + area_b - inter)
 
 
+_LOW_LIGHT_LUT_CACHE: dict[int, np.ndarray] = {}
+
+
+def _maybe_enhance_low_light_bgr(bgr_image: np.ndarray) -> np.ndarray:
+    """Apply fast LUT gamma lift only on severely under-exposed frames without altering normal frames."""
+    import cv2
+
+    if bgr_image.ndim != 3 or bgr_image.shape[2] != 3:
+        return bgr_image
+    h, w = int(bgr_image.shape[0]), int(bgr_image.shape[1])
+    sample = bgr_image[:: max(1, h // 48), :: max(1, w // 48), 1]
+    mean_g = float(sample.mean())
+    if mean_g >= 55.0:
+        return bgr_image
+    # Gentle gamma lift bounded so noise isn't amplified wildly (key quantized to 5 intensity steps)
+    bucket = max(12, min(52, (int(mean_g) // 4) * 4))
+    lut = _LOW_LIGHT_LUT_CACHE.get(bucket)
+    if lut is None:
+        gamma = max(0.52, min(0.85, math.log(0.45) / math.log(max(0.05, bucket / 255.0))))
+        x = np.arange(256, dtype=np.float32) / 255.0
+        lut = np.clip(np.round((x ** gamma) * 255.0), 0, 255).astype(np.uint8)
+        _LOW_LIGHT_LUT_CACHE[bucket] = lut
+    return cv2.LUT(bgr_image, lut)
+
+
 def run_frame_analysis(
     *,
     bgr_image: np.ndarray,
     detector: Any,
     recognizer: Any,
     model_meta: dict[str, Any],
-    det_size: int | None = None,
+    det_size: int | tuple[int, int] | None = None,
+    det_thresh: float | None = None,
     max_faces: int = 20,
     reid_skip_boxes: list[tuple[float, float, float, float]] | None = None,
+    split_threshold: int | None = None,
+    enhance_low_light: bool = True,
+    multi_scale: bool = False,
+    multi_scale_mode: str = "empty_or_small",
+    embed_min_det_score: float | None = None,
+    embed_min_face_px: int | None = None,
 ) -> dict[str, Any]:
-    """Run multi-face detection + alignment + selective embedding extraction on a frame."""
-    import inspect
-    import math
-
+    """Run multi-face detection + alignment + batched selective embedding extraction on a frame."""
     height, width = int(bgr_image.shape[0]), int(bgr_image.shape[1])
+    proc_bgr = _maybe_enhance_low_light_bgr(bgr_image) if enhance_low_light else bgr_image
     t0 = time.perf_counter()
-    if det_size is not None and "input_size" in inspect.signature(detector.detect).parameters:
-        faces: list[DetectedFace] = detector.detect(bgr_image, input_size=(int(det_size), int(det_size)))
+    if isinstance(det_size, (tuple, list)) and len(det_size) == 2:
+        eff_input_size: tuple[int, int] | None = (int(det_size[0]), int(det_size[1]))
+    elif det_size is not None:
+        eff_input_size = compute_rectangular_det_size(width, height, int(det_size))
     else:
-        faces = detector.detect(bgr_image)
+        eff_input_size = None
+
+    if multi_scale and hasattr(detector, "detect_multiscale"):
+        faces: list[DetectedFace] = detector.detect_multiscale(
+            proc_bgr,
+            input_size=eff_input_size,
+            det_thresh=det_thresh,
+            tile_mode=multi_scale_mode,
+            max_faces=max_faces,
+        )
+    else:
+        det_params = set(inspect.signature(detector.detect).parameters.keys())
+        det_kwargs: dict[str, Any] = {}
+        if eff_input_size is not None and "input_size" in det_params:
+            det_kwargs["input_size"] = eff_input_size
+        if det_thresh is not None and "det_thresh" in det_params:
+            det_kwargs["det_thresh"] = float(det_thresh)
+        faces = detector.detect(proc_bgr, **det_kwargs)
     t_detect_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
     sorted_faces = sorted(faces, key=lambda item: item.area, reverse=True)
@@ -485,6 +702,8 @@ def run_frame_analysis(
 
     t_embed_start = time.perf_counter()
     face_results: list[dict[str, Any]] = []
+    supports_batch = hasattr(recognizer, "align_face") and hasattr(recognizer, "extract_aligned_batch")
+    align_jobs: list[tuple[int, bool, np.ndarray]] = []
     for f_idx, face in enumerate(kept_faces):
         x1, y1, x2, y2 = face.bbox
         border_touch = bool(x1 <= 1.0 or y1 <= 1.0 or x2 >= (width - 2.0) or y2 >= (height - 2.0))
@@ -503,6 +722,8 @@ def run_frame_analysis(
             }
             for pt in face.landmarks
         ]
+        pose_info = compute_pose_metrics(face.landmarks)
+        yaw_ratio = round(float(pose_info["yaw_ratio"]), 4)
         should_skip = False
         if reid_skip_boxes and f_idx not in unsafe_reid and len(reid_skip_boxes) > 0:
             for sbox in reid_skip_boxes:
@@ -510,18 +731,56 @@ def run_frame_analysis(
                     should_skip = True
                     break
 
-        _aligned_bgr, vector, embed_error = _align_and_extract_safe(
-            bgr_image=bgr_image,
-            primary=face,
-            recognizer=recognizer,
-            expected_dim=expected_dim,
-            skip_embedding=should_skip,
-        )
-        emb_bytes: bytes | None = (
-            vector.astype("<f4", copy=False).tobytes()
-            if (not should_skip) and vector is not None and embed_error is None
-            else None
-        )
+        skip_quality = False
+        if embed_min_det_score is not None and embed_min_face_px is not None:
+            min_sharp_px = max(24.0, float(embed_min_face_px) * 0.58)
+            if float(face.det_score) < float(embed_min_det_score) or float(face.face_px) < min_sharp_px:
+                skip_quality = True
+
+        emb_bytes: bytes | None = None
+        flip_emb_bytes: bytes | None = None
+        embed_error: str | None = None
+        blur_laplacian: float | None = None
+
+        if not should_skip and not skip_quality:
+            if supports_batch:
+                try:
+                    aligned_bgr = recognizer.align_face(proc_bgr, face.landmarks)
+                    try:
+                        lap_val, _ = compute_crop_metrics(aligned_bgr)
+                        blur_laplacian = round(float(lap_val), 2)
+                    except Exception:
+                        blur_laplacian = None
+                    align_jobs.append((f_idx, False, aligned_bgr))
+                    blur_ok_for_flip = (
+                        embed_min_det_score is None
+                        or blur_laplacian is None
+                        or float(blur_laplacian) >= 28.0
+                    )
+                    if yaw_ratio >= 0.22 and blur_ok_for_flip:
+                        align_jobs.append((f_idx, True, np.ascontiguousarray(aligned_bgr[:, ::-1, :])))
+                except Exception as exc:
+                    embed_error = str(exc) or "Face alignment failed."
+            else:
+                aligned_single, vector, embed_error = _align_and_extract_safe(
+                    bgr_image=proc_bgr,
+                    primary=face,
+                    recognizer=recognizer,
+                    expected_dim=expected_dim,
+                    skip_embedding=False,
+                )
+                if aligned_single is not None:
+                    try:
+                        lap_val, _ = compute_crop_metrics(aligned_single)
+                        blur_laplacian = round(float(lap_val), 2)
+                    except Exception:
+                        blur_laplacian = None
+                emb_bytes = (
+                    vector.astype("<f4", copy=False).tobytes()
+                    if vector is not None and embed_error is None
+                    else None
+                )
+
         face_results.append(
             {
                 "bbox": [round(float(x1), 2), round(float(y1), 2), round(float(x2), 2), round(float(y2), 2)],
@@ -530,16 +789,46 @@ def run_frame_analysis(
                 "landmarks_norm": landmarks_norm,
                 "det_score": round(float(face.det_score), 4),
                 "face_px": round(float(face.face_px), 2),
+                "yaw_ratio": yaw_ratio,
+                "pose_category": pose_info["pose_category"],
+                "blur_laplacian": blur_laplacian,
                 "border_touch": border_touch,
                 "embedding_bytes": emb_bytes,
-                "embedding_error": None if should_skip else embed_error,
+                "flip_embedding_bytes": flip_emb_bytes,
+                "embedding_error": None if (should_skip or skip_quality) else embed_error,
                 "embedding_skipped_reid": bool(should_skip),
+                "embedding_skipped_quality": bool(skip_quality),
             }
         )
+
+    pending_embed_jobs: list[dict[str, Any]] | None = None
+    if supports_batch and align_jobs:
+        if split_threshold is not None and len(align_jobs) >= int(split_threshold):
+            pending_embed_jobs = [
+                {
+                    "face_index": fi,
+                    "is_flip": is_flip,
+                    "bgr_bytes": np.ascontiguousarray(crop, dtype=np.uint8).tobytes(),
+                    "shape": tuple(crop.shape),
+                }
+                for fi, is_flip, crop in align_jobs
+            ]
+        else:
+            batch_out = recognizer.extract_aligned_batch([crop for _, _, crop in align_jobs])
+            for (fi, is_flip, _crop), (vec, err) in zip(align_jobs, batch_out):
+                if vec is not None and err is None and vec.size == expected_dim:
+                    b = vec.astype("<f4", copy=False).tobytes()
+                    if is_flip:
+                        face_results[fi]["flip_embedding_bytes"] = b
+                    else:
+                        face_results[fi]["embedding_bytes"] = b
+                elif not is_flip and err is not None:
+                    face_results[fi]["embedding_error"] = err
+
     t_embed_ms = round((time.perf_counter() - t_embed_start) * 1000.0, 2)
     t_total_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
-    return {
+    out_payload: dict[str, Any] = {
         "engine": {
             **model_meta,
             "alignment_spec": ALIGNMENT_SPEC,
@@ -552,3 +841,6 @@ def run_frame_analysis(
         "faces": face_results,
         "timings_ms": {"detect": t_detect_ms, "embed": t_embed_ms, "total": t_total_ms},
     }
+    if pending_embed_jobs is not None:
+        out_payload["pending_embed_jobs"] = pending_embed_jobs
+    return out_payload

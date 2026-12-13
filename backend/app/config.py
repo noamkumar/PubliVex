@@ -33,9 +33,10 @@ class Settings(BaseSettings):
     STORAGE_DIR: str = ""
 
     # Phase 3: Mobile live WebRTC streaming
-    MOBILE_VIDEO_MAX_WIDTH: int = 640
-    MOBILE_VIDEO_MAX_HEIGHT: int = 480
-    MOBILE_VIDEO_MAX_FPS: int = 15
+    MOBILE_VIDEO_MAX_WIDTH: int = 1280
+    MOBILE_VIDEO_MAX_HEIGHT: int = 720
+    MOBILE_VIDEO_MAX_FPS: int = 30
+    MOBILE_VIDEO_MAX_BITRATE_BPS: int = 2_000_000
     ICE_STUN_URLS: str = ""
     FRAME_STALL_SECONDS: float = 5.0
     CONNECT_TIMEOUT_SECONDS: float = 20.0
@@ -73,8 +74,8 @@ class Settings(BaseSettings):
     DEFAULT_SAMPLE_FPS: float = 2.0
     MAX_FRAME_SIDE: int = 960
     FRAME_JPEG_QUALITY: int = 80
-    MAX_CONCURRENT_PROCESSING: int = 8
-    MAX_LIVE_PANEL_SESSIONS: int = 4
+    MAX_CONCURRENT_PROCESSING: int = 12
+    MAX_LIVE_PANEL_SESSIONS: int = 8
     MAX_BATCH_VIDEO_SESSIONS: int = 4
     LIVE_RECONNECT_MAX_SECONDS: float = 30.0
     RTSP_OPEN_TIMEOUT_MS: int = 5000
@@ -94,7 +95,11 @@ class Settings(BaseSettings):
     PROBE_MIN_FACE_PX: int = 50
     ANALYSIS_DET_SIZE: int = 640
     MAX_FACES_PER_FRAME: int = 20
-    FACE_WORKERS: int = 2
+    FACE_WORKERS: int = 0
+    FACE_ALLOW_CPU_FALLBACK: bool = True
+    RUNTIME_PROFILE: str = "auto"
+    ADAPTIVE_HARDWARE_ENABLED: bool = True
+    LIVE_DET_FLOOR: float = 0.18
     DEDUP_WINDOW_SECONDS: float = 30.0
     EVIDENCE_REPLACE_MIN_GAIN: float = 0.03
     MAX_EVIDENCE_REPLACEMENTS: int = 5
@@ -110,7 +115,7 @@ class Settings(BaseSettings):
 
     # Phase 7: Within-camera ByteTrack & cross-camera timeline
     TRACKING_ENABLED: bool = True
-    TRACK_HIGH_SCORE: float = 0.60
+    TRACK_HIGH_SCORE: float = 0.35
     TRACK_LOW_SCORE: float = 0.10
     TRACK_MATCH_IOU: float = 0.30
     TRACK_LOST_SECONDS: float = 3.0
@@ -118,6 +123,9 @@ class Settings(BaseSettings):
     TRACK_MIN_CONSECUTIVE: int = 1
     TRACK_MAX_ACTIVE_PER_CAMERA: int = 64
     TRACK_EVENT_MAX_SECONDS: float = 600.0
+    TRACK_IDENTITY_HOLD_SECONDS: float = 3.0
+    TRACK_IDENTITY_UNCERTAIN_SECONDS: float = 2.0
+    TRACK_REASSOCIATION_COSINE: float = 0.58
     TIMELINE_MAX_EVENTS: int = 1000
 
     # Phase 8: SQLite hardening, storage abstraction, retention & backup
@@ -203,6 +211,9 @@ class Settings(BaseSettings):
     DETECTOR_PROFILE: str = "balanced"
     THUMB_CACHE_MB: int = 64
     MAX_REFERENCE_PHOTOS: int = 5
+    PREVIEW_FPS: float = 25.0
+    PREVIEW_MAX_SIDE: int = 1920
+    PREVIEW_JPEG_QUALITY: int = 78
 
     # Cooperative shutdown timeouts
     SHUTDOWN_GRACE_SECONDS: float = 5.0
@@ -435,6 +446,12 @@ def validate_security_settings(settings: Settings) -> None:
         raise RuntimeError("MAX_FRAME_SIDE must be between 240 and 1920.")
     if not (40 <= settings.FRAME_JPEG_QUALITY <= 95):
         raise RuntimeError("FRAME_JPEG_QUALITY must be between 40 and 95.")
+    if not (1.0 <= settings.PREVIEW_FPS <= 60.0):
+        raise RuntimeError("PREVIEW_FPS must be between 1.0 and 60.0.")
+    if not (320 <= settings.PREVIEW_MAX_SIDE <= 1920):
+        raise RuntimeError("PREVIEW_MAX_SIDE must be between 320 and 1920.")
+    if not (40 <= settings.PREVIEW_JPEG_QUALITY <= 95):
+        raise RuntimeError("PREVIEW_JPEG_QUALITY must be between 40 and 95.")
     if not (1 <= settings.MAX_CONCURRENT_PROCESSING <= 16):
         raise RuntimeError("MAX_CONCURRENT_PROCESSING must be between 1 and 16.")
     if settings.LIVE_RECONNECT_MAX_SECONDS < 1.0:
@@ -468,8 +485,10 @@ def validate_security_settings(settings: Settings) -> None:
         raise RuntimeError("ANALYSIS_DET_SIZE must be a multiple of 32 between 128 and 2048.")
     if not (1 <= settings.MAX_FACES_PER_FRAME <= 100):
         raise RuntimeError("MAX_FACES_PER_FRAME must be between 1 and 100.")
-    if not (1 <= settings.FACE_WORKERS <= 4):
-        raise RuntimeError("FACE_WORKERS must be between 1 and 4.")
+    if not (0 <= settings.FACE_WORKERS <= 4):
+        raise RuntimeError("FACE_WORKERS must be between 0 and 4.")
+    if str(settings.RUNTIME_PROFILE or "auto").strip().lower() not in {"auto", "performance", "balanced", "low_resource"}:
+        raise RuntimeError("RUNTIME_PROFILE must be one of: auto, performance, balanced, low_resource.")
     if not (0.0 <= settings.DEDUP_WINDOW_SECONDS <= 600.0):
         raise RuntimeError("DEDUP_WINDOW_SECONDS must be between 0 and 600.")
     if not (0.0 <= settings.EVIDENCE_REPLACE_MIN_GAIN <= 0.50):
@@ -497,6 +516,13 @@ def validate_security_settings(settings: Settings) -> None:
     if not (0.0 <= settings.TRACK_LOW_SCORE < settings.TRACK_HIGH_SCORE):
         raise RuntimeError("TRACK_LOW_SCORE must be non-negative and less than TRACK_HIGH_SCORE.")
     if not (0.05 <= settings.TRACK_MATCH_IOU <= 0.95):
+        raise RuntimeError("TRACK_MATCH_IOU must be between 0.05 and 0.95.")
+    if not (0.0 <= settings.TRACK_IDENTITY_HOLD_SECONDS <= 15.0):
+        raise RuntimeError("TRACK_IDENTITY_HOLD_SECONDS must be between 0.0 and 15.0.")
+    if not (0.0 <= settings.TRACK_IDENTITY_UNCERTAIN_SECONDS <= 10.0):
+        raise RuntimeError("TRACK_IDENTITY_UNCERTAIN_SECONDS must be between 0.0 and 10.0.")
+    if not (0.40 <= settings.TRACK_REASSOCIATION_COSINE <= 0.90):
+        raise RuntimeError("TRACK_REASSOCIATION_COSINE must be between 0.40 and 0.90.")
         raise RuntimeError("TRACK_MATCH_IOU must be between 0.05 and 0.95.")
     if not (0.1 <= settings.TRACK_LOST_SECONDS <= 60.0):
         raise RuntimeError("TRACK_LOST_SECONDS must be between 0.1 and 60.0.")

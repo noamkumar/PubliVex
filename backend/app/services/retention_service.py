@@ -12,7 +12,7 @@ from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.orm import Session, joinedload, sessionmaker
 
 from app.config import Settings
-from app.database.backend import short_sqlite_busy_timeout, write_with_retry as run_with_sqlite_retry
+from app.database.backend import enforce_secure_delete, short_sqlite_busy_timeout, write_with_retry as run_with_sqlite_retry
 from app.database.base import ensure_utc, to_utc_iso, utc_now
 from app.errors import AppError
 from app.models.audit import AuditLog
@@ -574,14 +574,15 @@ def purge_pending_media_sync(
             logger.exception("Unable to record failed purge state for media batch size=%s", len(chunk))
 
     # Phase 2: confirmed unlinked -> batch delete unreferenced MediaObject rows cleanly (and soft-mark restricted ones).
-    for offset in range(0, len(unlinked_rows), 400):
+    for offset in range(0, len(unlinked_rows), 500):
         if stop_event is not None and stop_event.is_set():
             break
-        chunk = unlinked_rows[offset : offset + 400]
+        chunk = unlinked_rows[offset : offset + 500]
         chunk_ids = [mid for mid, _sz in chunk]
         chunk_bytes = sum(sz for _mid, sz in chunk)
 
         def _delete_batch(session: Session, mids: list[int] = chunk_ids) -> None:
+            enforce_secure_delete(session)
             ref_ids: set[int] = set()
             ref_ids.update(
                 int(x) for x in session.scalars(select(Detection.media_id).where(Detection.media_id.in_(mids))).all() if x is not None

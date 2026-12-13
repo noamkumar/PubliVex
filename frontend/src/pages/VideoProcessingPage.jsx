@@ -1039,9 +1039,9 @@ export function VideoProcessingPage() {
                           className="rounded border border-slate-300 bg-white px-2 py-1 text-xs"
                         >
                           <option value="">Default profile</option>
-                          <option value="strict">Strict</option>
-                          <option value="balanced">Balanced</option>
-                          <option value="cctv_relaxed">Unclear CCTV</option>
+                          <option value="strict">Clear &amp; close CCTV (strict)</option>
+                          <option value="balanced">Normal CCTV (balanced)</option>
+                          <option value="cctv_relaxed">Distant / unclear CCTV (relaxed)</option>
                         </select>
                         <select
                           aria-label="Process sample FPS"

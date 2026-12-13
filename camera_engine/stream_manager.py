@@ -157,8 +157,8 @@ class StreamManagerError(Exception):
 
 @dataclass(frozen=True, slots=True)
 class IngestConfig:
-    max_concurrent: int = 8
-    max_live_panel_sessions: int = 4
+    max_concurrent: int = 12
+    max_live_panel_sessions: int = 8
     max_batch_video_sessions: int = 4
     default_sample_fps: float = 2.0
     max_frame_side: int = 960
@@ -170,6 +170,9 @@ class IngestConfig:
     recorded_credits: int = 8
     child_stop_timeout_seconds: float = 5.0
     child_silence_timeout_seconds: float = 15.0
+    preview_fps: float = 25.0
+    preview_max_side: int = 1920
+    preview_jpeg_quality: int = 78
 
 
 @dataclass(slots=True)
@@ -236,6 +239,12 @@ class _ActiveIngestSession:
     stop_reason: str | None = None
     last_stats_emit_mono: float = 0.0
     sample_times_mono: deque[float] = field(default_factory=lambda: deque(maxlen=4096))
+    preview_enabled: bool = False
+    preview_frames_emitted: int = 0
+    preview_drops: int = 0
+    preview_times_mono: deque[float] = field(default_factory=lambda: deque(maxlen=256))
+    preview_queue: asyncio.Queue[tuple[dict[str, Any], bytes] | None] | None = None
+    preview_task: asyncio.Task[Any] | None = None
 
 
 def _enqueue_live_from_thread(
@@ -322,6 +331,8 @@ class StreamManager:
         stats_consumer: StatsConsumer,
         mobile_gateway: MobileStreamManager | None = None,
         on_event: Callable[[IngestStatusEvent], Awaitable[None] | None] | None = None,
+        on_preview_frame: Callable[[int, dict[str, Any], bytes], Awaitable[None] | None] | None = None,
+        has_preview_subscribers: Callable[[int], bool] | None = None,
         worker_target: Callable[[Connection], None] = ingest_worker_main,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
@@ -330,6 +341,8 @@ class StreamManager:
         self.stats_consumer = stats_consumer
         self.mobile_gateway = mobile_gateway
         self._on_event = on_event
+        self._on_preview_frame = on_preview_frame
+        self._has_preview_subscribers = has_preview_subscribers
         self._worker_target = worker_target
         self._clock = clock
 
@@ -467,8 +480,56 @@ class StreamManager:
             or (sess.last_frame_at_utc.isoformat() if sess.last_frame_at_utc else None),
             "width": stats["width"] or sess.width,
             "height": stats["height"] or sess.height,
+            "preview_fps": self._calc_preview_fps(sess),
+            "preview_frames_emitted": sess.preview_frames_emitted,
+            "preview_drops": sess.preview_drops,
             "error_message": sess.last_error,
         }
+
+    def _calc_preview_fps(self, sess: _ActiveIngestSession) -> float:
+        times = sess.preview_times_mono
+        if not times:
+            return 0.0
+        now = self._clock()
+        cutoff = now - 5.0
+        while times and times[0] < cutoff:
+            times.popleft()
+        if len(times) < 2:
+            return 0.0
+        span = max(0.05, times[-1] - times[0])
+        return round((len(times) - 1) / span, 2)
+
+    def has_direct_preview(self, camera_id: int) -> bool:
+        """True when an active CCTV LIVE session streams direct high-FPS preview_jpeg frames."""
+        cid = int(camera_id)
+        return any(
+            s.camera_id == cid and s.source_type == "CCTV" and s.source_mode == "LIVE" and s.preview_enabled
+            for s in self._sessions.values()
+        )
+
+    def set_preview_enabled(self, camera_id: int, enabled: bool) -> None:
+        """Toggle high-FPS direct preview in active CCTV LIVE ingest workers when WS viewers attach/detach."""
+        cid = int(camera_id)
+        eff_side = self._effective_preview_max_side()
+        for sess in self._sessions_for_camera(cid):
+            if sess.source_type == "CCTV" and sess.source_mode == "LIVE":
+                sess.preview_enabled = bool(enabled)
+                self._send_child_cmd(
+                    sess,
+                    {
+                        "cmd": "preview",
+                        "enabled": bool(enabled),
+                        "fps": float(self.config.preview_fps),
+                        "max_side": eff_side,
+                        "quality": int(self.config.preview_jpeg_quality),
+                    },
+                )
+
+    def _effective_preview_max_side(self) -> int:
+        # Adapt preview max side slightly when 3+ live CCTV streams run concurrently to keep 25-30 FPS smooth.
+        live_cctv = sum(1 for s in self._sessions.values() if s.source_type == "CCTV" and s.source_mode == "LIVE")
+        base = int(getattr(self.config, "preview_max_side", 1920) or 1920)
+        return min(base, 1280) if live_cctv >= 3 else base
 
     def get_session_processing_summary(self, session_id: str) -> dict[str, Any]:
         return self._summary_for_sess(self._sessions.get(session_id))
@@ -627,6 +688,16 @@ class StreamManager:
             # Child worker path (CCTV_LIVE, CCTV_RECORDED, MOBILE_RECORDED)
             q_maxsize = 8 if is_live_class else 2
             sess.msg_queue = asyncio.Queue(maxsize=q_maxsize)
+            want_direct_preview = bool(
+                source_type == "CCTV"
+                and source_mode == "LIVE"
+                and self._on_preview_frame is not None
+                and (self._has_preview_subscribers is not None and self._has_preview_subscribers(camera_id))
+            )
+            sess.preview_enabled = want_direct_preview
+            if source_type == "CCTV" and source_mode == "LIVE" and self._on_preview_frame is not None:
+                sess.preview_queue = asyncio.Queue(maxsize=1)
+            eff_prev_side = self._effective_preview_max_side()
             sess.start_payload = {
                 "cmd": "start",
                 "camera_id": camera_id,
@@ -642,6 +713,10 @@ class StreamManager:
                 "rtsp_transport": self.config.rtsp_transport,
                 "live_reconnect_max_seconds": self.config.live_reconnect_max_seconds,
                 "initial_credits": self.config.recorded_credits,
+                "preview_enabled": want_direct_preview,
+                "preview_fps": float(self.config.preview_fps),
+                "preview_max_side": eff_prev_side,
+                "preview_jpeg_quality": int(self.config.preview_jpeg_quality),
                 "protocol": protocol,
                 "url": url,
                 "host": host,
@@ -657,6 +732,8 @@ class StreamManager:
             sess.last_child_msg_mono = self._clock()
             await self._spawn_worker_for_session(sess)
             self._sessions[session_id] = sess
+            if sess.preview_queue is not None and (sess.preview_task is None or sess.preview_task.done()):
+                sess.preview_task = asyncio.create_task(self._preview_pump(sess))
             sess.pump_task = asyncio.create_task(self._session_pump(sess))
             self._pump_tasks.add(sess.pump_task)
             sess.pump_task.add_done_callback(self._pump_tasks.discard)
@@ -669,6 +746,8 @@ class StreamManager:
         if self._worker_target is ingest_worker_main:
             # Launch lightweight isolated subprocess directly (avoids Windows spawn re-importing pytest/FastAPI __main__)
             child_env = os.environ.copy()
+            if sess.source_mode == "RECORDED":
+                child_env.pop("OPENCV_FFMPEG_CAPTURE_OPTIONS", None)
             existing_pp = child_env.get("PYTHONPATH", "")
             child_env["PYTHONPATH"] = (
                 f"{_REPO_ROOT}{os.pathsep}{existing_pp}" if existing_pp else _REPO_ROOT
@@ -780,6 +859,13 @@ class StreamManager:
                 except (EOFError, OSError, ValueError):
                     break
 
+                if msg.get("event") == "preview_jpeg" and sess.preview_queue is not None:
+                    if not loop.is_closed():
+                        loop.call_soon_threadsafe(
+                            self._enqueue_preview_from_thread, sess, msg, self._clock()
+                        )
+                    continue
+
                 is_live_like = sess.source_mode == "LIVE" or sess.session_mode == "live_paced"
                 if is_live_like:
                     if loop.is_closed():
@@ -806,6 +892,77 @@ class StreamManager:
                         asyncio.run_coroutine_threadsafe(q.put(None), loop).result(timeout=1.0)
                 except Exception:
                     pass
+
+    def _enqueue_preview_from_thread(
+        self,
+        sess: _ActiveIngestSession,
+        msg: dict[str, Any],
+        recv_mono: float,
+    ) -> None:
+        pq = sess.preview_queue
+        if pq is None:
+            return
+        sess.last_child_msg_mono = recv_mono
+        if msg.get("frames_decoded") is not None:
+            sess.frames_decoded = max(sess.frames_decoded, int(msg["frames_decoded"]))
+        if pq.full():
+            try:
+                pq.get_nowait()
+                pq.task_done()
+                sess.preview_drops += 1
+            except asyncio.QueueEmpty:
+                pass
+        meta = {
+            "type": "frame_meta",
+            "preview_only": True,
+            "camera_id": sess.camera_id,
+            "camera_code": sess.camera_code,
+            "source_type": sess.source_type,
+            "source_mode": sess.source_mode,
+            "session_id": sess.session_id,
+            "seq": int(msg.get("seq") or 1),
+            "preview_seq": int(msg.get("preview_seq") or 0),
+            "captured_at": str(msg.get("captured_at_iso") or ""),
+            "timestamp_source": str(msg.get("timestamp_source") or "server_receive"),
+            "video_pts_ms": None,
+            "width": int(msg.get("width") or 0),
+            "height": int(msg.get("height") or 0),
+            "original_width": int(msg.get("original_width") or 0),
+            "original_height": int(msg.get("original_height") or 0),
+            "timestamp_known": bool(msg.get("timestamp_known", True)),
+        }
+        try:
+            pq.put_nowait((meta, bytes(msg["jpeg_bytes"])))
+        except asyncio.QueueFull:
+            sess.preview_drops += 1
+
+    async def _preview_pump(self, sess: _ActiveIngestSession) -> None:
+        pq = sess.preview_queue
+        if pq is None:
+            return
+        try:
+            while not sess.stop_evt.is_set():
+                item = await pq.get()
+                try:
+                    if item is None:
+                        break
+                    meta, jpeg_bytes = item
+                    sess.preview_frames_emitted += 1
+                    sess.preview_times_mono.append(self._clock())
+                    if meta.get("width"):
+                        sess.width = int(meta["width"])
+                    if meta.get("height"):
+                        sess.height = int(meta["height"])
+                    if self._on_preview_frame is not None:
+                        res = self._on_preview_frame(sess.camera_id, meta, jpeg_bytes)
+                        if inspect.isawaitable(res):
+                            await res
+                finally:
+                    pq.task_done()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Preview pump failed camera_id=%s", sess.camera_id)
 
     def _send_child_cmd(self, sess: _ActiveIngestSession, payload: dict[str, Any]) -> None:
         conn = sess.parent_conn
@@ -1269,6 +1426,21 @@ class StreamManager:
                     except asyncio.CancelledError:
                         pass
                     sess.watchdog_task = None
+
+                if sess.preview_task is not None:
+                    sess.preview_task.cancel()
+                    try:
+                        await sess.preview_task
+                    except asyncio.CancelledError:
+                        pass
+                    sess.preview_task = None
+                if sess.preview_queue is not None:
+                    while not sess.preview_queue.empty():
+                        try:
+                            sess.preview_queue.get_nowait()
+                            sess.preview_queue.task_done()
+                        except asyncio.QueueEmpty:
+                            break
 
                 proc = sess.proc or proc_to_reap
                 if proc is not None:

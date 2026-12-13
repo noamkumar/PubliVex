@@ -62,10 +62,12 @@ export function MobileCameraPage() {
 
   const [selectedCameraId, setSelectedCameraId] = useState('')
   const [facingMode, setFacingMode] = useState('environment')
+  const [qualityPreset, setQualityPreset] = useState('auto') // auto | hd_1080 | balanced_720 | low_480
   const [streamState, setStreamState] = useState('idle') // idle | connecting | live | reconnecting
   const [statusReason, setStatusReason] = useState('')
   const [streamError, setStreamError] = useState('')
   const [telemetry, setTelemetry] = useState(null)
+  const [senderStats, setSenderStats] = useState(null)
   const [sessionId, setSessionId] = useState(null)
 
   const [mobileConfig, setMobileConfig] = useState(null)
@@ -231,7 +233,12 @@ export function MobileCameraPage() {
     setEnablingCamera(true)
     try {
       stopMediaStreamTracks(previewStreamRef.current)
-      const stream = await acquireMobileVideoStream({ facingMode: overrideFacing })
+      const stream = await acquireMobileVideoStream({
+        facingMode: overrideFacing,
+        maxWidth: effWidth,
+        maxHeight: effHeight,
+        maxFps,
+      })
       const videoTracks = typeof stream?.getVideoTracks === 'function' ? stream.getVideoTracks() : []
       if (videoTracks.length === 0) {
         stopMediaStreamTracks(stream)
@@ -277,11 +284,16 @@ export function MobileCameraPage() {
     const ctrl = new MobilePublisherController({
       cameraId: selectedCamera.id,
       facingMode,
+      maxWidth: effWidth,
+      maxHeight: effHeight,
+      maxFramerate: maxFps,
+      maxBitrate: effBitrate,
       iceServers: mobileConfig?.ice_servers || [],
       onStateChange: (update) => {
         if (update.state) setStreamState(update.state)
         if (update.sessionId !== undefined) setSessionId(update.sessionId)
         if (update.summary) setTelemetry(update.summary)
+        if (update.senderStats) setSenderStats(update.senderStats)
         if (update.endReason) {
           setStatusReason(`Stream ended (${update.endReason})`)
           clearPreview()
@@ -324,6 +336,7 @@ export function MobileCameraPage() {
     await stopController({ notifyServer: true })
     setStreamState('idle')
     setTelemetry(null)
+    setSenderStats(null)
     setSessionId(null)
     reload()
     addToast('Mobile camera stream stopped.', 'info')
@@ -332,7 +345,29 @@ export function MobileCameraPage() {
   const handleToggleFacing = async () => {
     const nextFacing = facingMode === 'environment' ? 'user' : 'environment'
     setFacingMode(nextFacing)
-    if (streamState !== 'idle') {
+    if (streamState !== 'idle' && controllerRef.current) {
+      try {
+        const nextStream = await acquireMobileVideoStream({
+          facingMode: nextFacing,
+          maxWidth: effWidth,
+          maxHeight: effHeight,
+          maxFps,
+        })
+        const replaced = await controllerRef.current.replaceVideoTrack(nextStream)
+        if (replaced) {
+          previewStreamRef.current = nextStream
+          if (videoRef.current) {
+            videoRef.current.srcObject = nextStream
+            const p = videoRef.current.play?.()
+            if (p && typeof p.catch === 'function') p.catch(() => {})
+          }
+          addToast('Switched camera without dropping stream.', 'success')
+          return
+        }
+        stopMediaStreamTracks(nextStream)
+      } catch {
+        // Fall through to full stop & re-acquire
+      }
       addToast('Switching camera: stopping current stream first...', 'info')
       await handleStopStreaming()
       return
@@ -359,6 +394,27 @@ export function MobileCameraPage() {
   const maxW = mobileConfig?.max_width || 640
   const maxH = mobileConfig?.max_height || 480
   const maxFps = mobileConfig?.max_fps || 15
+  const hdW = mobileConfig?.hd_max_width || maxW
+  const hdH = mobileConfig?.hd_max_height || maxH
+  const hdBitrate = mobileConfig?.hd_max_bitrate_bps || mobileConfig?.max_bitrate_bps || 2_000_000
+  const effWidth =
+    qualityPreset === 'low_480'
+      ? Math.min(640, maxW)
+      : qualityPreset === 'balanced_720'
+        ? Math.min(1280, hdW)
+        : hdW
+  const effHeight =
+    qualityPreset === 'low_480'
+      ? Math.min(480, maxH)
+      : qualityPreset === 'balanced_720'
+        ? Math.min(720, hdH)
+        : hdH
+  const effBitrate =
+    qualityPreset === 'low_480'
+      ? 900_000
+      : qualityPreset === 'balanced_720'
+        ? mobileConfig?.max_bitrate_bps || 2_000_000
+        : hdBitrate
 
   const readinessItems = [
     {
@@ -594,20 +650,48 @@ export function MobileCameraPage() {
                 <div className="space-y-0.5">
                   <p className="font-semibold text-slate-900">{selectedCamera.location?.path}</p>
                   <p className="text-slate-500">
-                    Target cap: {maxW}×{maxH} @ {maxFps} fps • Video only
+                    Target cap: {effWidth}×{effHeight} @ {maxFps} fps • Video only
                   </p>
                 </div>
-                <StatusBadge
-                  status={
-                    streamState === 'live'
-                      ? 'online'
-                      : streamState === 'connecting'
-                        ? 'connecting'
-                        : streamState === 'reconnecting'
-                          ? 'reconnecting'
-                          : selectedCamera.status
-                  }
-                />
+                <div className="flex flex-wrap items-center gap-2">
+                  <div
+                    role="group"
+                    aria-label="Stream video quality"
+                    className="inline-flex rounded-lg border border-slate-300 bg-white p-0.5 text-[11px] font-semibold"
+                  >
+                    {[
+                      { id: 'auto', label: hdW >= 1920 ? '1080p Auto' : 'Auto' },
+                      { id: 'balanced_720', label: '720p' },
+                      { id: 'low_480', label: '480p' },
+                    ].map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        disabled={isBusy}
+                        aria-pressed={qualityPreset === opt.id}
+                        onClick={() => setQualityPreset(opt.id)}
+                        className={`rounded-md px-2 py-1 transition-colors disabled:opacity-50 ${
+                          qualityPreset === opt.id
+                            ? 'bg-sky-600 text-white'
+                            : 'text-slate-700 hover:bg-slate-100'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                  <StatusBadge
+                    status={
+                      streamState === 'live'
+                        ? 'online'
+                        : streamState === 'connecting'
+                          ? 'connecting'
+                          : streamState === 'reconnecting'
+                            ? 'reconnecting'
+                            : selectedCamera.status
+                    }
+                  />
+                </div>
               </div>
             )}
 
@@ -682,21 +766,32 @@ export function MobileCameraPage() {
             </div>
 
             {telemetry && isBusy && (
-              <div className="grid grid-cols-3 gap-2 rounded-lg border border-slate-200 bg-slate-50 p-2.5 text-center text-xs">
-                <div>
-                  <p className="text-slate-500">Server FPS</p>
-                  <p className="font-mono font-bold text-slate-900">{Number(telemetry.fps || 0).toFixed(1)}</p>
+              <div className="space-y-2 rounded-lg border border-slate-200 bg-slate-50 p-2.5 text-center text-xs">
+                <div className="grid grid-cols-3 gap-2">
+                  <div>
+                    <p className="text-slate-500">Server FPS</p>
+                    <p className="font-mono font-bold text-slate-900">{Number(telemetry.fps || 0).toFixed(1)}</p>
+                  </div>
+                  <div>
+                    <p className="text-slate-500">Resolution</p>
+                    <p className="font-mono font-bold text-slate-900">
+                      {telemetry.width && telemetry.height ? `${telemetry.width}x${telemetry.height}` : '--'}
+                    </p>
+                  </div>
+                  <div>
+                    <p className="text-slate-500">Viewers</p>
+                    <p className="font-mono font-bold text-slate-900">{telemetry.viewer_count ?? 0}</p>
+                  </div>
                 </div>
-                <div>
-                  <p className="text-slate-500">Resolution</p>
-                  <p className="font-mono font-bold text-slate-900">
-                    {telemetry.width && telemetry.height ? `${telemetry.width}x${telemetry.height}` : '--'}
+                {(senderStats?.encodedFps != null || senderStats?.width) && (
+                  <p className="text-[11px] font-mono text-slate-500">
+                    Outbound WebRTC:{' '}
+                    {senderStats.width && senderStats.height ? `${senderStats.width}x${senderStats.height}` : '--'}
+                    {senderStats.encodedFps != null ? ` @ ${Number(senderStats.encodedFps).toFixed(1)} encoded fps` : ''}
+                    {senderStats.bitrateKbps != null ? ` • ${senderStats.bitrateKbps} kbps` : ''}
+                    {senderStats.rttMs != null ? ` • RTT ${senderStats.rttMs} ms` : ''}
                   </p>
-                </div>
-                <div>
-                  <p className="text-slate-500">Viewers</p>
-                  <p className="font-mono font-bold text-slate-900">{telemetry.viewer_count ?? 0}</p>
-                </div>
+                )}
               </div>
             )}
 

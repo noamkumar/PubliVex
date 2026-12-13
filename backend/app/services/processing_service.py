@@ -280,15 +280,16 @@ async def start_processing(
         if payload.sample_fps is not None
         else (vs.sample_fps if vs and vs.sample_fps is not None else settings.DEFAULT_SAMPLE_FPS)
     )
-    default_max_side = (
-        min(int(settings.MAX_FRAME_SIDE), 640)
-        if (str(getattr(settings, "DETECTOR_PROFILE", "balanced")).lower() == "balanced" and eff_session_mode == "live_paced")
-        else int(settings.MAX_FRAME_SIDE)
-    )
+    cfg_max_side = int(settings.MAX_FRAME_SIDE)
+    if getattr(runtime, "settings_manager", None) is not None:
+        try:
+            cfg_max_side = max(cfg_max_side, int(runtime.settings_manager.current().max_frame_side))
+        except Exception:
+            cfg_max_side = int(settings.MAX_FRAME_SIDE)
     max_frame_side = int(
         payload.max_frame_side
         if payload.max_frame_side is not None
-        else (vs.max_frame_side if vs and vs.max_frame_side is not None else default_max_side)
+        else (vs.max_frame_side if vs and vs.max_frame_side is not None else cfg_max_side)
     )
     playback_speed = (
         1.0

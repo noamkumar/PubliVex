@@ -337,11 +337,17 @@ def create_app(
             ):
                 await runtime.retention_worker.reconcile_on_startup_async()
 
+        preload_task: asyncio.Task[Any] | None = None
         if active_settings.FACE_PRELOAD:
-            try:
-                await runtime.run_blocking(runtime.face_engine.start, preload=True)
-            except Exception as exc:
-                logger.warning("Face engine preload failed: %s", exc)
+            async def _preload_face_engine() -> None:
+                try:
+                    await runtime.run_blocking(runtime.face_engine.start, preload=True)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.warning("Face engine preload failed: %s", exc)
+
+            preload_task = asyncio.create_task(_preload_face_engine(), name="publivex-face-preload")
 
         await runtime.gateway.start()
         if getattr(runtime, "analysis_scheduler", None) is not None:
@@ -356,6 +362,12 @@ def create_app(
         finally:
             trigger_app_shutdown(_app)
             step_grace = max(1.5, min(float(active_settings.SHUTDOWN_GRACE_SECONDS), 5.0))
+            if preload_task is not None and not preload_task.done():
+                preload_task.cancel()
+                try:
+                    await asyncio.wait_for(preload_task, timeout=min(1.5, step_grace))
+                except (asyncio.CancelledError, asyncio.TimeoutError, Exception):
+                    pass
             if getattr(runtime, "health_monitor", None) is not None:
                 await _shutdown_step("health_monitor.stop", runtime.health_monitor.stop(), timeout=step_grace)
             await _shutdown_step("session_guard.stop", runtime.session_guard.stop(), timeout=step_grace)

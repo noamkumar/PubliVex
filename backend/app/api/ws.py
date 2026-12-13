@@ -376,6 +376,9 @@ async def websocket_frames(websocket: WebSocket, camera_id: int) -> None:
         await websocket.close(code=1008)
         return
 
+    frames_param = (websocket.query_params.get("frames") or "1").strip().lower()
+    include_frames = frames_param not in {"0", "false", "no", "off"}
+
     await websocket.accept()
     sub = runtime.frame_hub.register_subscriber(
         camera_id,
@@ -383,6 +386,7 @@ async def websocket_frames(websocket: WebSocket, camera_id: int) -> None:
         user_id=record.user_id,
         auth_session_id=record.auth_session_id,
         can_view_biometric=can_view_biometric,
+        include_frames=include_frames,
     )
     try:
         proc_sum = dict(runtime.stream_manager.get_camera_processing_summary(camera_id))

@@ -140,6 +140,10 @@ def ingest_worker_main(conn: Any) -> None:
                 live_reconnect_max_seconds=float(req["live_reconnect_max_seconds"]),
                 poll_control=poll_control,
                 emit=emit,
+                preview_enabled=bool(req.get("preview_enabled", False)),
+                preview_fps=float(req.get("preview_fps") or 25.0),
+                preview_max_side=int(req.get("preview_max_side") or req["max_frame_side"]),
+                preview_jpeg_quality=int(req.get("preview_jpeg_quality") or 78),
             )
         elif source_mode == "RECORDED":
             run_recorded_ingestion(

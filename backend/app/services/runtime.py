@@ -144,15 +144,17 @@ class MobileRuntime:
             )
 
     async def on_stats_sample(self, camera_id: int, summary: dict[str, Any]) -> None:
-        await self.status_hub.maybe_broadcast_stats(
-            camera_id,
-            {
-                "type": "stream_stats",
-                "camera_id": camera_id,
-                "status": "online" if summary.get("state") == "connected" else summary.get("state"),
-                "stream": summary,
-            },
-        )
+        payload = {
+            "type": "stream_stats",
+            "camera_id": camera_id,
+            "status": "online" if summary.get("state") == "connected" else summary.get("state"),
+            "stream": summary,
+        }
+        sent = await self.status_hub.maybe_broadcast_stats(camera_id, payload)
+        if sent:
+            sid = summary.get("session_id")
+            if sid:
+                await self.status_hub.notify_mobile_session(str(sid), payload, close_socket=False)
 
 
 class AppRuntime(MobileRuntime):
@@ -500,13 +502,14 @@ def build_mobile_runtime(
         model_dir=str(settings.face_model_dir_path),
         device=settings.FACE_DEVICE,
         det_size=settings.FACE_DET_SIZE,
-        min_det_score=settings.FACE_MIN_DET_SCORE,
+        min_det_score=float(getattr(settings, "LIVE_DET_FLOOR", 0.18)),
         job_timeout_seconds=settings.FACE_JOB_TIMEOUT_SECONDS,
         max_pending_jobs=settings.FACE_MAX_PENDING_JOBS,
         preload=settings.FACE_PRELOAD,
         workers=settings.FACE_WORKERS,
         ort_intra_op_threads=settings.FACE_ORT_INTRA_OP_THREADS,
         ort_inter_op_threads=settings.FACE_ORT_INTER_OP_THREADS,
+        allow_cpu_fallback=bool(getattr(settings, "FACE_ALLOW_CPU_FALLBACK", True)),
     )
     face_engine = FaceEngineClient(face_cfg, testing_fake=testing_fake_face_engine)
 
@@ -568,10 +571,14 @@ def build_mobile_runtime(
 
     frame_bus = FrameBus()
     stats_consumer = StatsConsumer()
+    stream_manager_ref: dict[str, Any] = {"mgr": None}
     preview_consumer = PreviewConsumer(
-        has_subscribers=frame_hub.has_subscribers,
+        has_subscribers=frame_hub.has_frame_subscribers,
         on_preview_frame=frame_hub.broadcast_frame,
         jpeg_quality=settings.FRAME_JPEG_QUALITY,
+        should_encode_packet=lambda cid: not (
+            stream_manager_ref["mgr"] is not None and stream_manager_ref["mgr"].has_direct_preview(cid)
+        ),
     )
     analysis_scheduler = AnalysisScheduler(
         settings=settings,
@@ -604,6 +611,9 @@ def build_mobile_runtime(
         recorded_credits=settings.RECORDED_CREDITS,
         child_stop_timeout_seconds=settings.CHILD_STOP_TIMEOUT_SECONDS,
         child_silence_timeout_seconds=settings.CHILD_SILENCE_TIMEOUT_SECONDS,
+        preview_fps=float(getattr(settings, "PREVIEW_FPS", 25.0)),
+        preview_max_side=int(getattr(settings, "PREVIEW_MAX_SIDE", 1920)),
+        preview_jpeg_quality=int(settings.FRAME_JPEG_QUALITY),
     )
     stream_manager = StreamManager(
         config=ingest_cfg,
@@ -611,7 +621,11 @@ def build_mobile_runtime(
         stats_consumer=stats_consumer,
         mobile_gateway=gateway,
         on_event=_dispatch_ingest_event,
+        on_preview_frame=frame_hub.broadcast_frame,
+        has_preview_subscribers=frame_hub.has_frame_subscribers,
     )
+    stream_manager_ref["mgr"] = stream_manager
+    frame_hub.attach_subscriber_change_callback(stream_manager.set_preview_enabled)
     analysis_scheduler.attach_pipeline(stream_manager=stream_manager, frame_bus=frame_bus)
     session_guard.attach_stream_manager(stream_manager)
     session_guard.attach_ws_hubs(status_hub=status_hub, frame_hub=frame_hub, settings=settings)

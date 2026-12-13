@@ -39,21 +39,9 @@ class ArcFaceRecognizerWrapper:
             self.providers_in_use = list(rec_model.session.get_providers())
         except Exception:
             self.providers_in_use = []
+        self._is_directml = any("dml" in str(p).lower() for p in self.providers_in_use)
 
-    def align_and_extract(
-        self,
-        bgr_image: np.ndarray,
-        landmarks: list[tuple[float, float]],
-    ) -> tuple[np.ndarray, np.ndarray]:
-        """Align the face via 5-point similarity transform and extract L2-normalized float32 vector."""
-        kps_arr = np.asarray(landmarks, dtype=np.float32)
-        aligned_bgr = self._face_align.norm_crop(
-            bgr_image,
-            landmark=kps_arr,
-            image_size=self.input_image_size,
-            mode="arcface",
-        )
-        raw_feat = self._rec_model.get_feat(aligned_bgr)
+    def _normalize_raw_vector(self, raw_feat: Any) -> np.ndarray:
         vec = np.asarray(raw_feat, dtype=np.float32).reshape(-1)
         if vec.size != self.dimension:
             raise ValueError(f"Expected {self.dimension}-D vector, got {vec.size}.")
@@ -66,4 +54,65 @@ class ArcFaceRecognizerWrapper:
         final_norm = float(np.linalg.norm(normed))
         if abs(final_norm - 1.0) > NORM_TOLERANCE:
             raise ValueError(f"Normalized vector norm out of tolerance: {final_norm}.")
-        return aligned_bgr, normed
+        return normed
+
+    def align_face(
+        self,
+        bgr_image: np.ndarray,
+        landmarks: list[tuple[float, float]],
+    ) -> np.ndarray:
+        """Align the face via 5-point similarity transform into 112x112 BGR crop."""
+        kps_arr = np.asarray(landmarks, dtype=np.float32)
+        return self._face_align.norm_crop(
+            bgr_image,
+            landmark=kps_arr,
+            image_size=self.input_image_size,
+            mode="arcface",
+        )
+
+    def extract_aligned_batch(
+        self,
+        aligned_crops: list[np.ndarray],
+    ) -> list[tuple[np.ndarray | None, str | None]]:
+        """Extract normalized L2 embeddings for multiple aligned 112x112 crops in one batched ONNX call."""
+        if not aligned_crops:
+            return []
+        if len(aligned_crops) == 1:
+            try:
+                raw_feat = self._rec_model.get_feat(aligned_crops[0])
+                return [(self._normalize_raw_vector(raw_feat), None)]
+            except Exception as exc:
+                return [(None, str(exc))]
+
+        if not self._is_directml:
+            try:
+                raw_mat = np.asarray(self._rec_model.get_feat(aligned_crops), dtype=np.float32)
+                if raw_mat.ndim == 2 and raw_mat.shape[0] == len(aligned_crops) and raw_mat.shape[1] == self.dimension:
+                    norms = np.linalg.norm(raw_mat, axis=1, keepdims=True)
+                    valid_mask = np.all(np.isfinite(raw_mat), axis=1) & (norms[:, 0] > 0.0)
+                    if bool(np.all(valid_mask)):
+                        normed_mat = (raw_mat / norms).astype(np.float32)
+                        final_norms = np.linalg.norm(normed_mat, axis=1)
+                        if bool(np.all(np.abs(final_norms - 1.0) <= NORM_TOLERANCE)):
+                            return [(normed_mat[i], None) for i in range(len(aligned_crops))]
+            except Exception:
+                pass
+
+        results: list[tuple[np.ndarray | None, str | None]] = []
+        for crop in aligned_crops:
+            try:
+                raw_feat = self._rec_model.get_feat(crop)
+                results.append((self._normalize_raw_vector(raw_feat), None))
+            except Exception as exc:
+                results.append((None, str(exc)))
+        return results
+
+    def align_and_extract(
+        self,
+        bgr_image: np.ndarray,
+        landmarks: list[tuple[float, float]],
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Align the face via 5-point similarity transform and extract L2-normalized float32 vector."""
+        aligned_bgr = self.align_face(bgr_image, landmarks)
+        raw_feat = self._rec_model.get_feat(aligned_bgr)
+        return aligned_bgr, self._normalize_raw_vector(raw_feat)

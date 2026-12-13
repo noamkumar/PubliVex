@@ -1198,10 +1198,31 @@ export function RegisteredFacesPage() {
                                 className="h-14 w-14 shrink-0"
                               />
                               <div className="min-w-0 flex-1 space-y-0.5 text-[11px]">
-                                <p className="font-semibold text-slate-900">Photo #{idx + 1}</p>
+                                <div className="flex flex-wrap items-center gap-1">
+                                  <p className="font-semibold text-slate-900">
+                                    Photo #{idx + 1}
+                                  </p>
+                                  {emb.is_primary_reference && (
+                                    <span className="rounded bg-emerald-100 border border-emerald-300 px-1.5 py-0.5 text-[10px] font-bold text-emerald-900">
+                                      Primary
+                                    </span>
+                                  )}
+                                  {emb.quality_tier && (
+                                    <span
+                                      className={`rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase ${
+                                        emb.quality_tier === 'high'
+                                          ? 'bg-sky-100 text-sky-900'
+                                          : 'bg-amber-100 text-amber-950'
+                                      }`}
+                                    >
+                                      {emb.quality_tier}
+                                    </span>
+                                  )}
+                                </div>
                                 <p className="text-slate-600">
                                   Det: {emb.det_score !== null && emb.det_score !== undefined ? Number(emb.det_score).toFixed(2) : 'N/A'}
                                   {emb.face_px ? ` · ${Math.round(emb.face_px)} px` : ''}
+                                  {emb.pose_label ? ` · ${emb.pose_label}` : ''}
                                 </p>
                                 {canEnroll && (
                                   <button
@@ -1483,8 +1504,8 @@ export function RegisteredFacesPage() {
 
             {isAddPhoto && (
               <p className="rounded-lg border border-sky-200 bg-sky-50 p-2.5 text-xs text-sky-900">
-                Adds another angle or lighting condition (up to {targetMaxPhotos} active reference photos) alongside
-                existing photos without overwriting them.
+                Adds a frontal, left-side, right-side, 3/4, or alternate lighting photo (up to {targetMaxPhotos} active
+                reference photos) alongside existing photos without overwriting them.
               </p>
             )}
 
@@ -1555,6 +1576,14 @@ export function RegisteredFacesPage() {
                     {enrollAnalysis.can_enroll ? 'Passed required checks' : 'Blocked by quality check'}
                   </span>
                 </div>
+                {enrollAnalysis.quality_summary && (
+                  <p className="text-[11px] text-slate-700">
+                    <strong>{String(enrollAnalysis.quality_summary.quality_tier || '').toUpperCase()} QUALITY</strong> ·{' '}
+                    {enrollAnalysis.quality_summary.pose?.pose_label || 'Frontal'} ·{' '}
+                    {enrollAnalysis.quality_summary.face_px ?? '—'} px · Role:{' '}
+                    {enrollAnalysis.quality_summary.recommended_role || 'supplementary'}
+                  </p>
+                )}
                 <ul className="space-y-1">
                   {(enrollAnalysis.checks || []).map((chk) => (
                     <li key={chk.code} className="flex items-start gap-1.5">

@@ -16,11 +16,20 @@ from app.models.detection import SystemSetting
 from app.models.user import User
 from app.services.audit_service import record_audit_log
 
+MATCH_SETTINGS_KEY = "matching"
 MATCHING_SETTINGS_KEY = "matching"
 MATCHING_CALIBRATION_KEY = "matching_calibration"
 REVIEW_POLICY_KEY = "review_policy"
 LIVE_OVERLAY_KEY = "live_overlay"
-MATCH_PROFILE_WARNING = "PROVISIONAL: lower sensitivity finds more faces and produces more wrong names."
+MATCH_PROFILE_WARNING = "PROVISIONAL: presets adjust detector resolution, confidence, and face size while keeping identity match threshold at 0.55."
+MATCH_PROFILE_ALIASES: dict[str, str] = {
+    "strict": "strict",
+    "clear_close_cctv": "strict",
+    "balanced": "balanced",
+    "normal_cctv": "balanced",
+    "cctv_relaxed": "cctv_relaxed",
+    "distant_low_quality_cctv": "cctv_relaxed",
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -33,10 +42,14 @@ class MatchProfileSpec:
     probe_min_det_score: float
     det_size: int
     max_frame_side: int
+    label: str = ""
+    description: str = ""
 
     def as_dict(self) -> dict[str, Any]:
         return {
             "name": self.name,
+            "label": self.label or self.name,
+            "description": self.description,
             "match_threshold": self.match_threshold,
             "ambiguity_margin": self.ambiguity_margin,
             "uncertain_margin": self.uncertain_margin,
@@ -50,6 +63,8 @@ class MatchProfileSpec:
 MATCH_PROFILES: dict[str, MatchProfileSpec] = {
     "strict": MatchProfileSpec(
         name="strict",
+        label="Clear and close CCTV",
+        description="High-res close subjects (>=50 px, det>=0.60, det_size 640); lowest CPU cost, identity threshold 0.55.",
         match_threshold=0.55,
         ambiguity_margin=0.05,
         uncertain_margin=0.05,
@@ -60,7 +75,9 @@ MATCH_PROFILES: dict[str, MatchProfileSpec] = {
     ),
     "balanced": MatchProfileSpec(
         name="balanced",
-        match_threshold=0.50,
+        label="Normal CCTV",
+        description="Standard corridor/room CCTV (>=40 px, det>=0.50, det_size 800, 1280p frame); keeps identity threshold 0.55.",
+        match_threshold=0.55,
         ambiguity_margin=0.05,
         uncertain_margin=0.05,
         probe_min_face_px=40,
@@ -70,7 +87,9 @@ MATCH_PROFILES: dict[str, MatchProfileSpec] = {
     ),
     "cctv_relaxed": MatchProfileSpec(
         name="cctv_relaxed",
-        match_threshold=0.45,
+        label="Distant and low-quality CCTV",
+        description="Distant/off-angle capture (>=32 px, det>=0.40, det_size 960, 1080p frame); keeps identity threshold 0.55.",
+        match_threshold=0.55,
         ambiguity_margin=0.06,
         uncertain_margin=0.06,
         probe_min_face_px=32,
@@ -82,13 +101,14 @@ MATCH_PROFILES: dict[str, MatchProfileSpec] = {
 
 
 def default_match_profile_for_settings(settings: Settings) -> str:
-    return "strict" if settings.is_operational else "cctv_relaxed"
+    return "strict" if settings.is_operational else "balanced"
 
 
 def resolve_match_profile_spec(profile_name: str | None, settings: Settings | None = None) -> MatchProfileSpec:
     clean = (profile_name or "").strip().lower()
-    if clean in MATCH_PROFILES:
-        return MATCH_PROFILES[clean]
+    canonical = MATCH_PROFILE_ALIASES.get(clean)
+    if canonical in MATCH_PROFILES:
+        return MATCH_PROFILES[canonical]
     if settings is not None:
         return MATCH_PROFILES[default_match_profile_for_settings(settings)]
     return MATCH_PROFILES["strict"]
@@ -276,8 +296,9 @@ class MatchingSettingsManager:
         merged = dict(old_dict)
         req_profile = updates.get("match_profile")
         if isinstance(req_profile, str) and req_profile.strip():
-            prof_key = req_profile.strip().lower()
-            if prof_key not in MATCH_PROFILES:
+            prof_raw = req_profile.strip().lower()
+            prof_key = MATCH_PROFILE_ALIASES.get(prof_raw)
+            if not prof_key or prof_key not in MATCH_PROFILES:
                 raise AppError(
                     422,
                     "VALIDATION_ERROR",
@@ -286,7 +307,11 @@ class MatchingSettingsManager:
                 )
             prof_spec = MATCH_PROFILES[prof_key]
             merged["match_profile"] = prof_spec.name
-            merged["match_threshold"] = prof_spec.match_threshold
+            if "match_threshold" not in updates:
+                merged["match_threshold"] = max(
+                    float(merged.get("match_threshold", prof_spec.match_threshold)),
+                    float(prof_spec.match_threshold),
+                )
             merged["ambiguity_margin"] = prof_spec.ambiguity_margin
             merged["uncertain_margin"] = prof_spec.uncertain_margin
             merged["probe_min_face_px"] = prof_spec.probe_min_face_px
@@ -403,28 +428,28 @@ class MatchingSettingsManager:
         return payload
 
 
-def _extract_review_policy_value(raw: Any) -> Literal["off", "required", "optional"] | None:
+def _extract_review_policy_value(raw: Any) -> Literal["off", "required", "optional", "uncertain_only"] | None:
     if isinstance(raw, str):
         val = raw.strip().lower()
-        if val in {"off", "required", "optional"}:
+        if val in {"off", "required", "optional", "uncertain_only"}:
             return val  # type: ignore[return-value]
         return None
     if isinstance(raw, dict):
         for k in ("policy", "value", "review_policy"):
             v = raw.get(k)
-            if isinstance(v, str) and v.strip().lower() in {"off", "required", "optional"}:
+            if isinstance(v, str) and v.strip().lower() in {"off", "required", "optional", "uncertain_only"}:
                 return v.strip().lower()  # type: ignore[return-value]
     return None
 
 
-def get_raw_stored_review_policy(db: Session) -> Literal["off", "required", "optional"] | None:
+def get_raw_stored_review_policy(db: Session) -> Literal["off", "required", "optional", "uncertain_only"] | None:
     row = db.scalar(select(SystemSetting).where(SystemSetting.key == REVIEW_POLICY_KEY))
     if row is None:
         return None
     return _extract_review_policy_value(row.value_json)
 
 
-def get_effective_review_policy(db: Session, settings: Settings) -> Literal["off", "required", "optional"]:
+def get_effective_review_policy(db: Session, settings: Settings) -> Literal["off", "required", "optional", "uncertain_only"]:
     """Return 'required' in operational mode; in demo mode return stored value or 'off'."""
     if settings.is_operational:
         return "required"
@@ -435,18 +460,18 @@ def get_effective_review_policy(db: Session, settings: Settings) -> Literal["off
 def set_review_policy(
     db: Session,
     *,
-    policy: Literal["off", "required", "optional"],
+    policy: Literal["off", "required", "optional", "uncertain_only"],
     actor: User,
     settings: Settings,
-) -> Literal["off", "required", "optional"]:
+) -> Literal["off", "required", "optional", "uncertain_only"]:
     if settings.is_operational:
         raise AppError(
             409,
             "REVIEW_POLICY_LOCKED",
             "Review policy cannot be changed in operational mode; review is always required.",
         )
-    if policy not in {"off", "required", "optional"}:
-        raise AppError(422, "VALIDATION_ERROR", "review_policy must be 'off', 'required', or 'optional'.")
+    if policy not in {"off", "required", "optional", "uncertain_only"}:
+        raise AppError(422, "VALIDATION_ERROR", "review_policy must be 'off', 'uncertain_only', 'required', or 'optional'.")
 
     actor_id = int(actor.id)
     now = utc_now()

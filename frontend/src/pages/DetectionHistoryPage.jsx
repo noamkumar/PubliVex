@@ -413,7 +413,9 @@ export function DetectionHistoryPage() {
                 <StatusBadge status={row.review_status} />
                 {row.review_status === 'pending' ? (
                   <p className="text-[10px] font-medium text-amber-800">
-                    Machine match{reviewPolicy === 'optional' ? ' • Optional review' : ' • Needs review'}
+                    {reviewPolicy === 'uncertain_only' && !(row.uncertain || row.ambiguous || row.track_conflict)
+                      ? 'Detected (auto-accepted under uncertain-only policy)'
+                      : `Machine match${reviewPolicy === 'optional' ? ' • Optional review' : ' • Needs review'}`}
                   </p>
                 ) : row.review_status === 'verified' ? (
                   <p className="text-[10px] text-emerald-700 font-medium">

@@ -2,11 +2,14 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 import math
+import os
 from pathlib import Path
 import time
 from typing import Any, Callable
 
 import cv2
+
+_REAL_VIDEO_CAPTURE_CLS = getattr(cv2, "VideoCapture", None)
 
 from camera_engine.frame_processor import (
     configure_silent_opencv,
@@ -81,7 +84,14 @@ def run_recorded_ingestion(
         return
 
     cap = cv2.VideoCapture()
-    if not cap.open(str(path_obj), cv2.CAP_FFMPEG):
+    # Recorded MP4/file demuxing must never inherit RTSP low-latency/nobuffer env overrides.
+    prev_opts = os.environ.pop("OPENCV_FFMPEG_CAPTURE_OPTIONS", None)
+    try:
+        opened = cap.open(str(path_obj), cv2.CAP_FFMPEG)
+    finally:
+        if prev_opts is not None:
+            os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = prev_opts
+    if not opened:
         probe = validate_recorded_video(path_obj, timeout_seconds=5)
         codec = (probe.details or {}).get("codec") if probe.details else None
         if probe.status == "online" and codec:
@@ -171,62 +181,109 @@ def run_recorded_ingestion(
                     credits += max(0, int(cmd_msg.get("n", 1)))
             _maybe_heartbeat()
 
+        can_fast_grab = (
+            isinstance(_REAL_VIDEO_CAPTURE_CLS, type)
+            and isinstance(cap, _REAL_VIDEO_CAPTURE_CLS)
+            and callable(getattr(cap, "grab", None))
+            and callable(getattr(cap, "retrieve", None))
+        )
+
+        def _handle_decode_miss(*, pos_before: float, explicit_corrupt: bool) -> bool:
+            """Update decode-error counters and return True if loop should terminate on EOF/abort."""
+            nonlocal consec_decode_errors, corrupt_abort, truncated_warning, probe_cache
+            pos_after = float(cap.get(cv2.CAP_PROP_POS_FRAMES) or 0.0)
+            pos_advanced = pos_after > pos_before
+            if not explicit_corrupt and not pos_advanced and consec_decode_errors >= 1:
+                if frames_decoded == 0:
+                    corrupt_abort = True
+                elif cap_frame_count > 5 and frames_decoded < int(cap_frame_count * 0.85):
+                    truncated_warning = True
+                else:
+                    if probe_cache is None and path_obj.is_file() and path_obj.stat().st_size > 128:
+                        probe_cache = validate_recorded_video(path_obj, timeout_seconds=5)
+                    expected_dur_ms = (
+                        float(probe_cache.duration_seconds) * 1000.0
+                        if probe_cache is not None and probe_cache.duration_seconds
+                        else 0.0
+                    )
+                    if expected_dur_ms > 1500.0 and last_pts_ms < (expected_dur_ms * 0.85):
+                        truncated_warning = True
+                return True
+            consec_decode_errors += 1
+            if consec_decode_errors >= max_consec_decode_errors:
+                corrupt_abort = True
+                return True
+            return False
+
+        def _resolve_pts_ms(frame_index: int) -> float:
+            nonlocal timestamp_anomalies
+            raw_pos = float(cap.get(cv2.CAP_PROP_POS_MSEC))
+            est_ms = float(frame_index) * nominal_step_ms
+            if math.isfinite(raw_pos) and (raw_pos > 0.0 or (frame_index == 0 and raw_pos >= 0.0)):
+                pts_val = raw_pos
+            else:
+                pts_val = est_ms
+            if prev_pts_ms is not None and pts_val <= prev_pts_ms:
+                timestamp_anomalies += 1
+                pts_val = prev_pts_ms + nominal_step_ms
+            return pts_val
+
         while not stop_requested:
             _drain_control(0.0)
             if stop_requested:
                 break
 
             pos_before = float(cap.get(cv2.CAP_PROP_POS_FRAMES) or 0.0)
-            try:
-                ok, frame = cap.read()
-                read_exc = False
-            except Exception:
-                ok, frame = False, None
-                read_exc = True
+            frame = None
+            frame_index = frames_decoded
+
+            if can_fast_grab:
+                try:
+                    ok_grab = bool(cap.grab())
+                    read_exc = False
+                except Exception:
+                    ok_grab = False
+                    read_exc = True
+
+                if not ok_grab:
+                    if _handle_decode_miss(pos_before=pos_before, explicit_corrupt=read_exc):
+                        break
+                    continue
+
+                pts_ms = _resolve_pts_ms(frame_index)
+                # Skip expensive YUV->BGR pixel conversion on frames between AI sample timestamps.
+                if pts_ms + 1e-6 < next_sample_ms:
+                    consec_decode_errors = 0
+                    frames_decoded += 1
+                    prev_pts_ms = pts_ms
+                    last_pts_ms = pts_ms
+                    continue
+
+                try:
+                    ok, frame = cap.retrieve()
+                    read_exc = False
+                except Exception:
+                    ok, frame = False, None
+                    read_exc = True
+            else:
+                try:
+                    ok, frame = cap.read()
+                    read_exc = False
+                except Exception:
+                    ok, frame = False, None
+                    read_exc = True
 
             if not ok or frame is None or getattr(frame, "size", 1) == 0:
-                pos_after = float(cap.get(cv2.CAP_PROP_POS_FRAMES) or 0.0)
                 explicit_corrupt = read_exc or (ok and (frame is None or getattr(frame, "size", 1) == 0))
-                pos_advanced = pos_after > pos_before
-
-                # Real EOF on container when read() returns False without advancing and not an explicit corrupt frame
-                if not explicit_corrupt and not pos_advanced and consec_decode_errors >= 1:
-                    if frames_decoded == 0:
-                        corrupt_abort = True
-                    elif cap_frame_count > 5 and frames_decoded < int(cap_frame_count * 0.85):
-                        truncated_warning = True
-                    else:
-                        if probe_cache is None and path_obj.is_file() and path_obj.stat().st_size > 128:
-                            probe_cache = validate_recorded_video(path_obj, timeout_seconds=5)
-                        expected_dur_ms = (
-                            float(probe_cache.duration_seconds) * 1000.0
-                            if probe_cache is not None and probe_cache.duration_seconds
-                            else 0.0
-                        )
-                        if expected_dur_ms > 1500.0 and last_pts_ms < (expected_dur_ms * 0.85):
-                            truncated_warning = True
-                    break
-
-                consec_decode_errors += 1
-                if consec_decode_errors >= max_consec_decode_errors:
-                    corrupt_abort = True
+                if _handle_decode_miss(pos_before=pos_before, explicit_corrupt=explicit_corrupt):
                     break
                 continue
 
             consec_decode_errors = 0
-            frame_index = frames_decoded
             frames_decoded += 1
+            if not can_fast_grab:
+                pts_ms = _resolve_pts_ms(frame_index)
 
-            raw_pos = float(cap.get(cv2.CAP_PROP_POS_MSEC))
-            est_ms = float(frame_index) * nominal_step_ms
-            if math.isfinite(raw_pos) and (raw_pos > 0.0 or (frame_index == 0 and raw_pos >= 0.0)):
-                pts_ms = raw_pos
-            else:
-                pts_ms = est_ms
-
-            if prev_pts_ms is not None and pts_ms <= prev_pts_ms:
-                timestamp_anomalies += 1
-                pts_ms = prev_pts_ms + nominal_step_ms
             prev_pts_ms = pts_ms
             last_pts_ms = pts_ms
 

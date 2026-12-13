@@ -9,6 +9,8 @@ export const MAX_EXTRAPOLATE_SECONDS = 0.4
 export const RESUME_BUFFER_SECONDS = 0.1
 export const PHONE_OVERLAY_FADE_START_SECONDS = 0.5
 export const PHONE_OVERLAY_MAX_AGE_SECONDS = 1.5
+export const LIVE_OVERLAY_HOLD_FADE_START_SECONDS = 1.6
+export const LIVE_OVERLAY_HOLD_MAX_AGE_SECONDS = 2.8
 
 function faceTrackKey(face) {
   if (!face) return null
@@ -58,7 +60,8 @@ export function interpolateFaceLists(facesA = [], facesB = [], alpha = 0) {
   const a = Array.isArray(facesA) ? facesA : []
   const b = Array.isArray(facesB) ? facesB : []
   const t = clamp01(alpha)
-  if (t <= 0 || b.length === 0) return a
+  if (t <= 0) return a
+  if (b.length === 0) return []
   if (t >= 1 || a.length === 0) return b
 
   const usedB = new Set()

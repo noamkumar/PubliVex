@@ -82,9 +82,12 @@ class GatewayError(Exception):
 
 @dataclass(frozen=True, slots=True)
 class MobileGatewayConfig:
-    max_width: int = 640
-    max_height: int = 480
-    max_fps: int = 15
+    max_width: int = 1280
+    max_height: int = 720
+    max_fps: int = 30
+    hd_max_width: int = 1920
+    hd_max_height: int = 1080
+    hd_max_bitrate_bps: int = 4_000_000
     ice_stun_urls: tuple[str, ...] = ()
     frame_stall_seconds: float = 5.0
     connect_timeout_seconds: float = 20.0
@@ -92,7 +95,7 @@ class MobileGatewayConfig:
     max_viewer_connections: int = 8
     max_sdp_bytes: int = 65536
     stats_window_seconds: float = 5.0
-    ice_gather_timeout_seconds: float = 5.0
+    ice_gather_timeout_seconds: float = 1.5
 
 
 @dataclass(frozen=True, slots=True)

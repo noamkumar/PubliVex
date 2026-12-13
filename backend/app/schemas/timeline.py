@@ -196,7 +196,7 @@ class PersonTimelineResponse(BaseModel):
     first_sighting: TimelineDetectionItemOut | None = None
     last_confirmed_sighting: TimelineDetectionItemOut | None = None
     last_machine_matched_event: TimelineDetectionItemOut | None = None
-    review_policy: Literal["off", "required", "optional"] = "required"
+    review_policy: Literal["off", "required", "optional", "uncertain_only"] = "required"
     last_confirmed_caption: str | None = None
     visits: list[TimelineVisitOut] = Field(default_factory=list)
     gaps: list[TimelineGapOut] = Field(default_factory=list)

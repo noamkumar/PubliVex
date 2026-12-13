@@ -874,6 +874,8 @@ def get_person_timeline_sync(
     if last_confirmed_out is None and filtered:
         if eff_review_policy == "off":
             last_confirmed_caption = "Off in demo mode; last detected sighting shown from machine matches."
+        elif eff_review_policy == "uncertain_only":
+            last_confirmed_caption = "Uncertain-match review active; routine hits detected automatically and uncertain matches triaged."
         elif eff_review_policy == "optional":
             last_confirmed_caption = "No human-verified sighting (review is optional in demo mode)"
         else:

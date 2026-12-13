@@ -35,6 +35,7 @@ class _FrameSubscriber:
     sender_task: asyncio.Task[Any] | None = None
     auth_session_id: str | None = None
     can_view_biometric: bool = False
+    include_frames: bool = True
 
 
 class FramePreviewHub:
@@ -49,12 +50,14 @@ class FramePreviewHub:
         clock: Callable[[], float] = time.monotonic,
         overlay_config_getter: Callable[[], dict[str, bool]] | None = None,
         is_operational: bool = False,
+        on_frame_subscriber_change: Callable[[int, bool], None] | None = None,
     ) -> None:
         self.ticket_ttl_seconds = ticket_ttl_seconds
         self.queue_maxsize = queue_maxsize
         self.ctrl_queue_maxsize = ctrl_queue_maxsize
         self._clock = clock
         self._overlay_config_getter = overlay_config_getter
+        self._on_frame_subscriber_change = on_frame_subscriber_change
         self._is_operational = bool(is_operational)
         self._tickets: dict[str, FrameTicketRecord] = {}
         self._subscribers: dict[int, dict[str, _FrameSubscriber]] = {}
@@ -240,6 +243,10 @@ class FramePreviewHub:
         subs = self._subscribers.get(int(camera_id))
         return bool(subs)
 
+    def has_frame_subscribers(self, camera_id: int) -> bool:
+        subs = self._subscribers.get(int(camera_id))
+        return any(s.include_frames for s in subs.values()) if subs else False
+
     def total_subscribers(self) -> int:
         return sum(len(subs) for subs in self._subscribers.values())
 
@@ -251,8 +258,10 @@ class FramePreviewHub:
         user_id: int,
         auth_session_id: str | None = None,
         can_view_biometric: bool = False,
+        include_frames: bool = True,
     ) -> _FrameSubscriber:
         cam_id = int(camera_id)
+        had_frames = self.has_frame_subscribers(cam_id)
         sub_id = secrets.token_hex(8)
         sub = _FrameSubscriber(
             subscriber_id=sub_id,
@@ -264,20 +273,35 @@ class FramePreviewHub:
             wake_event=asyncio.Event(),
             auth_session_id=auth_session_id,
             can_view_biometric=bool(can_view_biometric),
+            include_frames=bool(include_frames),
         )
         sub.sender_task = asyncio.create_task(self._writer_loop(sub))
         self._subscribers.setdefault(cam_id, {})[sub_id] = sub
+        if bool(include_frames) and not had_frames and self._on_frame_subscriber_change is not None:
+            try:
+                self._on_frame_subscriber_change(cam_id, True)
+            except Exception:
+                pass
         return sub
 
     def unregister_subscriber(self, camera_id: int, subscriber_id: str) -> None:
-        cam_subs = self._subscribers.get(int(camera_id))
+        cam_id = int(camera_id)
+        cam_subs = self._subscribers.get(cam_id)
         if not cam_subs:
             return
         sub = cam_subs.pop(subscriber_id, None)
         if not cam_subs:
-            self._subscribers.pop(int(camera_id), None)
+            self._subscribers.pop(cam_id, None)
         if sub is not None and sub.sender_task is not None and sub.sender_task is not asyncio.current_task():
             sub.sender_task.cancel()
+        if sub is not None and sub.include_frames and not self.has_frame_subscribers(cam_id) and self._on_frame_subscriber_change is not None:
+            try:
+                self._on_frame_subscriber_change(cam_id, False)
+            except Exception:
+                pass
+
+    def attach_subscriber_change_callback(self, cb: Callable[[int, bool], None] | None) -> None:
+        self._on_frame_subscriber_change = cb
 
     async def _writer_loop(self, sub: _FrameSubscriber) -> None:
         try:
@@ -324,6 +348,8 @@ class FramePreviewHub:
         if not cam_subs:
             return
         for sub in list(cam_subs.values()):
+            if not sub.include_frames:
+                continue
             if sub.frame_queue.full():
                 try:
                     sub.frame_queue.get_nowait()

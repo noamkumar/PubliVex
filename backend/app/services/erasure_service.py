@@ -365,14 +365,10 @@ def erase_person_sync(
             al_res = session.execute(delete(Alert).where(Alert.person_id == person_id))
             alerts_deleted = int(al_res.rowcount or 0)
 
-        tx_det_ids = [
-            int(did)
-            for did in session.scalars(select(Detection.id).where(Detection.person_id == person_id)).all()
-        ]
-        erasure_counts.setdefault("_captured_det_ids", []).extend(tx_det_ids)
+        erasure_counts.setdefault("_captured_det_ids", []).extend(det_ids)
         smp_where = (
-            or_(DetectionSample.person_id == person_id, DetectionSample.detection_id.in_(tx_det_ids))
-            if tx_det_ids
+            or_(DetectionSample.person_id == person_id, DetectionSample.detection_id.in_(det_ids))
+            if det_ids
             else (DetectionSample.person_id == person_id)
         )
         smp_del_res = session.execute(delete(DetectionSample).where(smp_where))

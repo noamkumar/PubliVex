@@ -31,15 +31,16 @@ class FaceEngineError(Exception):
 class FaceEngineConfig:
     model_name: str = "buffalo_l"
     model_dir: str = "./models"
-    device: str = "auto"  # auto | cpu | cuda
+    device: str = "auto"  # auto | cpu | cuda | directml
     det_size: int = 640
     min_det_score: float = 0.70
     job_timeout_seconds: float = 30.0
     max_pending_jobs: int = 4
     preload: bool = False
-    workers: int = 1
+    workers: int = 0  # 0 = hardware-aware auto (1 on GPU / <=4 cores, 2 on multi-core CPU)
     ort_intra_op_threads: int = 0
     ort_inter_op_threads: int = 0
+    allow_cpu_fallback: bool = True
 
 
 class FakeFaceEngine:
@@ -183,8 +184,13 @@ class FakeFaceEngine:
         bgr_image: np.ndarray,
         *,
         det_size: int = 640,
+        det_thresh: float | None = None,
         max_faces: int = 20,
         reid_skip_boxes: list[tuple[float, float, float, float]] | None = None,
+        multi_scale: bool = False,
+        multi_scale_mode: str = "empty_or_small",
+        embed_min_det_score: float | None = None,
+        embed_min_face_px: int | None = None,
     ) -> dict[str, Any]:
         if not self.loaded:
             self.load()
@@ -238,8 +244,13 @@ class FakeFaceEngine:
 
         class _FakeDet:
             @staticmethod
-            def detect(_img: np.ndarray, *, input_size: tuple[int, int] | None = None) -> list[DetectedFace]:
-                _ = input_size
+            def detect(
+                _img: np.ndarray,
+                *,
+                input_size: tuple[int, int] | None = None,
+                det_thresh: float | None = None,
+            ) -> list[DetectedFace]:
+                _ = (input_size, det_thresh)
                 return detected
 
         class _FakeRec:
@@ -277,8 +288,13 @@ class FakeFaceEngine:
             recognizer=_FakeRec(),
             model_meta=meta,
             det_size=det_size,
+            det_thresh=det_thresh,
             max_faces=max_faces,
             reid_skip_boxes=reid_skip_boxes,
+            multi_scale=multi_scale,
+            multi_scale_mode=multi_scale_mode,
+            embed_min_det_score=embed_min_det_score,
+            embed_min_face_px=embed_min_face_px,
         )
         if spec.get("alignment_spec") is not None:
             out["engine"]["alignment_spec"] = spec["alignment_spec"]
@@ -300,15 +316,64 @@ def _select_providers(device: str, available: list[str]) -> tuple[list[str], str
     if mode in {"directml", "dml"}:
         if not has_dml:
             raise RuntimeError("FACE_DEVICE=directml requested, but DmlExecutionProvider is unavailable in onnxruntime.")
-        return ["DmlExecutionProvider", "CPUExecutionProvider"], "directml", -1
+        return ["DmlExecutionProvider", "CPUExecutionProvider"], "directml", 0
     if has_cuda:
         return ["CUDAExecutionProvider", "CPUExecutionProvider"], "cuda", 0
     if has_dml:
-        return ["DmlExecutionProvider", "CPUExecutionProvider"], "directml", -1
+        return ["DmlExecutionProvider", "CPUExecutionProvider"], "directml", 0
     return ["CPUExecutionProvider"], "cpu", -1
 
 
-def _load_real_models(cfg: FaceEngineConfig) -> tuple[Any, Any, dict[str, Any]]:
+def _collect_onnx_file_hashes(onnx_dir: Path) -> list[dict[str, Any]]:
+    """Return [{name, size_bytes, sha256}] using a file-stat-keyed temp cache to skip repeat 340MB hashing."""
+    import hashlib as _hl  # noqa: PLC0415
+    import json as _json  # noqa: PLC0415
+    import tempfile as _tmp  # noqa: PLC0415
+
+    paths = sorted(onnx_dir.glob("*.onnx"))
+    stats_key = [[p.name, int(p.stat().st_size), int(p.stat().st_mtime_ns)] for p in paths]
+    cache_id = _hl.sha256(str(onnx_dir.resolve()).encode("utf-8")).hexdigest()[:12]
+    cache_path = Path(_tmp.gettempdir()) / f"publivex_onnx_sha_{cache_id}.json"
+    try:
+        if cache_path.is_file():
+            cached = _json.loads(cache_path.read_text(encoding="utf-8"))
+            if cached.get("key") == stats_key and isinstance(cached.get("files"), list):
+                return list(cached["files"])
+    except Exception:
+        pass
+
+    files: list[dict[str, Any]] = []
+    for p in paths:
+        h = _hl.sha256()
+        with p.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(1048576), b""):
+                h.update(chunk)
+        files.append(
+            {
+                "name": p.name,
+                "size_bytes": int(p.stat().st_size),
+                "sha256": h.hexdigest(),
+            }
+        )
+    try:
+        tmp_cache = cache_path.with_suffix(f".{os.getpid()}.tmp")
+        tmp_cache.write_text(_json.dumps({"key": stats_key, "files": files}), encoding="utf-8")
+        os.replace(tmp_cache, cache_path)
+    except Exception:
+        pass
+    return files
+
+
+def _init_models_for_provider(
+    cfg: FaceEngineConfig,
+    *,
+    providers: list[str],
+    selected_device: str,
+    ctx_id: int,
+    worker_count: int,
+    hw_cpu_logical: int,
+    hw_cpu_physical: int,
+) -> tuple[Any, Any, dict[str, Any]]:
     import onnxruntime as ort
     from insightface.app import FaceAnalysis
 
@@ -319,38 +384,50 @@ def _load_real_models(cfg: FaceEngineConfig) -> tuple[Any, Any, dict[str, Any]]:
         SIMILARITY_METRIC,
     )
     from ai_engine.face_detection.detector import SCRFDDetectorWrapper
-
-    avail = list(ort.get_available_providers())
-    providers, selected_device, ctx_id = _select_providers(cfg.device, avail)
+    from ai_engine.hardware import compute_ort_thread_budget
 
     model_dir = Path(cfg.model_dir).expanduser()
     model_dir.mkdir(parents=True, exist_ok=True)
     direct_dir = model_dir / cfg.model_name
     load_target = str(direct_dir) if direct_dir.is_dir() else cfg.model_name
 
-    intra_threads = max(0, int(getattr(cfg, "ort_intra_op_threads", 0) or 0))
-    inter_threads = max(0, int(getattr(cfg, "ort_inter_op_threads", 0) or 0))
-    worker_count = max(1, int(getattr(cfg, "workers", 1) or 1))
-    if intra_threads == 0 and selected_device == "cpu" and worker_count >= 2:
-        intra_threads = max(1, (os.cpu_count() or 4) // max(1, worker_count * 2))
-        if inter_threads == 0:
-            inter_threads = 1
+    intra_threads, inter_threads = compute_ort_thread_budget(
+        device=selected_device,
+        worker_count=worker_count,
+        cpu_logical=hw_cpu_logical,
+        cpu_physical=hw_cpu_physical,
+        configured_intra=int(getattr(cfg, "ort_intra_op_threads", 0) or 0),
+        configured_inter=int(getattr(cfg, "ort_inter_op_threads", 0) or 0),
+    )
     face_kwargs: dict[str, Any] = {
         "name": load_target,
         "root": str(model_dir),
         "allowed_modules": ["detection", "recognition"],
         "providers": providers,
     }
-    if intra_threads > 0 or inter_threads > 0:
-        sess_options = ort.SessionOptions()
-        if intra_threads > 0:
-            sess_options.intra_op_num_threads = intra_threads
-        if inter_threads > 0:
-            sess_options.inter_op_num_threads = inter_threads
-        face_kwargs["sess_options"] = sess_options
+    sess_options = ort.SessionOptions()
+    # CPU suffers significant latency penalty on ORT_ENABLE_ALL layout reorders for ResNet50 (EXTENDED wins on load + embed).
+    sess_options.graph_optimization_level = (
+        ort.GraphOptimizationLevel.ORT_ENABLE_EXTENDED
+        if selected_device == "cpu"
+        else ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+    )
+    sess_options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+    if selected_device == "directml":
+        # DirectML requires disabling memory pattern & parallel seq execution for stable multi-call GPU graphs.
+        sess_options.enable_mem_pattern = False
+    else:
+        sess_options.enable_mem_pattern = True
+    if intra_threads > 0:
+        sess_options.intra_op_num_threads = intra_threads
+    if inter_threads > 0:
+        sess_options.inter_op_num_threads = inter_threads
+    face_kwargs["sess_options"] = sess_options
 
+    t_load0 = time.perf_counter()
     app = FaceAnalysis(**face_kwargs)
-    det_floor = min(0.40, max(0.15, cfg.min_det_score * 0.5))
+    # Decouple SCRFD initialization floor from enrollment quality rules so off-angle and distant faces reach tracking
+    det_floor = min(0.22, max(0.15, float(cfg.min_det_score)))
     app.prepare(ctx_id=ctx_id, det_thresh=det_floor, det_size=(cfg.det_size, cfg.det_size))
 
     det_model = app.models.get("detection")
@@ -372,26 +449,36 @@ def _load_real_models(cfg: FaceEngineConfig) -> tuple[Any, Any, dict[str, Any]]:
         else "cpu"
     )
 
+    # Execute lightweight kernel warmup inside provider init so GPU drivers & workspaces compile upfront.
+    t_warm0 = time.perf_counter()
+    dummy_det_side = 640 if actual_device in {"directml", "cuda"} else max(320, min(640, int(cfg.det_size or 640)))
+    detector.detect(np.zeros((256, 256, 3), dtype=np.uint8), input_size=(dummy_det_side, dummy_det_side))
+    if actual_device in {"directml", "cuda"}:
+        # Pre-warm rectangular live & tile shapes once so first wide live/RTSP frames avoid shader compile stalls.
+        detector.detect(np.zeros((256, 256, 3), dtype=np.uint8), input_size=(640, 384))
+        detector.detect(np.zeros((256, 256, 3), dtype=np.uint8), input_size=(640, 480))
+    try:
+        from insightface.utils.face_align import norm_crop  # noqa: PLC0415
+
+        _ = norm_crop(
+            np.zeros((128, 128, 3), dtype=np.uint8),
+            np.array([[38.0, 51.0], [73.0, 51.0], [56.0, 71.0], [41.0, 92.0], [70.0, 92.0]], dtype=np.float32),
+            image_size=112,
+        )
+    except Exception:
+        pass
+    if hasattr(recognizer, "extract_aligned_batch"):
+        batch_probe = recognizer.extract_aligned_batch([np.zeros((112, 112, 3), dtype=np.uint8)])
+        if batch_probe and batch_probe[0][1] is not None:
+            raise RuntimeError(f"Recognizer kernel check failed: {batch_probe[0][1]}")
+    warmup_ms = round((time.perf_counter() - t_warm0) * 1000.0, 2)
+    load_ms = round((time.perf_counter() - t_load0) * 1000.0, 2)
+
     onnx_dir = next(
         (d for d in (direct_dir, model_dir / "models" / cfg.model_name) if d.is_dir() and list(d.glob("*.onnx"))),
         None,
     )
-    onnx_files: list[dict[str, Any]] = []
-    if onnx_dir is not None:
-        import hashlib as _hl  # noqa: PLC0415
-
-        for p in sorted(onnx_dir.glob("*.onnx")):
-            h = _hl.sha256()
-            with p.open("rb") as fh:
-                for chunk in iter(lambda: fh.read(65536), b""):
-                    h.update(chunk)
-            onnx_files.append(
-                {
-                    "name": p.name,
-                    "size_bytes": int(p.stat().st_size),
-                    "sha256": h.hexdigest(),
-                }
-            )
+    onnx_files = _collect_onnx_file_hashes(onnx_dir) if onnx_dir is not None else []
 
     meta = {
         "state": "ready",
@@ -408,9 +495,52 @@ def _load_real_models(cfg: FaceEngineConfig) -> tuple[Any, Any, dict[str, Any]]:
         "providers_in_use": providers_in_use,
         "ort_intra_op_threads": intra_threads,
         "ort_inter_op_threads": inter_threads,
+        "load_ms": load_ms,
+        "warmup_ms": warmup_ms,
+        "fallback_used": False,
+        "fallback_reason": None,
         "last_error": None,
     }
     return detector, recognizer, meta
+
+
+def _load_real_models(cfg: FaceEngineConfig) -> tuple[Any, Any, dict[str, Any]]:
+    import onnxruntime as ort
+    from ai_engine.hardware import get_hardware_snapshot
+
+    hw = get_hardware_snapshot()
+    avail = list(ort.get_available_providers())
+    providers, selected_device, ctx_id = _select_providers(cfg.device, avail)
+    worker_count = max(1, int(getattr(cfg, "workers", 1) or 1))
+    allow_fallback = bool(getattr(cfg, "allow_cpu_fallback", True)) or (cfg.device or "auto").lower() == "auto"
+
+    try:
+        return _init_models_for_provider(
+            cfg,
+            providers=providers,
+            selected_device=selected_device,
+            ctx_id=ctx_id,
+            worker_count=worker_count,
+            hw_cpu_logical=hw.cpu_logical,
+            hw_cpu_physical=hw.cpu_physical,
+        )
+    except Exception as exc:
+        if selected_device != "cpu" and allow_fallback and "CPUExecutionProvider" in avail:
+            reason = f"{selected_device} init/warmup failed ({type(exc).__name__}: {str(exc)[:140]})"
+            logger.warning("Falling back to CPUExecutionProvider: %s", reason)
+            detector, recognizer, meta = _init_models_for_provider(
+                cfg,
+                providers=["CPUExecutionProvider"],
+                selected_device="cpu",
+                ctx_id=-1,
+                worker_count=worker_count,
+                hw_cpu_logical=hw.cpu_logical,
+                hw_cpu_physical=hw.cpu_physical,
+            )
+            meta["fallback_used"] = True
+            meta["fallback_reason"] = reason
+            return detector, recognizer, meta
+        raise
 
 
 def _worker_main(conn: Any, cfg_dict: dict[str, Any]) -> None:
@@ -424,9 +554,7 @@ def _worker_main(conn: Any, cfg_dict: dict[str, Any]) -> None:
         nonlocal detector, recognizer, meta
         if detector is not None and recognizer is not None and meta is not None:
             return meta
-        t0 = time.perf_counter()
         detector, recognizer, meta = _load_real_models(cfg)
-        meta["load_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
         return meta
 
     try:
@@ -457,20 +585,97 @@ def _worker_main(conn: Any, cfg_dict: dict[str, Any]) -> None:
                 elif cmd == "analyze_frame":
                     status_meta = _ensure_loaded()
                     bgr = np.frombuffer(req["bgr_bytes"], dtype=np.uint8).reshape(req["shape"])
-                    eff_det_sz = req.get("det_size")
-                    # SCRFD ONNX Reshape_223 fails on non-640 shapes under DirectML; lock 640 when on DirectML
-                    if status_meta.get("device") == "directml" and eff_det_sz and int(eff_det_sz) != 640:
-                        eff_det_sz = 640
                     result = run_frame_analysis(
                         bgr_image=bgr,
                         detector=detector,
                         recognizer=recognizer,
                         model_meta={k: v for k, v in status_meta.items() if k != "last_error" and k != "state"},
-                        det_size=eff_det_sz,
+                        det_size=req.get("det_size"),
+                        det_thresh=req.get("det_thresh"),
                         max_faces=int(req.get("max_faces") or 20),
                         reid_skip_boxes=req.get("reid_skip_boxes"),
+                        split_threshold=req.get("split_threshold"),
+                        multi_scale=bool(req.get("multi_scale", False)),
+                        multi_scale_mode=str(req.get("multi_scale_mode") or "empty_or_small"),
+                        embed_min_det_score=req.get("embed_min_det_score"),
+                        embed_min_face_px=req.get("embed_min_face_px"),
                     )
                     conn.send({"ok": True, "status": status_meta, "result": result})
+                elif cmd == "embed_aligned_batch":
+                    status_meta = _ensure_loaded()
+                    t_emb0 = time.perf_counter()
+                    crops = [
+                        np.frombuffer(item["bgr_bytes"], dtype=np.uint8).reshape(item["shape"])
+                        for item in req.get("crops", [])
+                    ]
+                    batch_out = recognizer.extract_aligned_batch(crops)
+                    dim = int(status_meta["dimension"])
+                    items_out = [
+                        {
+                            "embedding_bytes": vec.astype("<f4", copy=False).tobytes()
+                            if vec is not None and err is None and vec.size == dim
+                            else None,
+                            "error": err,
+                        }
+                        for vec, err in batch_out
+                    ]
+                    conn.send(
+                        {
+                            "ok": True,
+                            "status": status_meta,
+                            "result": {
+                                "items": items_out,
+                                "embed_ms": round((time.perf_counter() - t_emb0) * 1000.0, 2),
+                            },
+                        }
+                    )
+                elif cmd == "embed_face_landmarks":
+                    status_meta = _ensure_loaded()
+                    t_emb0 = time.perf_counter()
+                    bgr = np.frombuffer(req["bgr_bytes"], dtype=np.uint8).reshape(req["shape"])
+                    landmarks_list = req.get("landmarks_list", [])
+                    yaw_ratios = req.get("yaw_ratios", [])
+                    dim = int(status_meta["dimension"])
+                    align_jobs: list[tuple[int, bool, np.ndarray]] = []
+                    per_face_err: dict[int, str] = {}
+                    for fi, lm in enumerate(landmarks_list):
+                        try:
+                            aligned = recognizer.align_face(bgr, lm)
+                            align_jobs.append((fi, False, aligned))
+                            yaw_val = float(yaw_ratios[fi]) if fi < len(yaw_ratios) else 0.0
+                            if yaw_val >= 0.22:
+                                align_jobs.append((fi, True, np.ascontiguousarray(aligned[:, ::-1, :])))
+                        except Exception as exc:
+                            per_face_err[fi] = str(exc) or "Face alignment failed."
+                    out_items = [
+                        {
+                            "embedding_bytes": None,
+                            "flip_embedding_bytes": None,
+                            "embedding_error": per_face_err.get(fi),
+                        }
+                        for fi in range(len(landmarks_list))
+                    ]
+                    if align_jobs:
+                        batch_out = recognizer.extract_aligned_batch([c for _, _, c in align_jobs])
+                        for (fi, is_flip, _c), (vec, err) in zip(align_jobs, batch_out):
+                            if vec is not None and err is None and vec.size == dim:
+                                b = vec.astype("<f4", copy=False).tobytes()
+                                if is_flip:
+                                    out_items[fi]["flip_embedding_bytes"] = b
+                                else:
+                                    out_items[fi]["embedding_bytes"] = b
+                            elif not is_flip and err is not None:
+                                out_items[fi]["embedding_error"] = err
+                    conn.send(
+                        {
+                            "ok": True,
+                            "status": status_meta,
+                            "result": {
+                                "items": out_items,
+                                "embed_ms": round((time.perf_counter() - t_emb0) * 1000.0, 2),
+                            },
+                        }
+                    )
                 elif cmd == "ocr_region":
                     from ai_engine.ocr.clock_reader import get_ocr_info, read_timestamp_from_bgr
 
@@ -518,7 +723,23 @@ class FaceEngineClient:
         self._worker_target = worker_target or _worker_main
         self._ctx = multiprocessing.get_context("spawn")
 
-        self._worker_count = max(1, int(getattr(self.config, "workers", 1) or 1))
+        raw_workers = int(getattr(self.config, "workers", 0) or 0)
+        if testing_fake is not None or worker_target is not None:
+            self._worker_count = max(1, raw_workers)
+        elif raw_workers > 0:
+            self._worker_count = min(4, raw_workers)
+        else:
+            from ai_engine.hardware import get_hardware_snapshot, resolve_auto_worker_count  # noqa: PLC0415
+
+            hw = get_hardware_snapshot()
+            cfg_dev = (self.config.device or "auto").lower()
+            planned_dev = hw.preferred_device if cfg_dev == "auto" else cfg_dev
+            self._worker_count = resolve_auto_worker_count(
+                0,
+                device=planned_dev,
+                cpu_logical=hw.cpu_logical,
+                total_ram_gb=hw.ram_total_gb,
+            )
         self._slots: list[dict[str, Any]] = [
             {"proc": None, "conn": None, "lock": threading.Lock()}
             for _ in range(self._worker_count)
@@ -541,6 +762,11 @@ class FaceEngineClient:
             "providers_in_use": [],
             "ort_intra_op_threads": int(self.config.ort_intra_op_threads),
             "ort_inter_op_threads": int(self.config.ort_inter_op_threads),
+            "load_ms": None,
+            "warmup_ms": None,
+            "init_ms": None,
+            "fallback_used": False,
+            "fallback_reason": None,
         }
 
     @property
@@ -580,6 +806,11 @@ class FaceEngineClient:
             "workers": self._worker_count,
             "ort_intra_op_threads": int(self._meta.get("ort_intra_op_threads", self.config.ort_intra_op_threads)),
             "ort_inter_op_threads": int(self._meta.get("ort_inter_op_threads", self.config.ort_inter_op_threads)),
+            "load_ms": self._meta.get("load_ms"),
+            "warmup_ms": self._meta.get("warmup_ms"),
+            "init_ms": self._meta.get("init_ms"),
+            "fallback_used": bool(self._meta.get("fallback_used", False)),
+            "fallback_reason": self._meta.get("fallback_reason"),
             "ocr_available": bool(ocr_info.get("ocr_available", False)),
             "ocr_engine": ocr_info.get("ocr_engine"),
             "last_error": self._last_error,
@@ -619,6 +850,7 @@ class FaceEngineClient:
             "workers": 1 if ocr_only else self._worker_count,
             "ort_intra_op_threads": 1 if ocr_only else int(self.config.ort_intra_op_threads),
             "ort_inter_op_threads": 1 if ocr_only else int(self.config.ort_inter_op_threads),
+            "allow_cpu_fallback": bool(getattr(self.config, "allow_cpu_fallback", True)),
         }
         proc = self._ctx.Process(target=self._worker_target, args=(child_conn, cfg_dict), daemon=True)
         proc.start()
@@ -688,7 +920,12 @@ class FaceEngineClient:
 
             try:
                 target["conn"].send(payload)
-                if not target["conn"].poll(self.config.job_timeout_seconds):
+                poll_timeout = (
+                    max(float(self.config.job_timeout_seconds), 60.0)
+                    if payload.get("cmd") == "warmup"
+                    else float(self.config.job_timeout_seconds)
+                )
+                if not target["conn"].poll(poll_timeout):
                     self._terminate_slot(target, force=True)
                     if is_face_job:
                         self._state = "error"
@@ -738,6 +975,10 @@ class FaceEngineClient:
                         "providers_in_use": status_meta.get("providers_in_use") or [],
                         "ort_intra_op_threads": int(status_meta.get("ort_intra_op_threads", self.config.ort_intra_op_threads)),
                         "ort_inter_op_threads": int(status_meta.get("ort_inter_op_threads", self.config.ort_inter_op_threads)),
+                        "load_ms": status_meta.get("load_ms"),
+                        "warmup_ms": status_meta.get("warmup_ms"),
+                        "fallback_used": bool(status_meta.get("fallback_used", False)),
+                        "fallback_reason": status_meta.get("fallback_reason"),
                     }
                 )
             return resp
@@ -745,6 +986,7 @@ class FaceEngineClient:
         raise FaceEngineError("ENGINE_UNAVAILABLE", "Face inference worker failed.", http_status=503)
 
     def warmup(self) -> dict[str, Any]:
+        t_warm0 = time.perf_counter()
         if self._testing_fake is not None:
             def _fake_warm(_slot: dict[str, Any]) -> dict[str, Any]:
                 if os.environ.get("TESTING") != "1":
@@ -763,12 +1005,28 @@ class FaceEngineClient:
                 self._state = "ready"
                 self._last_error = None
                 self._meta.update(meta)
+                self._meta["init_ms"] = round((time.perf_counter() - t_warm0) * 1000.0, 2)
                 return self.status()
 
             return self._run_with_limits(_fake_warm, slot=self._slots[0])
 
-        for slot in self._slots:
-            self._run_with_limits(lambda sl: self._send_ipc({"cmd": "warmup"}, slot=sl), slot=slot)
+        if len(self._slots) == 1:
+            self._run_with_limits(lambda sl: self._send_ipc({"cmd": "warmup"}, slot=sl), slot=self._slots[0])
+        else:
+            from concurrent.futures import ThreadPoolExecutor  # noqa: PLC0415
+
+            with ThreadPoolExecutor(max_workers=len(self._slots)) as pool:
+                futs = [
+                    pool.submit(
+                        self._run_with_limits,
+                        lambda sl, target_slot=slot: self._send_ipc({"cmd": "warmup"}, slot=target_slot),
+                        slot=slot,
+                    )
+                    for slot in self._slots
+                ]
+                for fut in futs:
+                    fut.result()
+        self._meta["init_ms"] = round((time.perf_counter() - t_warm0) * 1000.0, 2)
         return self.status()
 
     def analyze_rgb(self, rgb_image: np.ndarray, thresholds: QualityThresholds) -> dict[str, Any]:
@@ -816,13 +1074,82 @@ class FaceEngineClient:
         )
         return resp["result"]
 
+    def _finish_pending_embeds_parallel(
+        self,
+        res: dict[str, Any],
+        pending: list[dict[str, Any]],
+        *,
+        held_primary_slot: dict[str, Any],
+    ) -> None:
+        """Distribute large multi-face crop batches across available idle workers without deadlock."""
+        from concurrent.futures import ThreadPoolExecutor  # noqa: PLC0415
+
+        extra_slots: list[dict[str, Any]] = []
+        for sl in self._slots:
+            if sl is held_primary_slot:
+                continue
+            if sl["lock"].acquire(blocking=False):
+                extra_slots.append(sl)
+
+        try:
+            active_slots = [held_primary_slot, *extra_slots] if extra_slots else [held_primary_slot]
+            n_workers = len(active_slots)
+            if n_workers == 1:
+                batch_resp = self._send_ipc(
+                    {
+                        "cmd": "embed_aligned_batch",
+                        "crops": [{"bgr_bytes": j["bgr_bytes"], "shape": j["shape"]} for j in pending],
+                    },
+                    slot=held_primary_slot,
+                )
+                chunks = [(pending, batch_resp["result"]["items"])]
+            else:
+                chunks_jobs: list[list[dict[str, Any]]] = [[] for _ in range(n_workers)]
+                for idx, job in enumerate(pending):
+                    chunks_jobs[idx % n_workers].append(job)
+
+                with ThreadPoolExecutor(max_workers=n_workers) as pool:
+                    futs = []
+                    for wi, jobs_sub in enumerate(chunks_jobs):
+                        if not jobs_sub:
+                            continue
+                        sl = active_slots[wi]
+                        payload = {
+                            "cmd": "embed_aligned_batch",
+                            "crops": [{"bgr_bytes": j["bgr_bytes"], "shape": j["shape"]} for j in jobs_sub],
+                        }
+                        futs.append((jobs_sub, pool.submit(self._send_ipc, payload, sl)))
+                    chunks = [(jobs_sub, fut.result()["result"]["items"]) for jobs_sub, fut in futs]
+
+            faces = res.get("faces", [])
+            for jobs_sub, out_items in chunks:
+                for job, item in zip(jobs_sub, out_items):
+                    fi = int(job["face_index"])
+                    if 0 <= fi < len(faces):
+                        if job.get("is_flip"):
+                            if item.get("embedding_bytes"):
+                                faces[fi]["flip_embedding_bytes"] = item["embedding_bytes"]
+                        else:
+                            if item.get("embedding_bytes"):
+                                faces[fi]["embedding_bytes"] = item["embedding_bytes"]
+                            if item.get("error"):
+                                faces[fi]["embedding_error"] = item["error"]
+        finally:
+            for sl in extra_slots:
+                sl["lock"].release()
+
     def analyze_frame(
         self,
         bgr_image: np.ndarray,
         *,
         det_size: int | None = None,
+        det_thresh: float | None = None,
         max_faces: int = 20,
         reid_skip_boxes: list[tuple[float, float, float, float]] | None = None,
+        multi_scale: bool = False,
+        multi_scale_mode: str = "empty_or_small",
+        embed_min_det_score: float | None = None,
+        embed_min_face_px: int | None = None,
     ) -> dict[str, Any]:
         if not isinstance(bgr_image, np.ndarray) or bgr_image.ndim != 3 or bgr_image.shape[2] != 3:
             raise ValueError("analyze_frame requires an (H, W, 3) uint8 BGR numpy array.")
@@ -845,8 +1172,13 @@ class FaceEngineClient:
                 result = self._testing_fake.analyze_frame(
                     frame_u8,
                     det_size=eff_det_size,
+                    det_thresh=det_thresh,
                     max_faces=max_faces,
                     reid_skip_boxes=reid_skip_boxes,
+                    multi_scale=multi_scale,
+                    multi_scale_mode=multi_scale_mode,
+                    embed_min_det_score=embed_min_det_score,
+                    embed_min_face_px=embed_min_face_px,
                 )
                 self._state = "ready"
                 self._last_error = None
@@ -855,20 +1187,65 @@ class FaceEngineClient:
 
             return self._run_with_limits(_fake_frame)
 
-        resp = self._run_with_limits(
-            lambda sl: self._send_ipc(
-                {
-                    "cmd": "analyze_frame",
-                    "bgr_bytes": frame_u8.tobytes(),
-                    "shape": tuple(frame_u8.shape),
-                    "det_size": eff_det_size,
-                    "max_faces": int(max_faces),
-                    "reid_skip_boxes": reid_skip_boxes,
-                },
-                slot=sl,
-            )
-        )
+        can_split = self._worker_target is _worker_main and len(self._slots) >= 2
+        payload: dict[str, Any] = {
+            "cmd": "analyze_frame",
+            "bgr_bytes": frame_u8.tobytes(),
+            "shape": tuple(frame_u8.shape),
+            "det_size": eff_det_size,
+            "det_thresh": float(det_thresh) if det_thresh is not None else None,
+            "max_faces": int(max_faces),
+            "reid_skip_boxes": reid_skip_boxes,
+            "multi_scale": bool(multi_scale),
+            "multi_scale_mode": str(multi_scale_mode or "empty_or_small"),
+            "embed_min_det_score": float(embed_min_det_score) if embed_min_det_score is not None else None,
+            "embed_min_face_px": int(embed_min_face_px) if embed_min_face_px is not None else None,
+        }
+        if can_split:
+            payload["split_threshold"] = 4
+
+        def _ipc_analyze_frame(sl: dict[str, Any]) -> dict[str, Any]:
+            resp = self._send_ipc(payload, slot=sl)
+            res = resp["result"]
+            pending = res.pop("pending_embed_jobs", None)
+            if pending:
+                t_p0 = time.perf_counter()
+                self._finish_pending_embeds_parallel(res, pending, held_primary_slot=sl)
+                emb_ms = round((time.perf_counter() - t_p0) * 1000.0, 2)
+                det_ms = float(res.get("timings_ms", {}).get("detect", 0.0))
+                res["timings_ms"] = {
+                    "detect": det_ms,
+                    "embed": emb_ms,
+                    "total": round(det_ms + emb_ms, 2),
+                }
+            return resp
+
+        resp = self._run_with_limits(_ipc_analyze_frame)
         return resp["result"]
+
+    def embed_face_landmarks(
+        self,
+        bgr_image: np.ndarray,
+        landmarks_list: list[list[tuple[float, float] | list[float]]],
+        *,
+        yaw_ratios: list[float] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Align and extract embeddings for already-detected landmarks without rerunning detection."""
+        if not landmarks_list:
+            return []
+        if self._testing_fake is not None or self._worker_target is not _worker_main:
+            res = self.analyze_frame(bgr_image)
+            return list(res.get("faces", []))
+        frame_u8 = np.ascontiguousarray(bgr_image, dtype=np.uint8)
+        payload = {
+            "cmd": "embed_face_landmarks",
+            "bgr_bytes": frame_u8.tobytes(),
+            "shape": tuple(frame_u8.shape),
+            "landmarks_list": landmarks_list,
+            "yaw_ratios": list(yaw_ratios or []),
+        }
+        resp = self._run_with_limits(lambda sl: self._send_ipc(payload, slot=sl))
+        return list(resp["result"].get("items", []))
 
     def ocr_region(
         self,

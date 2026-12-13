@@ -1,9 +1,10 @@
 import { createWsTicket } from './api'
 
 export function buildWsUrl(path, ticket) {
-  if (typeof window === 'undefined') return `${path}?ticket=${encodeURIComponent(ticket)}`
+  const sep = path.includes('?') ? '&' : '?'
+  if (typeof window === 'undefined') return `${path}${sep}ticket=${encodeURIComponent(ticket)}`
   const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-  return `${proto}//${window.location.host}${path}?ticket=${encodeURIComponent(ticket)}`
+  return `${proto}//${window.location.host}${path}${sep}ticket=${encodeURIComponent(ticket)}`
 }
 
 const _muxChannels = new Map()

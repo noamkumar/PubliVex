@@ -331,6 +331,11 @@ def test_u1_real_model_aiortc_live_mobile_publisher(tmp_path: Path) -> None:
                     assert reg.status_code == 201, reg.text
                     person_id = int(reg.json()["person"]["id"])
 
+                # Enable required review before mobile/offer (which auto-starts processing) so fast U5 frames generate alerts deterministically
+                assert (
+                    await client.patch("/api/settings/review-policy", headers=admin_hdr, json={"review_policy": "required"})
+                ).status_code == 200
+
                 pub_pc.addTransceiver(pub_track, direction="sendonly")
                 pub_offer = await pub_pc.createOffer()
                 await pub_pc.setLocalDescription(pub_offer)
@@ -357,10 +362,6 @@ def test_u1_real_model_aiortc_live_mobile_publisher(tmp_path: Path) -> None:
                     json={"sample_fps": 2.0, "max_frame_side": 960, "analysis_enabled": True},
                 )
                 assert st_mob.status_code == 200, st_mob.text
-                # Enable required review so potential_match alert generation is active for live mobile assertion
-                assert (
-                    await client.patch("/api/settings/review-policy", headers=admin_hdr, json={"review_policy": "required"})
-                ).status_code == 200
 
                 deadline = time.monotonic() + 35.0
                 latest_dets = []

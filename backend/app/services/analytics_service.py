@@ -1007,6 +1007,8 @@ def build_report_header_block(
     cal = get_calibration_status_info(db, review_policy=review_policy)
     if review_policy == "off":
         review_policy_note = "Machine-match mode (off) in demo mode; no human confirmation queue."
+    elif review_policy == "uncertain_only":
+        review_policy_note = "Uncertain-match review in demo mode; routine clear hits stay machine matches while uncertain/ambiguous matches await review."
     elif review_policy == "optional":
         review_policy_note = "Human review is optional in demo mode; unverified records are machine matches only."
     else:
@@ -1891,6 +1893,42 @@ def build_system_health_payload(db: Session, rt: Any) -> dict[str, Any]:
     if getattr(rt, "analysis_scheduler", None) is not None:
         analysis_block["active_analysis_sessions"] = rt.analysis_scheduler.active_analysis_session_count()
         analysis_block["scheduler_queue_depths"] = rt.analysis_scheduler.scheduler_queue_depths()
+        if hasattr(rt.analysis_scheduler, "get_runtime_profile_snapshot"):
+            analysis_block["runtime_profile"] = rt.analysis_scheduler.get_runtime_profile_snapshot()
+        if hasattr(rt.analysis_scheduler, "get_per_camera_telemetry"):
+            per_cam = rt.analysis_scheduler.get_per_camera_telemetry()
+            for item in per_cam:
+                try:
+                    ingest_sum = rt.stream_manager.get_session_processing_summary(item["session_id"])
+                except Exception:
+                    ingest_sum = {}
+                prev_fps = float(ingest_sum.get("preview_fps") or 0.0)
+                act_fps = float(ingest_sum.get("actual_fps") or item.get("sampled_fps") or 0.0)
+                item["camera_fps"] = round(max(prev_fps, act_fps), 2)
+                item["preview_fps"] = round(prev_fps, 2)
+                item["width"] = ingest_sum.get("width")
+                item["height"] = ingest_sum.get("height")
+                ingest_drops = int(ingest_sum.get("frames_dropped") or 0)
+                item["frames_dropped"] = max(
+                    int(item.get("frames_dropped") or 0),
+                    ingest_drops + int(item.get("frames_skipped_busy") or 0),
+                )
+            analysis_block["per_camera"] = per_cam
+            analysis_block["tracking_totals"] = {
+                "active_tracks": sum(int(i.get("active_tracks") or 0) for i in per_cam),
+                "recognized_tracks": sum(int(i.get("recognized_tracks") or 0) for i in per_cam),
+                "uncertain_tracks": sum(int(i.get("uncertain_tracks") or 0) for i in per_cam),
+                "unknown_faces": sum(int(i.get("unknown_faces") or 0) for i in per_cam),
+                "dropped_frames": sum(int(i.get("frames_dropped") or 0) for i in per_cam),
+            }
+
+    hw_snapshot: dict[str, Any] | None = None
+    try:
+        from ai_engine.hardware import get_hardware_snapshot  # noqa: PLC0415
+
+        hw_snapshot = get_hardware_snapshot().to_dict()
+    except Exception:
+        hw_snapshot = None
 
     overlay_mgr = getattr(rt, "overlay_settings_manager", None) or LiveOverlaySettingsManager(active_settings)
     overlay_cfg = overlay_mgr.load_from_db(db).as_dict()
@@ -1910,7 +1948,9 @@ def build_system_health_payload(db: Session, rt: Any) -> dict[str, Any]:
         "backup_stale": storage_metrics["backup_stale"],
         "warnings": storage_metrics["warnings"],
         "phase": "10B",
-        "workers": int(getattr(active_settings, "FACE_WORKERS", 1)),
+        "workers": int(eng_status.get("workers") or getattr(active_settings, "FACE_WORKERS", 1) or 1),
+        "hardware": hw_snapshot,
+        "runtime_profile": analysis_block.get("runtime_profile"),
         "mobile_gateway": rt.gateway.health_snapshot(),
         "processing": rt.stream_manager.health_snapshot(),
         "notifications": {
@@ -1923,6 +1963,8 @@ def build_system_health_payload(db: Session, rt: Any) -> dict[str, Any]:
             "configured_device": active_settings.FACE_DEVICE,
             "detector_profile": active_settings.DETECTOR_PROFILE,
             "analysis_det_size": int(active_settings.ANALYSIS_DET_SIZE),
+            "runtime_profile_setting": str(getattr(active_settings, "RUNTIME_PROFILE", "auto")),
+            "adaptive_hardware_enabled": bool(getattr(active_settings, "ADAPTIVE_HARDWARE_ENABLED", True)),
             "frame_gate_enabled": bool(active_settings.FRAME_GATE_ENABLED),
             "gate_max_idle_seconds": float(active_settings.GATE_MAX_IDLE_SECONDS),
             "reid_cache_enabled": bool(active_settings.REID_CACHE_ENABLED),

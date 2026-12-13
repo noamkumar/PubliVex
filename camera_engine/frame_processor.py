@@ -77,10 +77,20 @@ def encode_bgr_to_jpeg(frame_bgr: np.ndarray, *, quality: int = 80) -> bytes:
     return buf.tobytes()
 
 
-def av_frame_to_bgr(av_frame: Any) -> np.ndarray:
-    """Convert PyAV VideoFrame (or array-like BGR fallback for tests) to contiguous uint8 BGR ndarray."""
+def av_frame_to_bgr(av_frame: Any, *, max_side: int | None = None) -> np.ndarray:
+    """Convert PyAV VideoFrame (with optional single-pass swscale downscale) to contiguous uint8 BGR ndarray."""
     if isinstance(av_frame, np.ndarray):
         return av_frame
+    reformat = getattr(av_frame, "reformat", None)
+    if callable(reformat) and max_side is not None:
+        orig_w = int(getattr(av_frame, "width", 0) or 0)
+        orig_h = int(getattr(av_frame, "height", 0) or 0)
+        ms = int(max_side)
+        if orig_w > 0 and orig_h > 0 and max(orig_w, orig_h) > ms:
+            scale = float(ms) / float(max(orig_w, orig_h))
+            new_w = max(2, min(ms, int(round(orig_w * scale))))
+            new_h = max(2, min(ms, int(round(orig_h * scale))))
+            return np.ascontiguousarray(reformat(width=new_w, height=new_h, format="bgr24").to_ndarray())
     to_ndarray = getattr(av_frame, "to_ndarray", None)
     if callable(to_ndarray):
         return np.ascontiguousarray(to_ndarray(format="bgr24"))
@@ -96,3 +106,105 @@ def av_frame_to_bgr(av_frame: Any) -> np.ndarray:
     arr[:, :, 1] = 64
     arr[:, :, 2] = 180
     return arr
+
+
+def extract_motion_thumb(frame_or_bgr: Any) -> np.ndarray | None:
+    """Extract a normalized (16, 32) uint8 luma thumbnail with minimal CPU (<0.02 ms)."""
+    arr: np.ndarray | None = None
+    if isinstance(frame_or_bgr, np.ndarray):
+        arr = frame_or_bgr
+    else:
+        planes = getattr(frame_or_bgr, "planes", None)
+        if planes and len(planes) >= 1:
+            try:
+                buf = np.frombuffer(planes[0], dtype=np.uint8)
+                h = int(getattr(frame_or_bgr, "height", 0) or 0)
+                w = int(getattr(frame_or_bgr, "width", 0) or 0)
+                ls = int(getattr(planes[0], "line_size", w) or w)
+                if h >= 16 and ls >= w and w >= 16 and buf.size >= h * ls:
+                    arr = buf[: h * ls].reshape((h, ls))[:, :w]
+            except Exception:
+                arr = None
+        if arr is None:
+            bgr_attr = getattr(frame_or_bgr, "bgr_array", None)
+            if isinstance(bgr_attr, np.ndarray):
+                arr = bgr_attr
+    if arr is None or arr.ndim < 2 or arr.shape[0] < 4 or arr.shape[1] < 4:
+        return None
+    plane = arr[:, :, 1] if (arr.ndim == 3 and arr.shape[2] >= 2) else (arr[:, :, 0] if arr.ndim == 3 else arr)
+    return cv2.resize(plane, (32, 16), interpolation=cv2.INTER_NEAREST)
+
+
+class MotionOnsetDetector:
+    """Budgeted localized onset detector triggering immediate AI sampling when a calm scene changes abruptly."""
+
+    def __init__(self, *, sample_fps: float) -> None:
+        base_fps = max(0.2, float(sample_fps))
+        self._sample_interval = 1.0 / base_fps
+        self._min_burst_gap = max(0.05, min(0.09, 0.25 * self._sample_interval))
+        self._max_tokens = 1.5
+        self._refill_rate = 0.35  # caps extra bursts to ~1 per 2.85 s on continuous motion
+        self._tokens = 1.0
+        self._last_token_mono: float | None = None
+        self._last_check_mono: float = 0.0
+        self._last_emit_mono: float = 0.0
+        self._last_emitted_thumb: np.ndarray | None = None
+        self._prev_checked_thumb: np.ndarray | None = None
+        self._prev_cell_diff: float = 0.0
+        self._prev_global_diff: float = 0.0
+        self.onset_bursts_triggered: int = 0
+
+    def reset(self) -> None:
+        self._last_emitted_thumb = None
+        self._prev_checked_thumb = None
+        self._prev_cell_diff = 0.0
+        self._prev_global_diff = 0.0
+
+    def record_emitted(self, frame_or_bgr: Any, now_mono: float) -> None:
+        thumb = extract_motion_thumb(frame_or_bgr)
+        if thumb is not None:
+            self._last_emitted_thumb = thumb
+            self._prev_checked_thumb = thumb
+        self._last_emit_mono = float(now_mono)
+        self._prev_cell_diff = 0.0
+        self._prev_global_diff = 0.0
+
+    def should_burst(self, frame_or_bgr: Any, now_mono: float) -> bool:
+        if self._last_token_mono is None:
+            self._last_token_mono = float(now_mono)
+        else:
+            dt_tok = max(0.0, float(now_mono) - self._last_token_mono)
+            self._last_token_mono = float(now_mono)
+            self._tokens = min(self._max_tokens, self._tokens + dt_tok * self._refill_rate)
+
+        if self._last_emitted_thumb is None:
+            return False
+        if (float(now_mono) - self._last_emit_mono) < self._min_burst_gap:
+            return False
+        if (float(now_mono) - self._last_check_mono) < 0.035:
+            return False
+        self._last_check_mono = float(now_mono)
+
+        thumb = extract_motion_thumb(frame_or_bgr)
+        if thumb is None or thumb.shape != self._last_emitted_thumb.shape:
+            return False
+
+        diff = np.abs(thumb.astype(np.int16) - self._last_emitted_thumb.astype(np.int16))
+        global_diff = float(diff.mean()) / 255.0
+        cell_diff = float(diff.reshape(4, 4, 4, 8).mean(axis=(1, 3)).max()) / 255.0
+        frame_to_frame_cell = 0.0
+        if self._prev_checked_thumb is not None and self._prev_checked_thumb.shape == thumb.shape:
+            fdiff = np.abs(thumb.astype(np.int16) - self._prev_checked_thumb.astype(np.int16))
+            frame_to_frame_cell = float(fdiff.reshape(4, 4, 4, 8).mean(axis=(1, 3)).max()) / 255.0
+        self._prev_checked_thumb = thumb
+
+        calm_before = self._prev_cell_diff < 0.025 and self._prev_global_diff < 0.020
+        onset_jump = (cell_diff >= 0.045 and calm_before) or (global_diff >= 0.024 and calm_before) or frame_to_frame_cell >= 0.085
+        self._prev_cell_diff = cell_diff
+        self._prev_global_diff = global_diff
+
+        if onset_jump and self._tokens >= 1.0:
+            self._tokens -= 1.0
+            self.onset_bursts_triggered += 1
+            return True
+        return False

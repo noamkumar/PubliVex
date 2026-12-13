@@ -35,6 +35,34 @@ def classify_probe_quality(
     return float(det_score) >= float(min_det_score) and float(face_px) >= float(min_face_px)
 
 
+def classify_live_probe_quality(
+    det_score: float,
+    face_px: float,
+    *,
+    min_det_score: float,
+    min_face_px: int,
+    blur_laplacian: float | None = None,
+    border_touch: bool = False,
+) -> bool:
+    """Allow sharp high-confidence distant/running faces (24-49 px) without weakening uncertain low-quality filtering."""
+    if classify_probe_quality(
+        det_score,
+        face_px,
+        min_det_score=min_det_score,
+        min_face_px=min_face_px,
+    ):
+        return True
+    sharp_floor = max(24.0, float(min_face_px) * 0.58)
+    high_conf_floor = max(float(min_det_score) + 0.14, 0.76)
+    blur_ok = blur_laplacian is None or float(blur_laplacian) >= 36.0
+    return (
+        not border_touch
+        and float(face_px) >= sharp_floor
+        and float(det_score) >= high_conf_floor
+        and blur_ok
+    )
+
+
 def match_probe_against_gallery(
     *,
     probe_vec: np.ndarray | bytes,
@@ -43,7 +71,9 @@ def match_probe_against_gallery(
     match_threshold: float,
     ambiguity_margin: float,
     uncertain_margin: float,
+    flip_probe_vec: np.ndarray | bytes | None = None,
 ) -> MatchOutcome:
+    """Compare probe against the gallery snapshot using raw + optional mirrored side-angle fusion."""
     """Compare one probe embedding against the in-memory gallery matrix safely."""
     check_compatible(probe_meta, gallery.model_meta)
     probe = validate_normalized_vector(
@@ -64,6 +94,20 @@ def match_probe_against_gallery(
         )
 
     raw_scores = gallery.matrix @ probe
+    if flip_probe_vec is not None:
+        flip_probe = validate_normalized_vector(
+            flip_probe_vec,
+            expected_dim=gallery.dimension,
+            name="flip_probe_embedding",
+        )
+        flip_scores = gallery.matrix @ flip_probe
+        avg_raw = probe + flip_probe
+        avg_norm = float(np.linalg.norm(avg_raw))
+        if avg_norm > 1e-6:
+            fused_scores = gallery.matrix @ (avg_raw / avg_norm).astype(np.float32)
+            raw_scores = np.maximum(raw_scores, np.maximum(flip_scores, fused_scores))
+        else:
+            raw_scores = np.maximum(raw_scores, flip_scores)
     clipped = np.clip(raw_scores, -1.0, 1.0)
 
     best_per_person: dict[int, tuple[float, str, str | None, str | None]] = {}
@@ -151,19 +195,31 @@ def crop_face_context_jpeg(
     rx2 = max(rx1, min(1.0, (x2 - cx1) / float(crop_w)))
     ry2 = max(ry1, min(1.0, (y2 - cy1) / float(crop_h)))
 
-    crop_bgr = frame_bgr[cy1:cy2, cx1:cx2]
-    crop_rgb = crop_bgr[:, :, ::-1]
-    pil_img = Image.fromarray(np.ascontiguousarray(crop_rgb), mode="RGB")
+    import cv2
 
-    max_dim = max(pil_img.size)
+    crop_bgr = frame_bgr[cy1:cy2, cx1:cx2]
+    max_dim = max(crop_w, crop_h)
     if max_dim > int(max_side):
         scale = float(max_side) / float(max_dim)
-        new_w = max(1, int(round(pil_img.width * scale)))
-        new_h = max(1, int(round(pil_img.height * scale)))
-        pil_img = pil_img.resize((new_w, new_h), Image.Resampling.LANCZOS)
+        new_w = max(1, int(round(crop_w * scale)))
+        new_h = max(1, int(round(crop_h * scale)))
+        crop_resized = cv2.resize(crop_bgr, (new_w, new_h), interpolation=cv2.INTER_AREA)
+    else:
+        crop_resized = crop_bgr
+        new_w, new_h = crop_w, crop_h
 
-    out = io.BytesIO()
-    pil_img.save(out, format="JPEG", quality=int(jpeg_quality))
+    ok_jpg, enc_buf = cv2.imencode(".jpg", crop_resized, [int(cv2.IMWRITE_JPEG_QUALITY), max(35, min(95, int(jpeg_quality)))])
+    if not ok_jpg or enc_buf is None:
+        crop_rgb = crop_bgr[:, :, ::-1]
+        pil_img = Image.fromarray(np.ascontiguousarray(crop_rgb), mode="RGB")
+        if max(pil_img.size) > int(max_side):
+            pil_img = pil_img.resize((new_w, new_h), Image.Resampling.LANCZOS)
+        out = io.BytesIO()
+        pil_img.save(out, format="JPEG", quality=int(jpeg_quality))
+        jpeg_data = out.getvalue()
+    else:
+        jpeg_data = enc_buf.tobytes()
+
     meta = {
         "crop_bbox_norm": {
             "x1": round(rx1, 6),
@@ -172,9 +228,9 @@ def crop_face_context_jpeg(
             "y2": round(ry2, 6),
         },
         "context_margin": float(margin),
-        "crop_size": [int(pil_img.width), int(pil_img.height)],
+        "crop_size": [int(new_w), int(new_h)],
     }
-    return out.getvalue(), meta
+    return jpeg_data, meta
 
 
 def crop_face_evidence_jpeg(

@@ -9,6 +9,7 @@ import {
 } from '../components/AdminManagementPanels'
 import { DataStoragePanel } from '../components/DataStoragePanel'
 import { DataTable } from '../components/DataTable'
+import { PerformanceDiagnosticsPanel } from '../components/PerformanceDiagnosticsPanel'
 import { ErrorState } from '../components/ErrorState'
 import { FaceOverlay } from '../components/FaceOverlay'
 import { FormField } from '../components/FormField'
@@ -56,6 +57,14 @@ function validateMatchingSettingsForm(form) {
   const dedup = Number(form.dedup_window_seconds)
   if (Number.isNaN(dedup) || dedup < 0.0 || dedup > 600.0) {
     errs.dedup_window_seconds = 'Dedup window must be between 0 and 600 seconds.'
+  }
+  const detSz = Number(form.det_size)
+  if (!Number.isInteger(detSz) || detSz < 320 || detSz > 1280) {
+    errs.det_size = 'Detector input size must be between 320 and 1280 px.'
+  }
+  const mSide = Number(form.max_frame_side)
+  if (!Number.isInteger(mSide) || mSide < 640 || mSide > 1920) {
+    errs.max_frame_side = 'Max frame side must be between 640 and 1920 px.'
   }
   return errs
 }
@@ -131,17 +140,46 @@ export function SettingsPage() {
   const liveMatching = data?.matchingRes?.settings || {}
   const calibration = data?.matchingRes?.calibration || {}
   const availableProfiles = data?.matchingRes?.available_profiles || {
-    strict: { label: 'Strict', match_threshold: 0.55, ambiguity_margin: 0.05, uncertain_margin: 0.05, probe_min_det_score: 0.6, probe_min_face_px: 50, det_size: 640 },
-    balanced: { label: 'Balanced', match_threshold: 0.45, ambiguity_margin: 0.04, uncertain_margin: 0.05, probe_min_det_score: 0.5, probe_min_face_px: 40, det_size: 640 },
-    cctv_relaxed: { label: 'CCTV Relaxed', match_threshold: 0.36, ambiguity_margin: 0.03, uncertain_margin: 0.06, probe_min_det_score: 0.38, probe_min_face_px: 26, det_size: 960 },
+    strict: {
+      label: 'Clear and close CCTV',
+      match_threshold: 0.55,
+      ambiguity_margin: 0.05,
+      uncertain_margin: 0.05,
+      probe_min_det_score: 0.6,
+      probe_min_face_px: 50,
+      det_size: 640,
+      max_frame_side: 1280,
+    },
+    balanced: {
+      label: 'Normal CCTV',
+      match_threshold: 0.55,
+      ambiguity_margin: 0.05,
+      uncertain_margin: 0.05,
+      probe_min_det_score: 0.5,
+      probe_min_face_px: 40,
+      det_size: 800,
+      max_frame_side: 1280,
+    },
+    cctv_relaxed: {
+      label: 'Distant and low-quality CCTV',
+      match_threshold: 0.55,
+      ambiguity_margin: 0.06,
+      uncertain_margin: 0.06,
+      probe_min_det_score: 0.4,
+      probe_min_face_px: 32,
+      det_size: 960,
+      max_frame_side: 1920,
+    },
   }
   const matchingForm = matchingDraft ?? {
-    match_profile: liveMatching.match_profile ?? (isOperationalMode ? 'strict' : 'cctv_relaxed'),
-    match_threshold: liveMatching.match_threshold ?? (isOperationalMode ? 0.55 : 0.36),
+    match_profile: liveMatching.match_profile ?? (isOperationalMode ? 'strict' : 'balanced'),
+    match_threshold: liveMatching.match_threshold ?? 0.55,
     ambiguity_margin: liveMatching.ambiguity_margin ?? 0.05,
     uncertain_margin: liveMatching.uncertain_margin ?? 0.05,
-    probe_min_det_score: liveMatching.probe_min_det_score ?? 0.6,
-    probe_min_face_px: liveMatching.probe_min_face_px ?? 50,
+    probe_min_det_score: liveMatching.probe_min_det_score ?? (isOperationalMode ? 0.6 : 0.5),
+    probe_min_face_px: liveMatching.probe_min_face_px ?? (isOperationalMode ? 50 : 40),
+    det_size: liveMatching.det_size ?? (isOperationalMode ? 640 : 800),
+    max_frame_side: liveMatching.max_frame_side ?? 1280,
     dedup_window_seconds: liveMatching.dedup_window_seconds ?? 30,
     review_policy: liveMatching.review_policy ?? (isOperationalMode ? 'required' : 'off'),
   }
@@ -175,6 +213,8 @@ export function SettingsPage() {
       uncertain_margin: true,
       probe_min_det_score: true,
       probe_min_face_px: true,
+      det_size: true,
+      max_frame_side: true,
       dedup_window_seconds: true,
     })
     setMatchingSaveError('')
@@ -189,6 +229,8 @@ export function SettingsPage() {
         uncertain_margin: Number(matchingForm.uncertain_margin),
         probe_min_det_score: Number(matchingForm.probe_min_det_score),
         probe_min_face_px: Number(matchingForm.probe_min_face_px),
+        det_size: Number(matchingForm.det_size),
+        max_frame_side: Number(matchingForm.max_frame_side),
         dedup_window_seconds: Number(matchingForm.dedup_window_seconds),
       }
       if (!isOperationalMode && matchingForm.review_policy) {
@@ -631,13 +673,13 @@ export function SettingsPage() {
 
           <FormField
             id="settings-match-profile"
-            label="Sensitivity Profile"
-            helpText="Presets populate thresholds and detector scale for clear vs blurry/distant CCTV footage."
+            label="Detector Sensitivity Profile"
+            helpText="Pipeline stage: Detection & Probe Capture. Adjusts detector resolution, confidence, and face size for Clear/Close, Normal, or Distant CCTV without lowering identity match threshold."
           >
             <select
               id="settings-match-profile"
               data-testid="settings-match-profile"
-              value={matchingForm.match_profile || 'strict'}
+              value={matchingForm.match_profile || 'balanced'}
               onChange={(e) => {
                 const profKey = e.target.value
                 const spec = availableProfiles[profKey]
@@ -646,20 +688,25 @@ export function SettingsPage() {
                   match_profile: profKey,
                   ...(spec
                     ? {
-                        match_threshold: spec.match_threshold,
+                        match_threshold: Math.max(
+                          Number(matchingForm.match_threshold || 0.55),
+                          Number(spec.match_threshold || 0.55),
+                        ),
                         ambiguity_margin: spec.ambiguity_margin,
                         uncertain_margin: spec.uncertain_margin,
                         probe_min_det_score: spec.probe_min_det_score,
                         probe_min_face_px: spec.probe_min_face_px,
+                        det_size: spec.det_size ?? matchingForm.det_size,
+                        max_frame_side: spec.max_frame_side ?? matchingForm.max_frame_side,
                       }
                     : {}),
                 })
               }}
               className="w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm focus:border-sky-500 focus:outline-none"
             >
-              <option value="strict">Strict (thresh 0.55, det_size 640)</option>
-              <option value="balanced">Balanced (thresh 0.45, det_size 640)</option>
-              <option value="cctv_relaxed">CCTV Relaxed (thresh 0.36, det_size 960, lower false-reject on unclear clips)</option>
+              <option value="strict">Clear and close CCTV (strict: det_size 640, min 50 px, score 0.60, thresh 0.55)</option>
+              <option value="balanced">Normal CCTV (balanced: det_size 800, min 40 px, score 0.50, thresh 0.55)</option>
+              <option value="cctv_relaxed">Distant and low-quality CCTV (relaxed: det_size 960, min 32 px, score 0.40, thresh 0.55)</option>
             </select>
           </FormField>
 
@@ -670,15 +717,15 @@ export function SettingsPage() {
               className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-950"
             >
               {data?.matchingRes?.profile_warning ||
-                'Provisional preset: looser thresholds increase recall on low-quality footage but also increase false candidates.'}
+                'Provisional preset: increases detector scale and off-angle probe sensitivity while keeping identity match threshold at 0.55.'}
             </div>
           )}
 
           <FormField
             id="settings-match-threshold"
-            label={`Candidate Match Threshold (0.20–0.95): ${Number(matchingForm.match_threshold).toFixed(2)}`}
+            label={`Candidate Match Threshold — Identity Similarity (0.20–0.95): ${Number(matchingForm.match_threshold).toFixed(2)}`}
             error={matchingTouched.match_threshold ? matchingErrors.match_threshold : ''}
-            helpText="Provisional cosine similarity threshold. Higher values reduce false candidates."
+            helpText="Pipeline stage: Gallery Identity Matching (ArcFace cosine similarity — NOT a probability %). Status: Provisional. Lowering below 0.55 raises false-match risk on side/distant faces."
           >
             <div className="flex items-center gap-3">
               <input
@@ -715,6 +762,7 @@ export function SettingsPage() {
               id="settings-ambiguity-margin"
               label="Ambiguity Margin (0.00–0.30)"
               error={matchingTouched.ambiguity_margin ? matchingErrors.ambiguity_margin : ''}
+              helpText="Gallery stage: marks top-2 gap within margin as ambiguous (Provisional)."
             >
               <input
                 id="settings-ambiguity-margin"
@@ -735,6 +783,7 @@ export function SettingsPage() {
               id="settings-uncertain-margin"
               label="Uncertain Margin (0.00–0.30)"
               error={matchingTouched.uncertain_margin ? matchingErrors.uncertain_margin : ''}
+              helpText="Decision stage: near-threshold hits within margin become Uncertain? (Provisional)."
             >
               <input
                 id="settings-uncertain-margin"
@@ -755,6 +804,7 @@ export function SettingsPage() {
               id="settings-probe-det"
               label="Probe Min Det Score (0.30–0.95)"
               error={matchingTouched.probe_min_det_score ? matchingErrors.probe_min_det_score : ''}
+              helpText="Probe gate: min detector confidence to run identity matching; lower keeps tracking as Detected/low-quality."
             >
               <input
                 id="settings-probe-det"
@@ -775,6 +825,7 @@ export function SettingsPage() {
               id="settings-probe-px"
               label="Probe Min Face Side (20–300 px)"
               error={matchingTouched.probe_min_face_px ? matchingErrors.probe_min_face_px : ''}
+              helpText="Probe gate: min face width/height in pixels before identity matching (Provisional)."
             >
               <input
                 id="settings-probe-px"
@@ -792,9 +843,55 @@ export function SettingsPage() {
             </FormField>
 
             <FormField
+              id="settings-det-size"
+              label="Detector Input Size (px)"
+              error={matchingTouched.det_size ? matchingErrors.det_size : ''}
+              helpText="Detector stage: SCRFD inference grid (640 close, 800 normal, 960 distant CCTV). Higher finds smaller faces on CPU."
+            >
+              <select
+                id="settings-det-size"
+                data-testid="settings-det-size"
+                value={Number(matchingForm.det_size || 800)}
+                onChange={(e) => {
+                  setMatchingTouched((prev) => ({ ...prev, det_size: true }))
+                  setMatchingDraft({ ...matchingForm, det_size: Number(e.target.value) })
+                }}
+                className="w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm font-mono focus:border-sky-500 focus:outline-none"
+              >
+                <option value={480}>480 (Fast / Close only)</option>
+                <option value={640}>640 (Clear &amp; close CCTV)</option>
+                <option value={800}>800 (Normal CCTV)</option>
+                <option value={960}>960 (Distant CCTV)</option>
+              </select>
+            </FormField>
+
+            <FormField
+              id="settings-max-frame-side"
+              label="Max Frame Side (640–1920 px)"
+              error={matchingTouched.max_frame_side ? matchingErrors.max_frame_side : ''}
+              helpText="Ingest stage: frame downscale ceiling before detection (1280 720p/corridor, 1920 full-HD distant scenes)."
+            >
+              <select
+                id="settings-max-frame-side"
+                data-testid="settings-max-frame-side"
+                value={Number(matchingForm.max_frame_side || 1280)}
+                onChange={(e) => {
+                  setMatchingTouched((prev) => ({ ...prev, max_frame_side: true }))
+                  setMatchingDraft({ ...matchingForm, max_frame_side: Number(e.target.value) })
+                }}
+                className="w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm font-mono focus:border-sky-500 focus:outline-none"
+              >
+                <option value={960}>960 px</option>
+                <option value={1280}>1280 px (720p standard)</option>
+                <option value={1920}>1920 px (1080p full-HD)</option>
+              </select>
+            </FormField>
+
+            <FormField
               id="settings-dedup-window"
               label="Dedup Window (0–600 sec)"
               error={matchingTouched.dedup_window_seconds ? matchingErrors.dedup_window_seconds : ''}
+              helpText="Event Writer stage: groups continuous sightings on the same camera/track into one stored event."
             >
               <input
                 id="settings-dedup-window"
@@ -817,7 +914,7 @@ export function SettingsPage() {
               helpText={
                 isOperationalMode
                   ? 'Locked to required in operational mode.'
-                  : 'Off hides review queues and shows machine matches directly in demo mode; optional allows quick feedback.'
+                  : 'Off hides review queues; Uncertain Only routes uncertain/ambiguous hits to triage while keeping routine matches auto-detected.'
               }
             >
               <select
@@ -829,6 +926,7 @@ export function SettingsPage() {
                 className="w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm focus:border-sky-500 focus:outline-none disabled:bg-slate-100 disabled:text-slate-500"
               >
                 <option value="off">Off (Demo — machine matches only)</option>
+                <option value="uncertain_only">Uncertain Only (Safe uncertain-match review)</option>
                 <option value="optional">Optional (Demo quick feedback)</option>
                 <option value="required">Required (Human verification mandatory)</option>
               </select>
@@ -1237,6 +1335,8 @@ export function SettingsPage() {
           )}
         </section>
       )}
+
+      <PerformanceDiagnosticsPanel health={data?.health} onRefresh={reload} />
 
       <DataStoragePanel
         retentionOverview={data?.retentionOverview}

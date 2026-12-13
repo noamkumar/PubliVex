@@ -472,7 +472,7 @@ def test_evidence_headers_leakage_filters_sorting_pagination_and_settings_hot_re
     with SessionLocal() as db:
         s_aud = db.scalar(select(AuditLog).where(AuditLog.action == "matching_settings_changed"))
         assert s_aud is not None
-        assert s_aud.details["old"]["match_threshold"] == 0.45
+        assert s_aud.details["old"]["match_threshold"] == 0.55
         assert s_aud.details["new"]["match_threshold"] == 0.72
 
     # Summary endpoint

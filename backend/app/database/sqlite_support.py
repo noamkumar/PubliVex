@@ -7,6 +7,7 @@ import logging
 import os
 from pathlib import Path
 import random
+import re
 import sqlite3
 import threading
 import time
@@ -568,12 +569,18 @@ def sqlite_erasure_checkpoint_and_verify(
 
     def _has_byte_hit() -> bool:
         wal_p = Path(f"{db_path}-wal")
+        chunk_size = 250
+        patterns = [
+            re.compile(b"|".join(re.escape(n) for n in needles[i : i + chunk_size]))
+            for i in range(0, len(needles), chunk_size)
+            if needles[i : i + chunk_size]
+        ]
         for scan_path in (db_path, wal_p):
             if not scan_path.is_file():
                 continue
             raw = scan_path.read_bytes()
-            for needle in needles:
-                if needle in raw:
+            for pat in patterns:
+                if pat.search(raw) is not None:
                     return True
         return False
 

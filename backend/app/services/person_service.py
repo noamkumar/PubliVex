@@ -102,10 +102,30 @@ def derive_enrollment_status(
     return "unknown (engine not loaded)"
 
 
+def _embedding_priority_key(emb: FaceEmbedding) -> tuple[int, int, float, int]:
+    """Order active embeddings so the highest-quality frontal photo stays primary instead of being overwritten by additions."""
+    q = emb.quality_json if isinstance(emb.quality_json, dict) else {}
+    tier_raw = str(q.get("quality_tier") or "").strip().lower()
+    warn_codes = {str(w.get("code") or "") for w in (q.get("warnings") or []) if isinstance(w, dict)}
+    face_px = float(q.get("face_px") or 0.0)
+    if tier_raw == "high":
+        tier_rank = 3
+    elif tier_raw == "medium":
+        tier_rank = 2
+    elif tier_raw == "low":
+        tier_rank = 1
+    else:
+        tier_rank = 3 if (face_px >= 80.0 and "HIGH_YAW_HEURISTIC" not in warn_codes) else 2
+    pose_cat = str((q.get("pose") or {}).get("pose_category") or "")
+    is_frontal = 1 if (pose_cat == "frontal" or (not pose_cat and "HIGH_YAW_HEURISTIC" not in warn_codes)) else 0
+    geom_score = float(emb.det_score or 0.0) * min(240.0, max(1.0, face_px))
+    return (tier_rank, is_frontal, geom_score, -int(emb.id or 0))
+
+
 def _get_active_embeddings(person: Person) -> list[FaceEmbedding]:
     return sorted(
         [emb for emb in (person.embeddings or []) if emb.is_active],
-        key=lambda e: int(e.id or 0),
+        key=_embedding_priority_key,
         reverse=True,
     )
 
@@ -115,8 +135,9 @@ def _get_active_embedding(person: Person) -> FaceEmbedding | None:
     return embs[0] if embs else None
 
 
-def serialize_person_embedding(emb: FaceEmbedding) -> PersonEmbeddingOut:
+def serialize_person_embedding(emb: FaceEmbedding, *, is_primary: bool = False) -> PersonEmbeddingOut:
     q = emb.quality_json or {}
+    pose = q.get("pose") if isinstance(q.get("pose"), dict) else {}
     return PersonEmbeddingOut(
         id=int(emb.id),
         person_id=int(emb.person_id),
@@ -130,6 +151,13 @@ def serialize_person_embedding(emb: FaceEmbedding) -> PersonEmbeddingOut:
         bbox=emb.bbox_json,
         checks=list(q.get("checks") or []),
         warnings=list(q.get("warnings") or []),
+        quality_tier=q.get("quality_tier"),
+        recommended_role="primary" if is_primary else (q.get("recommended_role") or "supplementary"),
+        is_primary_reference=bool(is_primary),
+        pose_category=pose.get("pose_category"),
+        pose_label=pose.get("pose_label"),
+        yaw_ratio=pose.get("yaw_ratio"),
+        sharpness_laplacian=q.get("sharpness_laplacian"),
         has_image=bool(emb.source_media is not None and emb.source_media.is_active),
         is_active=bool(emb.is_active),
         created_at=to_utc_iso(emb.created_at) or "",
@@ -196,7 +224,7 @@ def serialize_person_detail(
         has_reference_image=has_ref,
         active_photo_count=len(active_embs),
         max_reference_photos=int(settings.MAX_REFERENCE_PHOTOS),
-        embeddings=[serialize_person_embedding(e) for e in active_embs],
+        embeddings=[serialize_person_embedding(e, is_primary=(idx == 0)) for idx, e in enumerate(active_embs)],
         model=(
             PersonModelSummaryOut(
                 name=active_emb.model_name,
@@ -219,6 +247,7 @@ def serialize_person_detail(
         bbox=active_emb.bbox_json if active_emb is not None else None,
         checks=quality.get("checks", []) if active_emb is not None else [],
         warnings=quality.get("warnings", []) if active_emb is not None else [],
+        primary_quality_tier=quality.get("quality_tier") if active_emb is not None else None,
         authorization_confirmed=bool(active_emb.authorization_confirmed) if active_emb is not None else False,
         warnings_acknowledged=bool(active_emb.warnings_acknowledged) if active_emb is not None else False,
         enrolled_by=(active_emb.enroller.username if active_emb and active_emb.enroller else None),
@@ -398,6 +427,7 @@ def analyze_face_sync(
         "image": raw_result["image"],
         "faces_found": raw_result["faces_found"],
         "primary_face": raw_result["primary_face"],
+        "quality_summary": raw_result.get("quality_summary"),
         "checks": checks,
         "warnings": warnings,
         "hard_failures": raw_result["hard_failures"],
@@ -739,6 +769,11 @@ def register_or_enroll_sync(
                     "checks": checks,
                     "warnings": warnings,
                     "face_px": primary_face["face_px"],
+                    "quality_tier": primary_face.get("quality_tier"),
+                    "recommended_role": primary_face.get("recommended_role"),
+                    "pose": primary_face.get("pose"),
+                    "sharpness_laplacian": primary_face.get("sharpness_laplacian"),
+                    "brightness": primary_face.get("brightness"),
                 },
                 source_media_id=media.id,
                 enrolled_by=actor.id,
@@ -819,6 +854,7 @@ def register_or_enroll_sync(
         "image": raw_result["image"],
         "faces_found": raw_result["faces_found"],
         "primary_face": raw_result["primary_face"],
+        "quality_summary": raw_result.get("quality_summary"),
         "checks": checks,
         "warnings": warnings,
         "hard_failures": [],
@@ -1017,7 +1053,7 @@ def set_person_status_sync(
 
 def list_person_embeddings_sync(db: Session, *, person_id: int) -> list[PersonEmbeddingOut]:
     person = _load_person_or_404(db, person_id)
-    return [serialize_person_embedding(e) for e in _get_active_embeddings(person)]
+    return [serialize_person_embedding(e, is_primary=(idx == 0)) for idx, e in enumerate(_get_active_embeddings(person))]
 
 
 def remove_person_embedding_sync(
@@ -1371,6 +1407,11 @@ def reextract_reference_embeddings_sync(
                     "checks": checks,
                     "warnings": warnings,
                     "face_px": primary_face.get("face_px"),
+                    "quality_tier": primary_face.get("quality_tier"),
+                    "recommended_role": primary_face.get("recommended_role"),
+                    "pose": primary_face.get("pose"),
+                    "sharpness_laplacian": primary_face.get("sharpness_laplacian"),
+                    "brightness": primary_face.get("brightness"),
                 }
                 session.flush()
 

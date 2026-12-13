@@ -90,6 +90,11 @@ class MobileConfigOut(BaseModel):
     max_width: int
     max_height: int
     max_fps: int
+    max_bitrate_bps: int = 2_000_000
+    hd_max_width: int = 1920
+    hd_max_height: int = 1080
+    hd_max_fps: int = 30
+    hd_max_bitrate_bps: int = 4_000_000
     video_only: bool = True
 
 

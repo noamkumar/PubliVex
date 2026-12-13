@@ -140,17 +140,19 @@ class PreviewConsumer(FrameConsumer):
         has_subscribers: Callable[[int], bool],
         on_preview_frame: Callable[[int, dict[str, Any], bytes], Awaitable[None]],
         jpeg_quality: int = 80,
+        should_encode_packet: Callable[[int], bool] | None = None,
     ) -> None:
         self._has_subscribers = has_subscribers
         self._on_preview_frame = on_preview_frame
         self._jpeg_quality = jpeg_quality
+        self._should_encode_packet = should_encode_packet
         self._executor: OwnedDaemonExecutor | None = None
         self.encoded_count: int = 0
 
     def _ensure_executor(self) -> OwnedDaemonExecutor:
         if self._executor is None or self._executor.is_shutdown:
             self._executor = OwnedDaemonExecutor(
-                max_workers=1,
+                max_workers=2,
                 thread_name_prefix="publivex-preview-jpeg",
             )
         return self._executor
@@ -162,6 +164,8 @@ class PreviewConsumer(FrameConsumer):
 
     async def on_frame(self, packet: FramePacket) -> None:
         if not self._has_subscribers(packet.camera_id):
+            return
+        if self._should_encode_packet is not None and not self._should_encode_packet(packet.camera_id):
             return
 
         jpeg_bytes = await self._ensure_executor().run(

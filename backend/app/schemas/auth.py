@@ -19,7 +19,7 @@ class CameraScopeSummary(BaseModel):
 class AuthorizationMeSummary(BaseModel):
     deployment_mode: Literal["demo", "operational"]
     demo_banner_text: str | None = None
-    review_policy: Literal["off", "required", "optional"] = "off"
+    review_policy: Literal["off", "required", "optional", "uncertain_only"] = "off"
     active_facility_count: int = 0
     active_authorization_ref: str | None = None
     valid_until: str | None = None
@@ -35,7 +35,7 @@ class UserSummary(BaseModel):
     camera_scope: CameraScopeSummary | None = None
     must_change_password: bool = False
     deployment_mode: Literal["demo", "operational"] = "demo"
-    review_policy: Literal["off", "required", "optional"] = "off"
+    review_policy: Literal["off", "required", "optional", "uncertain_only"] = "off"
     live_overlay: dict[str, Any] = Field(
         default_factory=lambda: {
             "show_names": True,

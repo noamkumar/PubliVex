@@ -222,8 +222,12 @@ export function FaceRegistrationPage() {
             label="Reference Photo (JPG or PNG, max 5 MB)"
             required
             error={touched.photoFile || serverFieldErrors.photo ? combinedErrors.photoFile || serverFieldErrors.photo : ''}
-            helpText="Run quality inspection and feature extraction before saving."
+            helpText="Upload 1 clear photo (frontal, 3/4, or usable side view) to create the profile. Additional angles remain optional via Registered Faces."
           >
+            <div className="mb-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-[11px] text-slate-700">
+              Single-photo registration supported: one usable frontal, 3/4, or side-angle photo is sufficient. You can
+              add optional angles later without overwriting a high-quality frontal primary reference.
+            </div>
             <div className="flex flex-wrap items-center gap-3">
               <label
                 htmlFor="face-photo"
@@ -440,6 +444,68 @@ export function FaceRegistrationPage() {
               {analysis.embedding?.extracted && (
                 <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 font-semibold text-emerald-900">
                   Features extracted: {analysis.embedding.dimension}-D vector (not displayed)
+                </div>
+              )}
+
+              {analysis.quality_summary && (
+                <div
+                  data-testid="enrollment-quality-summary"
+                  className="rounded-lg border border-slate-200 bg-slate-50 p-3 space-y-2 text-[11px]"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span
+                      className={`inline-flex items-center rounded-full px-2 py-0.5 font-bold uppercase tracking-wide ${
+                        analysis.quality_summary.quality_tier === 'high'
+                          ? 'bg-emerald-100 text-emerald-900 border border-emerald-300'
+                          : analysis.quality_summary.quality_tier === 'medium'
+                            ? 'bg-amber-100 text-amber-950 border border-amber-300'
+                            : 'bg-red-100 text-red-900 border border-red-300'
+                      }`}
+                    >
+                      {analysis.quality_summary.quality_tier === 'high'
+                        ? 'High quality'
+                        : analysis.quality_summary.quality_tier === 'medium'
+                          ? 'Medium quality (provisional)'
+                          : 'Low quality (blocked)'}
+                    </span>
+                    <span className="font-mono text-slate-700">
+                      Role: {analysis.quality_summary.recommended_role || 'primary'}
+                    </span>
+                  </div>
+                  <dl className="grid grid-cols-2 gap-x-3 gap-y-1 text-slate-700">
+                    <div>
+                      <dt className="inline text-slate-500">Face detected:</dt>{' '}
+                      <dd className="inline font-semibold">{analysis.faces_found > 0 ? 'Yes' : 'No'}</dd>
+                    </div>
+                    <div>
+                      <dt className="inline text-slate-500">Orientation:</dt>{' '}
+                      <dd className="inline font-semibold">
+                        {analysis.quality_summary.pose?.pose_label || 'Frontal'} (yaw{' '}
+                        {analysis.quality_summary.pose?.yaw_ratio ?? '—'})
+                      </dd>
+                    </div>
+                    <div>
+                      <dt className="inline text-slate-500">Face size:</dt>{' '}
+                      <dd className="inline font-mono font-semibold">
+                        {analysis.quality_summary.face_px ?? '—'} px
+                      </dd>
+                    </div>
+                    <div>
+                      <dt className="inline text-slate-500">Sharpness:</dt>{' '}
+                      <dd className="inline font-mono font-semibold">
+                        {analysis.quality_summary.sharpness_laplacian ?? '—'}
+                      </dd>
+                    </div>
+                    <div>
+                      <dt className="inline text-slate-500">Confidence:</dt>{' '}
+                      <dd className="inline font-mono font-semibold">
+                        {analysis.quality_summary.det_score ?? '—'}
+                      </dd>
+                    </div>
+                  </dl>
+                  {analysis.quality_summary.explanation && (
+                    <p className="text-slate-700 leading-snug">{analysis.quality_summary.explanation}</p>
+                  )}
                 </div>
               )}
 

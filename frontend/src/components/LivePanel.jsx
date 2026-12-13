@@ -33,6 +33,8 @@ import { MonitorViewerSession } from '../services/monitorStream'
 import { withRequestSignal } from '../services/requestSignal'
 import { formatCameraLocation, formatRelativeTime } from '../utils/formatters'
 import {
+  LIVE_OVERLAY_HOLD_FADE_START_SECONDS,
+  LIVE_OVERLAY_HOLD_MAX_AGE_SECONDS,
   computeLiveOverlayOpacity,
   createSyncPlaybackController,
   extrapolateFaceLists,
@@ -228,6 +230,7 @@ export const LivePanel = memo(function LivePanel({
 
   const preview = useFramePreview(previewTargetCamId, previewTargetEnabled, {
     analysisEnabled: isOfflineMode ? true : serverAnalysisEnabled,
+    includeFrames: isOfflineMode ? offlineCodecFallback : !isMobileLive,
     onAnalysisResult: handleWsAnalysisResult,
   })
   const wsOfflineMatches = Boolean(
@@ -454,15 +457,25 @@ export const LivePanel = memo(function LivePanel({
   }, [useSyncedPlaybackView, syncedSessionKey])
 
   useEffect(() => {
+    liveSmoothHistoryRef.current = { prevFaces: [], prevAtMs: 0, currFaces: [], currAtMs: 0 }
+  }, [selectedCamDbId])
+
+  useEffect(() => {
     const targetAtMs = preview.latestAnalysisAtMs
     const latestFaces = preview.latestAnalysis?.faces || []
-    if (!isMobileLive || !targetAtMs) return undefined
+    const shouldSmooth = Boolean(isMobileLive || (isProcessingActive && preview.smoothPreviewActive))
+    if (!shouldSmooth || !targetAtMs) return undefined
 
+    const maxAgeMs = LIVE_OVERLAY_HOLD_MAX_AGE_SECONDS * 1000
+    const fadeOpts = {
+      fadeStartSeconds: LIVE_OVERLAY_HOLD_FADE_START_SECONDS,
+      maxAgeSeconds: LIVE_OVERLAY_HOLD_MAX_AGE_SECONDS,
+    }
     const hist = liveSmoothHistoryRef.current
     if (hist.currAtMs !== targetAtMs) {
       liveSmoothHistoryRef.current = {
-        prevFaces: hist.currAtMs && targetAtMs - hist.currAtMs <= 1400 ? hist.currFaces : [],
-        prevAtMs: hist.currAtMs && targetAtMs - hist.currAtMs <= 1400 ? hist.currAtMs : 0,
+        prevFaces: hist.currAtMs && targetAtMs - hist.currAtMs <= maxAgeMs ? hist.currFaces : [],
+        prevAtMs: hist.currAtMs && targetAtMs - hist.currAtMs <= maxAgeMs ? hist.currAtMs : 0,
         currFaces: latestFaces,
         currAtMs: targetAtMs,
       }
@@ -470,30 +483,35 @@ export const LivePanel = memo(function LivePanel({
 
     let rafId = null
     let cancelled = false
+    let lastPushAt = 0
     const rafStep = () => {
       if (cancelled) return
       const now = Date.now()
       const snapshot = liveSmoothHistoryRef.current
       const ageMs = now - snapshot.currAtMs
-      if (ageMs >= 1500) {
+      if (ageMs >= maxAgeMs) {
         setPhoneFadeState({ atMs: snapshot.currAtMs, tickMs: now, faces: [] })
         return
       }
-      let nextFaces = snapshot.currFaces
-      if (snapshot.prevAtMs > 0 && snapshot.prevFaces.length > 0) {
-        if (ageMs <= 220) {
-          nextFaces = interpolateFaceLists(snapshot.prevFaces, snapshot.currFaces, ageMs / 220)
-        } else if (ageMs <= 1200) {
-          nextFaces = extrapolateFaceLists(
-            snapshot.prevFaces,
-            snapshot.currFaces,
-            snapshot.prevAtMs,
-            snapshot.currAtMs,
-            now,
-          )
+      if (now - lastPushAt >= 32) {
+        lastPushAt = now
+        let nextFaces = snapshot.currFaces
+        if (nextFaces.length > 0 && snapshot.prevAtMs > 0 && snapshot.prevFaces.length > 0) {
+          if (ageMs <= 260) {
+            nextFaces = interpolateFaceLists(snapshot.prevFaces, snapshot.currFaces, ageMs / 260)
+          } else if (ageMs <= 1800) {
+            nextFaces = extrapolateFaceLists(
+              snapshot.prevFaces,
+              snapshot.currFaces,
+              snapshot.prevAtMs,
+              snapshot.currAtMs,
+              now,
+              600,
+            )
+          }
         }
+        setPhoneFadeState({ atMs: snapshot.currAtMs, tickMs: now, faces: nextFaces })
       }
-      setPhoneFadeState({ atMs: snapshot.currAtMs, tickMs: now, faces: nextFaces })
       if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
         rafId = window.requestAnimationFrame(rafStep)
       }
@@ -508,7 +526,7 @@ export const LivePanel = memo(function LivePanel({
               tickMs: now,
               faces: prev.atMs === targetAtMs ? prev.faces : latestFaces,
             }))
-            if (computeLiveOverlayOpacity(targetAtMs, now) <= 0) {
+            if (computeLiveOverlayOpacity(targetAtMs, now, fadeOpts) <= 0) {
               window.clearInterval(fallbackTimer)
             }
           }, 120)
@@ -527,7 +545,7 @@ export const LivePanel = memo(function LivePanel({
         window.clearInterval(fallbackTimer)
       }
     }
-  }, [isMobileLive, preview.latestAnalysisAtMs, preview.latestAnalysis])
+  }, [isMobileLive, isProcessingActive, preview.smoothPreviewActive, preview.latestAnalysisAtMs, preview.latestAnalysis])
 
   useEffect(() => {
     if (!isOfflineMode || typeof api.getVideos !== 'function') return undefined
@@ -945,14 +963,23 @@ export const LivePanel = memo(function LivePanel({
     setIsExpanded((prev) => !prev)
   }
 
-  const displayFrame = isAnalysisEnabled ? preview.matchedFrame?.frame || null : preview.latestFrame
-  const displayAnalysis = isAnalysisEnabled ? preview.matchedFrame?.analysis || null : null
+  const useSmoothCctv = Boolean(!isMobileLive && isProcessingActive && preview.smoothPreviewActive)
+  const displayFrame = useSmoothCctv
+    ? preview.latestFrame
+    : isAnalysisEnabled
+      ? preview.matchedFrame?.frame || null
+      : preview.latestFrame
+  const displayAnalysis = useSmoothCctv
+    ? preview.latestAnalysis
+    : isAnalysisEnabled
+      ? preview.matchedFrame?.analysis || null
+      : null
 
   useEffect(() => {
     const activeOverlayFaces =
       useSyncedPlaybackView && syncOverlay?.faces
         ? syncOverlay.faces
-        : isMobileLive && preview.latestAnalysis?.faces
+        : (isMobileLive || useSmoothCctv) && preview.latestAnalysis?.faces
           ? preview.latestAnalysis.faces
           : displayAnalysis?.faces
     if (!selectedCamera || !Array.isArray(activeOverlayFaces) || activeOverlayFaces.length === 0) {
@@ -970,10 +997,10 @@ export const LivePanel = memo(function LivePanel({
         }),
       )
     }
-  }, [selectedCamera, useSyncedPlaybackView, isMobileLive, syncOverlay, preview.latestAnalysis, displayAnalysis])
+  }, [selectedCamera, useSyncedPlaybackView, isMobileLive, useSmoothCctv, syncOverlay, preview.latestAnalysis, displayAnalysis])
 
   const phoneOverlayFaces =
-    isMobileLive && preview.latestAnalysis
+    (isMobileLive || useSmoothCctv) && preview.latestAnalysis
       ? phoneFadeState.atMs === preview.latestAnalysisAtMs && Array.isArray(phoneFadeState.faces)
         ? phoneFadeState.faces
         : preview.latestAnalysis.faces || []
@@ -985,8 +1012,11 @@ export const LivePanel = memo(function LivePanel({
       : preview.latestAnalysisAtMs
 
   const phoneOverlayOpacity =
-    isMobileLive && preview.latestAnalysis
-      ? computeLiveOverlayOpacity(preview.latestAnalysisAtMs, effectivePhoneFadeNowMs)
+    (isMobileLive || useSmoothCctv) && preview.latestAnalysis
+      ? computeLiveOverlayOpacity(preview.latestAnalysisAtMs, effectivePhoneFadeNowMs, {
+          fadeStartSeconds: LIVE_OVERLAY_HOLD_FADE_START_SECONDS,
+          maxAgeSeconds: LIVE_OVERLAY_HOLD_MAX_AGE_SECONDS,
+        })
       : 0
 
   const handleSyncedReplay = () => {
@@ -1461,6 +1491,12 @@ export const LivePanel = memo(function LivePanel({
                     height: e.currentTarget.videoHeight || 0,
                   })
                 }}
+                onResize={(e) => {
+                  setOfflineMediaDims({
+                    width: e.currentTarget.videoWidth || 0,
+                    height: e.currentTarget.videoHeight || 0,
+                  })
+                }}
                 onError={() => setOfflineCodecFallback(true)}
                 className="h-full w-full object-contain bg-black"
               />
@@ -1572,6 +1608,12 @@ export const LivePanel = memo(function LivePanel({
                   height: e.currentTarget.videoHeight || 0,
                 })
               }}
+              onResize={(e) => {
+                setLiveMediaDims({
+                  width: e.currentTarget.videoWidth || 0,
+                  height: e.currentTarget.videoHeight || 0,
+                })
+              }}
               className={`h-full w-full object-contain bg-black ${
                 serverStreamState === 'connected' || serverStreamState === 'reconnecting' ? 'block' : 'hidden'
               }`}
@@ -1645,11 +1687,13 @@ export const LivePanel = memo(function LivePanel({
               <div className="absolute bottom-2 left-2 rounded bg-slate-900/85 px-2 py-0.5 text-[11px] font-medium text-slate-200 flex items-center gap-1.5">
                 <Radio className={`h-3 w-3 ${isLiveVerified ? 'text-emerald-400' : 'text-amber-400'}`} />
                 <span>
-                  @{selectedCamera.stream.operator_username || 'operator'} •{' '}
+                  @{selectedCamera.stream.operator_username || 'operator'} • Rx{' '}
                   {Number(selectedCamera.stream.fps || 0).toFixed(1)} fps
                   {selectedCamera.stream.width && selectedCamera.stream.height
                     ? ` • ${selectedCamera.stream.width}x${selectedCamera.stream.height}`
                     : ''}
+                  {viewerStatus?.viewerFps != null ? ` • Viewer ${Number(viewerStatus.viewerFps).toFixed(1)} fps` : ''}
+                  {liveAnalysis?.analysis_fps ? ` • AI ${Number(liveAnalysis.analysis_fps).toFixed(1)} fps` : ''}
                   {preview.latestAnalysis?.lag_ms != null ? ` • Lag: ${preview.latestAnalysis.lag_ms} ms` : ''}
                 </span>
               </div>
@@ -1665,6 +1709,12 @@ export const LivePanel = memo(function LivePanel({
               autoPlay
               controls
               onLoadedMetadata={(e) => {
+                setRecordedMediaDims({
+                  width: e.currentTarget.videoWidth || 0,
+                  height: e.currentTarget.videoHeight || 0,
+                })
+              }}
+              onResize={(e) => {
                 setRecordedMediaDims({
                   width: e.currentTarget.videoWidth || 0,
                   height: e.currentTarget.videoHeight || 0,
@@ -1709,6 +1759,9 @@ export const LivePanel = memo(function LivePanel({
               <FaceOverlayFrame
                 frame={displayFrame}
                 analysis={displayAnalysis}
+                smoothFaces={useSmoothCctv && isAnalysisEnabled ? phoneOverlayFaces : null}
+                smoothOpacity={useSmoothCctv && isAnalysisEnabled ? phoneOverlayOpacity : 1}
+                previewFps={useSmoothCctv ? (liveProc?.preview_fps || preview.previewFps || null) : null}
                 greyed={effectiveProcState === 'reconnecting' || effectiveProcState === 'waiting_for_source'}
                 alt={`Ingested frame ${displayFrame.seq} from ${selectedCamera.camera_id}`}
                 liveOverlay={liveOverlay}

@@ -17,6 +17,9 @@ import { formatDateTime } from '../utils/formatters'
 export function FaceOverlayFrame({
   frame,
   analysis = null,
+  smoothFaces = null,
+  smoothOpacity = 1,
+  previewFps = null,
   greyed = false,
   alt = '',
   testId = undefined,
@@ -29,8 +32,11 @@ export function FaceOverlayFrame({
 
   if (!frame?.dataUrl) return null
 
-  const showOverlay = Boolean(analysis && Number(analysis.seq) === Number(frame.seq))
-  const rawFaces = showOverlay && Array.isArray(analysis.faces) ? analysis.faces : []
+  const useSmooth = Array.isArray(smoothFaces)
+  const showOverlay = useSmooth
+    ? Number(smoothOpacity) > 0 && smoothFaces.length > 0
+    : Boolean(analysis && Number(analysis.seq) === Number(frame.seq))
+  const rawFaces = showOverlay ? (useSmooth ? smoothFaces : Array.isArray(analysis.faces) ? analysis.faces : []) : []
 
   const showNames = liveOverlay?.show_names ?? true
   const uncertainShowsName = liveOverlay?.uncertain_shows_name ?? true
@@ -88,9 +94,10 @@ export function FaceOverlayFrame({
               viewBox="0 0 1 1"
               preserveAspectRatio="none"
               data-testid="face-overlay-svg"
-              data-seq={frame.seq}
+              data-seq={useSmooth && analysis?.seq != null ? analysis.seq : frame.seq}
               data-overlay-style={overlayStyle}
               className="pointer-events-none absolute inset-0 h-full w-full"
+              style={useSmooth ? { opacity: Math.max(0, Math.min(1, Number(smoothOpacity) || 0)) } : undefined}
             >
               {faces.map((face, idx) => {
                 const normBox = normalizeBboxNorm(face.bbox_norm)
@@ -98,8 +105,17 @@ export function FaceOverlayFrame({
                 const [x1, y1, x2, y2] = normBox
                 const w = Math.max(0, x2 - x1)
                 const h = Math.max(0, y2 - y1)
-                const isUnc = Boolean(face.kind === 'uncertain' || face.kind === 'ambiguous' || face.uncertain || face.ambiguous)
+                const isUnc = Boolean(
+                  face.kind === 'uncertain' ||
+                    face.kind === 'ambiguous' ||
+                    face.uncertain ||
+                    face.ambiguous ||
+                    face.identity_state === 'temporarily_uncertain',
+                )
                 const kind = face.kind === 'candidate' && isUnc ? 'uncertain' : face.kind || 'no_match'
+                const identityState =
+                  face.identity_state ||
+                  (kind === 'candidate' ? 'recognized' : isUnc ? 'temporarily_uncertain' : kind === 'no_match' ? 'unknown' : 'detected')
                 const stroke =
                   kind === 'candidate'
                     ? isGreenStyle
@@ -111,7 +127,8 @@ export function FaceOverlayFrame({
                         ? '#94a3b8'
                         : '#94a3b8'
                 const strokeWidth = kind === 'candidate' || isUnc ? '0.009' : '0.0035'
-                const dash = kind === 'low_quality' ? '0.015 0.012' : undefined
+                const dash =
+                  identityState === 'temporarily_uncertain' || kind === 'low_quality' ? '0.015 0.012' : undefined
                 const landmarks = showLandmarks && Array.isArray(face.landmarks_norm)
                   ? face.landmarks_norm
                   : showLandmarks && Array.isArray(face.landmarks)
@@ -119,7 +136,7 @@ export function FaceOverlayFrame({
                     : []
 
                 return (
-                  <g key={`face-${idx}`} data-face-kind={kind}>
+                  <g key={`face-${idx}`} data-face-kind={kind} data-identity-state={identityState}>
                     <rect
                       x={x1}
                       y={y1}
@@ -151,7 +168,13 @@ export function FaceOverlayFrame({
             {faces.map((face, idx) => {
               const bbox = normalizeBboxNorm(face.bbox_norm)
               if (!bbox) return null
-              const isUnc = Boolean(face.kind === 'uncertain' || face.kind === 'ambiguous' || face.uncertain || face.ambiguous)
+              const isUnc = Boolean(
+                face.kind === 'uncertain' ||
+                  face.kind === 'ambiguous' ||
+                  face.uncertain ||
+                  face.ambiguous ||
+                  face.identity_state === 'temporarily_uncertain',
+              )
               const kind = face.kind === 'candidate' && isUnc ? 'uncertain' : face.kind || 'no_match'
               const isUnregistered = !isUnc && kind !== 'candidate'
               const showConfirmedRefPhoto = Boolean(
@@ -178,12 +201,18 @@ export function FaceOverlayFrame({
               const estWidthPct = showLabelPill
                 ? Math.min(52, Math.max(18, tag.text.length * 1.9 + (showConfirmedRefPhoto ? 6 : 0)))
                 : 8
-              const placed = avoidLabelOverlaps(
-                placedPct,
-                { left: startLeft, top: startTop, width: estWidthPct, height: 7 },
-                100,
-                100,
+              const scaledPlaced = avoidLabelOverlaps(
+                placedPct.map((r) => ({
+                  left: r.left * 10,
+                  top: r.top * 10,
+                  width: r.width * 10,
+                  height: r.height * 10,
+                })),
+                { left: startLeft * 10, top: startTop * 10, width: estWidthPct * 10, height: 70 },
+                1000,
+                1000,
               )
+              const placed = { left: scaledPlaced.left / 10, top: scaledPlaced.top / 10 }
               placedPct.push({ left: placed.left, top: placed.top, width: estWidthPct, height: 7 })
               const pillClass =
                 kind === 'candidate'
@@ -244,7 +273,8 @@ export function FaceOverlayFrame({
 
       <div className="absolute bottom-2 left-2 rounded bg-slate-900/85 px-2.5 py-0.5 text-[11px] font-mono text-slate-100">
         {frame.camera_code} • seq #{frame.seq}
-        {showOverlay && analysis.lag_ms != null ? ` • lag ${analysis.lag_ms}ms` : ''} • {frame.width}x{frame.height}{' '}
+        {Number(previewFps) > 0 ? ` • ${Number(previewFps).toFixed(1)} fps` : ''}
+        {analysis?.lag_ms != null && (useSmooth || showOverlay) ? ` • lag ${analysis.lag_ms}ms` : ''} • {frame.width}x{frame.height}{' '}
         • {formatDateTime(frame.captured_at)}
         {!frame.timestamp_known ? ' (unknown clock)' : ''}
       </div>

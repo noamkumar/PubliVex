@@ -96,12 +96,21 @@ export function FaceOverlay({
       <div
         ref={layerRef}
         data-testid={dataTestId}
-        className="pointer-events-none absolute inset-0 overflow-hidden transition-opacity duration-150"
+        className="pointer-events-none absolute inset-0 overflow-hidden"
         style={{ opacity: Math.max(0, Math.min(1, Number(opacity) || 0)) }}
       >
         {validFaces.map((f, idx) => {
-          const isUnc = Boolean(f.kind === 'uncertain' || f.kind === 'ambiguous' || f.uncertain || f.ambiguous)
+          const isUnc = Boolean(
+            f.kind === 'uncertain' ||
+              f.kind === 'ambiguous' ||
+              f.uncertain ||
+              f.ambiguous ||
+              f.identity_state === 'temporarily_uncertain',
+          )
           const kind = f.kind === 'candidate' && isUnc ? 'uncertain' : f.kind || 'no_match'
+          const identityState =
+            f.identity_state ||
+            (kind === 'candidate' ? 'recognized' : isUnc ? 'temporarily_uncertain' : kind === 'no_match' ? 'unknown' : 'detected')
           const tag = formatMachineMatchTag({
             kind,
             label: f.label,
@@ -125,7 +134,9 @@ export function FaceOverlay({
                 ? 'border-[3px] border-[#22c55e]'
                 : 'border-[3px] border-[#ef4444]'
               : isUnc
-                ? 'border-[3px] border-[#f59e0b]'
+                ? identityState === 'temporarily_uncertain'
+                  ? 'border-[3px] border-dashed border-[#f59e0b]'
+                  : 'border-[3px] border-[#f59e0b]'
                 : kind === 'low_quality'
                   ? 'border border-dashed border-slate-400/80'
                   : 'border border-slate-400/80'
@@ -160,6 +171,7 @@ export function FaceOverlay({
               <div
                 key={`face-${idx}-${f.local_track_id ?? ''}`}
                 data-testid={`face-box-${kind}`}
+                data-identity-state={identityState}
                 data-overlay-style={overlayStyle}
                 style={{ left: `${minX}%`, top: `${minY}%`, width: `${wPct}%`, height: `${hPct}%` }}
                 className={`absolute ${boxClass}`}
@@ -250,6 +262,7 @@ export function FaceOverlay({
             <div key={`face-${idx}-${f.local_track_id ?? ''}`}>
               <div
                 data-testid={`face-box-${kind}`}
+                data-identity-state={identityState}
                 data-overlay-style={overlayStyle}
                 style={{
                   left: `${pxBox.left}px`,

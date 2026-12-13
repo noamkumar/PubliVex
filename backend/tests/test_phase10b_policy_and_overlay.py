@@ -75,10 +75,10 @@ def test_review_policy_and_live_overlay_defaults_audit_and_operational_gate(tmp_
         assert me_d["review_policy"] == "off"
         assert me_d["live_overlay"]["show_names"] is True
 
-        # Demo default sensitivity profile is cctv_relaxed (0.45)
+        # Demo default sensitivity profile keeps U6 safe identity threshold (0.55)
         m_get = client_d.get("/api/settings/matching", headers=admin_hdr)
         assert m_get.status_code == 200
-        assert m_get.json()["settings"]["match_threshold"] == pytest.approx(0.45)
+        assert m_get.json()["settings"]["match_threshold"] == pytest.approx(0.55)
         assert m_get.json()["settings"]["review_policy"] == "off"
 
         # Operator forbidden from settings

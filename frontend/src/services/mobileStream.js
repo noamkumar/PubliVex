@@ -2,9 +2,9 @@ import { sendMobileOffer, stopMobileStream } from './api'
 import { connectAuthenticatedWs } from './ws'
 
 export const DEFAULT_VIDEO_CONSTRAINTS = {
-  width: { ideal: 640, max: 640 },
-  height: { ideal: 480, max: 480 },
-  frameRate: { ideal: 15, max: 15 },
+  width: { ideal: 1280, max: 1280 },
+  height: { ideal: 720, max: 720 },
+  frameRate: { ideal: 30, max: 30 },
 }
 
 export function stopMediaStreamTracks(stream) {
@@ -20,6 +20,9 @@ export function stopMediaStreamTracks(stream) {
 
 export async function acquireMobileVideoStream({
   facingMode = 'environment',
+  maxWidth = DEFAULT_VIDEO_CONSTRAINTS.width.ideal,
+  maxHeight = DEFAULT_VIDEO_CONSTRAINTS.height.ideal,
+  maxFps = DEFAULT_VIDEO_CONSTRAINTS.frameRate.ideal,
   mediaDevices = typeof navigator !== 'undefined' ? navigator.mediaDevices : null,
 } = {}) {
   if (!mediaDevices || typeof mediaDevices.getUserMedia !== 'function') {
@@ -28,17 +31,46 @@ export async function acquireMobileVideoStream({
     )
   }
 
+  const w = Math.max(160, Number(maxWidth) || DEFAULT_VIDEO_CONSTRAINTS.width.ideal)
+  const h = Math.max(120, Number(maxHeight) || DEFAULT_VIDEO_CONSTRAINTS.height.ideal)
+  const fps = Math.max(1, Number(maxFps) || DEFAULT_VIDEO_CONSTRAINTS.frameRate.ideal)
+
   // Hard Rule 2: Always request video-only (audio: false).
-  return mediaDevices.getUserMedia({
-    audio: false,
-    video: {
-      ...DEFAULT_VIDEO_CONSTRAINTS,
-      facingMode: { ideal: facingMode },
-    },
-  })
+  try {
+    return await mediaDevices.getUserMedia({
+      audio: false,
+      video: {
+        width: { ideal: w, max: w },
+        height: { ideal: h, max: h },
+        frameRate: { ideal: fps, max: fps },
+        facingMode: { ideal: facingMode },
+      },
+    })
+  } catch (err) {
+    // Portrait phone sensors (e.g. 720x1280) can reject strict max height; retry with ideal hints cleanly.
+    if (err?.name === 'OverconstrainedError' || err?.name === 'ConstraintNotSatisfiedError') {
+      try {
+        return await mediaDevices.getUserMedia({
+          audio: false,
+          video: {
+            width: { ideal: w },
+            height: { ideal: h },
+            frameRate: { ideal: fps },
+            facingMode: { ideal: facingMode },
+          },
+        })
+      } catch {
+        return mediaDevices.getUserMedia({
+          audio: false,
+          video: { facingMode: { ideal: facingMode } },
+        })
+      }
+    }
+    throw err
+  }
 }
 
-async function waitForIceGatheringComplete(pc, timeoutMs = 4000) {
+async function waitForIceGatheringComplete(pc, timeoutMs = 1500) {
   if (!pc || pc.iceGatheringState === 'complete') return
   await new Promise((resolve) => {
     let finished = false
@@ -65,19 +97,44 @@ async function waitForIceGatheringComplete(pc, timeoutMs = 4000) {
   })
 }
 
-async function applySenderConstraints(pc) {
+async function applySenderConstraints(
+  pc,
+  { maxFramerate = 30, maxBitrate = 2_000_000, scaleResolutionDownBy = 1.0, resetScale = false } = {},
+) {
   if (!pc || typeof pc.getSenders !== 'function') return
+  const targetFps = Math.max(1, Number(maxFramerate) || 30)
+  const targetBps = Math.max(300_000, Number(maxBitrate) || 2_000_000)
+  const scaleDown = Math.max(1.0, Number(scaleResolutionDownBy) || 1.0)
   for (const sender of pc.getSenders()) {
-    if (sender?.track?.kind !== 'video' || typeof sender.getParameters !== 'function') continue
+    if (sender?.track?.kind !== 'video') continue
+    if ('contentHint' in sender.track) {
+      try {
+        sender.track.contentHint = 'motion'
+      } catch {
+        // Ignore read-only contentHint in mocks
+      }
+    }
+    if (typeof sender.getParameters !== 'function') continue
     try {
       const params = sender.getParameters() || {}
       const encodings = Array.isArray(params.encodings) && params.encodings.length ? [...params.encodings] : [{}]
-      encodings[0] = {
+      const nextEnc = {
         ...encodings[0],
-        maxFramerate: 15,
-        maxBitrate: 500_000,
+        maxFramerate: targetFps,
+        maxBitrate: targetBps,
       }
-      await sender.setParameters({ ...params, encodings })
+      if (scaleDown > 1.0) {
+        nextEnc.scaleResolutionDownBy = scaleDown
+      } else if (resetScale || 'scaleResolutionDownBy' in nextEnc) {
+        nextEnc.scaleResolutionDownBy = 1.0
+      }
+      encodings[0] = nextEnc
+      await sender.setParameters({
+        ...params,
+        // Preserve resolution on good links; keep frame continuity under congestion.
+        degradationPreference: params.degradationPreference || 'maintain-resolution',
+        encodings,
+      })
     } catch {
       // Best-effort browser compatibility
     }
@@ -92,6 +149,10 @@ export class MobilePublisherController {
   constructor({
     cameraId,
     facingMode = 'environment',
+    maxWidth = DEFAULT_VIDEO_CONSTRAINTS.width.ideal,
+    maxHeight = DEFAULT_VIDEO_CONSTRAINTS.height.ideal,
+    maxFramerate = DEFAULT_VIDEO_CONSTRAINTS.frameRate.ideal,
+    maxBitrate = 2_000_000,
     iceServers = [],
     mediaDevices = typeof navigator !== 'undefined' ? navigator.mediaDevices : null,
     PeerConnection = typeof window !== 'undefined' ? window.RTCPeerConnection : globalThis.RTCPeerConnection,
@@ -103,6 +164,10 @@ export class MobilePublisherController {
   }) {
     this.cameraId = cameraId
     this.facingMode = facingMode
+    this.maxWidth = maxWidth
+    this.maxHeight = maxHeight
+    this.maxFramerate = maxFramerate
+    this.maxBitrate = maxBitrate
     this.iceServers = Array.isArray(iceServers) ? iceServers : []
     this.mediaDevices = mediaDevices
     this.PeerConnection = PeerConnection
@@ -120,7 +185,16 @@ export class MobilePublisherController {
     this.state = 'idle'
     this.stopping = false
     this.reconnectTimer = null
+    this.disconnectGraceTimer = null
     this.heartbeatTimer = null
+    this.statsTimer = null
+    this._lastFramesEncoded = 0
+    this._lastBytesSent = 0
+    this._lastStatsAt = 0
+    this._currentTargetBitrate = Math.max(300_000, Number(maxBitrate) || 2_000_000)
+    this._currentTargetFps = Math.max(5, Number(maxFramerate) || 30)
+    this._congestedTicks = 0
+    this._clearTicks = 0
     this.reconnectAttempt = 0
   }
 
@@ -163,16 +237,32 @@ export class MobilePublisherController {
       clearTimeout(this.reconnectTimer)
       this.reconnectTimer = null
     }
+    if (this.disconnectGraceTimer) {
+      clearTimeout(this.disconnectGraceTimer)
+      this.disconnectGraceTimer = null
+    }
     if (this.heartbeatTimer) {
       clearInterval(this.heartbeatTimer)
       this.heartbeatTimer = null
     }
+    if (this.statsTimer) {
+      clearInterval(this.statsTimer)
+      this.statsTimer = null
+    }
   }
 
   async _closePeerAndSocket() {
+    if (this.disconnectGraceTimer) {
+      clearTimeout(this.disconnectGraceTimer)
+      this.disconnectGraceTimer = null
+    }
     if (this.heartbeatTimer) {
       clearInterval(this.heartbeatTimer)
       this.heartbeatTimer = null
+    }
+    if (this.statsTimer) {
+      clearInterval(this.statsTimer)
+      this.statsTimer = null
     }
     if (this.ws) {
       try {
@@ -226,13 +316,28 @@ export class MobilePublisherController {
       throw new Error('No camera video track available.')
     }
     pc.addTrack(videoTracks[0], this.mediaStream)
-    await applySenderConstraints(pc)
+    await applySenderConstraints(pc, { maxFramerate: this.maxFramerate, maxBitrate: this.maxBitrate })
 
     const handleConnectionChange = () => {
       if (this.pc !== pc || this.stopping) return
       const conn = pc.connectionState || pc.iceConnectionState
-      if (conn === 'failed' || conn === 'disconnected') {
+      if (conn === 'connected' || conn === 'completed') {
+        if (this.disconnectGraceTimer) {
+          clearTimeout(this.disconnectGraceTimer)
+          this.disconnectGraceTimer = null
+        }
+      } else if (conn === 'failed') {
         this._scheduleReconnect(conn)
+      } else if (conn === 'disconnected' && !this.disconnectGraceTimer) {
+        this.disconnectGraceTimer = setTimeout(() => {
+          this.disconnectGraceTimer = null
+          if (this.pc === pc && !this.stopping) {
+            const cur = pc.connectionState || pc.iceConnectionState
+            if (cur === 'disconnected' || cur === 'failed') {
+              this._scheduleReconnect(cur)
+            }
+          }
+        }, 2000)
       }
     }
     if (typeof pc.addEventListener === 'function') {
@@ -268,6 +373,7 @@ export class MobilePublisherController {
       ? new this.SessionDescription({ sdp: answer.sdp, type: answer.type })
       : { sdp: answer.sdp, type: answer.type }
     await pc.setRemoteDescription(desc)
+    await applySenderConstraints(pc, { maxFramerate: this.maxFramerate, maxBitrate: this.maxBitrate })
 
     this.reconnectAttempt = 0
     this.emit({
@@ -276,7 +382,145 @@ export class MobilePublisherController {
       reconnectCount: answer.reconnect_count || 0,
     })
 
+    if (typeof pc.getStats === 'function') {
+      this._lastFramesEncoded = 0
+      this._lastBytesSent = 0
+      this._lastStatsAt = 0
+      this._currentTargetBitrate = Math.max(300_000, Number(this.maxBitrate) || 2_000_000)
+      this._currentTargetFps = Math.max(5, Number(this.maxFramerate) || 30)
+      this._currentScaleDown = 1.0
+      this._congestedTicks = 0
+      this._clearTicks = 0
+      this.statsTimer = setInterval(async () => {
+        if (this.stopping || this.pc !== pc) return
+        try {
+          const stats = await pc.getStats()
+          const nowMs = Date.now()
+          let outRtp = null
+          let remoteIn = null
+          stats.forEach((rep) => {
+            if (rep.type === 'outbound-rtp' && rep.kind === 'video') {
+              outRtp = rep
+            } else if (rep.type === 'remote-inbound-rtp' && rep.kind === 'video') {
+              remoteIn = rep
+            }
+          })
+          if (outRtp) {
+            const encoded = Number(outRtp.framesEncoded || 0)
+            const bytes = Number(outRtp.bytesSent || 0)
+            let encodedFps = null
+            let bitrateKbps = null
+            if (this._lastStatsAt > 0 && nowMs > this._lastStatsAt) {
+              const dtSec = (nowMs - this._lastStatsAt) / 1000
+              if (encoded >= this._lastFramesEncoded) {
+                encodedFps = Math.round(((encoded - this._lastFramesEncoded) / dtSec) * 10) / 10
+              }
+              if (bytes >= this._lastBytesSent) {
+                bitrateKbps = Math.round(((bytes - this._lastBytesSent) * 8) / (dtSec * 1000))
+              }
+            }
+            this._lastFramesEncoded = encoded
+            this._lastBytesSent = bytes
+            this._lastStatsAt = nowMs
+
+            const fractionLost = remoteIn && remoteIn.fractionLost != null ? Number(remoteIn.fractionLost) : 0
+            const rttMs = remoteIn && remoteIn.roundTripTime != null ? Math.round(Number(remoteIn.roundTripTime) * 1000) : null
+            const jitterMs = remoteIn && remoteIn.jitter != null ? Math.round(Number(remoteIn.jitter) * 1000) : null
+            const packetsLost = remoteIn && remoteIn.packetsLost != null ? Number(remoteIn.packetsLost) : null
+            const qlim = outRtp.qualityLimitationReason || 'none'
+
+            // Adaptive bitrate, FPS & scale regulation under sustained loss, jitter, or bandwidth limit
+            const baseBps = Math.max(300_000, Number(this.maxBitrate) || 2_000_000)
+            const baseFps = Math.max(5, Number(this.maxFramerate) || 30)
+            const isCongested =
+              fractionLost >= 0.04 ||
+              qlim === 'bandwidth' ||
+              (rttMs !== null && rttMs > 280) ||
+              (jitterMs !== null && jitterMs >= 65)
+            if (isCongested) {
+              this._congestedTicks += 1
+              this._clearTicks = 0
+              if (this._congestedTicks >= 2 && (this._currentTargetBitrate > 600_000 || this._currentScaleDown < 1.5)) {
+                this._currentTargetBitrate = Math.max(600_000, Math.round(this._currentTargetBitrate * 0.7))
+                if (this._currentTargetBitrate < 1_000_000 && this._currentTargetFps > 15) {
+                  this._currentTargetFps = Math.max(15, this._currentTargetFps - 5)
+                }
+                if (this._currentTargetBitrate <= 700_000 && this._currentScaleDown < 1.5) {
+                  this._currentScaleDown = 1.5
+                }
+                applySenderConstraints(pc, {
+                  maxFramerate: this._currentTargetFps,
+                  maxBitrate: this._currentTargetBitrate,
+                  scaleResolutionDownBy: this._currentScaleDown,
+                })
+                this._congestedTicks = 0
+              }
+            } else if (
+              fractionLost < 0.01 &&
+              qlim === 'none' &&
+              (rttMs === null || rttMs < 120) &&
+              (jitterMs === null || jitterMs < 30)
+            ) {
+              this._clearTicks += 1
+              this._congestedTicks = 0
+              if (
+                this._clearTicks >= 6 &&
+                (this._currentTargetBitrate < baseBps || this._currentTargetFps < baseFps || this._currentScaleDown > 1.0)
+              ) {
+                const wasScaled = this._currentScaleDown > 1.0
+                this._currentTargetBitrate = Math.min(baseBps, Math.round(this._currentTargetBitrate * 1.25))
+                this._currentTargetFps = Math.min(baseFps, this._currentTargetFps + 5)
+                this._currentScaleDown = 1.0
+                applySenderConstraints(pc, {
+                  maxFramerate: this._currentTargetFps,
+                  maxBitrate: this._currentTargetBitrate,
+                  scaleResolutionDownBy: this._currentScaleDown,
+                  resetScale: wasScaled,
+                })
+                this._clearTicks = 0
+              }
+            }
+
+            this.emit({
+              senderStats: {
+                encodedFps,
+                width: outRtp.frameWidth || null,
+                height: outRtp.frameHeight || null,
+                bitrateKbps,
+                packetsLost,
+                rttMs,
+                jitterMs,
+                qualityLimitation: qlim,
+                targetBitrateKbps: Math.round(this._currentTargetBitrate / 1000),
+                targetFps: this._currentTargetFps,
+                scaleResolutionDownBy: this._currentScaleDown,
+              },
+            })
+          }
+        } catch {
+          // Ignore getStats errors
+        }
+      }, 1000)
+    }
+
     await this._openControlSocket(answer.session_id)
+  }
+
+  async replaceVideoTrack(newStream) {
+    const tracks = newStream?.getVideoTracks ? newStream.getVideoTracks() : []
+    if (!tracks.length) return false
+    const newTrack = tracks[0]
+    if (this.pc && typeof this.pc.getSenders === 'function') {
+      const videoSender = this.pc.getSenders().find((s) => s?.track?.kind === 'video')
+      if (videoSender && typeof videoSender.replaceTrack === 'function') {
+        await videoSender.replaceTrack(newTrack)
+        await applySenderConstraints(this.pc, { maxFramerate: this.maxFramerate, maxBitrate: this.maxBitrate })
+        stopMediaStreamTracks(this.mediaStream)
+        this.mediaStream = newStream
+        return true
+      }
+    }
+    return false
   }
 
   async _openControlSocket(sessionId) {
@@ -292,6 +536,10 @@ export class MobilePublisherController {
               summary: msg.stream,
               reason: msg.reason,
             })
+          } else if (msg.type === 'stream_stats') {
+            if (msg.stream) {
+              this.emit({ summary: msg.stream })
+            }
           } else if (msg.type === 'session_ended') {
             this.stop({ notifyServer: false, endReason: msg.reason || 'ended_by_server' })
           }

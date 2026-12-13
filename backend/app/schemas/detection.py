@@ -16,8 +16,8 @@ class MatchingSettingsOut(BaseModel):
     det_size: int = 960
     max_frame_side: int = 1920
     available_profiles: dict[str, dict[str, Any]] = Field(default_factory=dict)
-    profile_warning: str = "PROVISIONAL: lower sensitivity finds more faces and produces more wrong names."
-    review_policy: Literal["off", "required", "optional"] = "off"
+    profile_warning: str = "PROVISIONAL: presets adjust detector resolution, confidence, and face size while keeping identity match threshold at 0.55."
+    review_policy: Literal["off", "required", "optional", "uncertain_only"] = "off"
     settings_version: int = 1
     updated_by: str | None = None
     updated_at: str | None = None
@@ -25,7 +25,7 @@ class MatchingSettingsOut(BaseModel):
 
 
 class MatchingSettingsUpdate(BaseModel):
-    match_profile: Literal["strict", "balanced", "cctv_relaxed"] | None = None
+    match_profile: str | None = None
     match_threshold: float | None = Field(default=None, ge=0.20, le=0.95)
     ambiguity_margin: float | None = Field(default=None, ge=0.0, le=0.30)
     uncertain_margin: float | None = Field(default=None, ge=0.0, le=0.30)
@@ -34,17 +34,17 @@ class MatchingSettingsUpdate(BaseModel):
     det_size: int | None = Field(default=None, ge=320, le=1280)
     max_frame_side: int | None = Field(default=None, ge=640, le=1920)
     dedup_window_seconds: float | None = Field(default=None, ge=0.0, le=600.0)
-    review_policy: Literal["off", "required", "optional"] | None = None
+    review_policy: Literal["off", "required", "optional", "uncertain_only"] | None = None
 
 
 class ReviewPolicyOut(BaseModel):
-    review_policy: Literal["off", "required", "optional"]
+    review_policy: Literal["off", "required", "optional", "uncertain_only"]
     deployment_mode: Literal["demo", "operational"]
     locked: bool = False
 
 
 class ReviewPolicyUpdate(BaseModel):
-    review_policy: Literal["off", "required", "optional"]
+    review_policy: Literal["off", "required", "optional", "uncertain_only"]
 
 
 class LiveOverlaySettingsOut(BaseModel):

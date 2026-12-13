@@ -924,7 +924,8 @@ def reconcile_potential_match_alerts_sync(
         return 0, []
     from app.services.analysis.settings_store import get_effective_review_policy  # noqa: PLC0415
 
-    if get_effective_review_policy(db, settings) == "off":
+    eff_rp = get_effective_review_policy(db, settings)
+    if eff_rp == "off":
         return 0, []
     ref_now = ensure_utc(now) or utc_now()
     cutoff_24h = ref_now - timedelta(hours=24)
@@ -943,13 +944,14 @@ def reconcile_potential_match_alerts_sync(
                 except (TypeError, ValueError):
                     pass
 
-    pending_recent = list(
-        db.scalars(
-            select(Detection.id)
-            .where(Detection.review_status == "pending", Detection.created_at >= cutoff_24h)
-            .order_by(Detection.id.asc())
-        ).all()
-    )
+    pending_stmt = select(Detection.id).where(Detection.review_status == "pending", Detection.created_at >= cutoff_24h)
+    if eff_rp == "uncertain_only":
+        from sqlalchemy import or_  # noqa: PLC0415
+
+        pending_stmt = pending_stmt.where(
+            or_(Detection.uncertain.is_(True), Detection.ambiguous.is_(True), Detection.track_conflict.is_(True))
+        )
+    pending_recent = list(db.scalars(pending_stmt.order_by(Detection.id.asc())).all())
 
     reconciled = 0
     ws_messages: list[dict[str, Any]] = []

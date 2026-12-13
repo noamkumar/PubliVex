@@ -37,6 +37,8 @@ class GallerySnapshot:
     fingerprint: tuple[tuple[int, str, str, int, str, str], ...]
     display_names: tuple[str, ...] = ()
     case_types: tuple[str, ...] = ()
+    quality_tiers: tuple[str, ...] = ()
+    pose_categories: tuple[str, ...] = ()
     names_digest: str = ""
     invalidation_seq: int = 0
 
@@ -74,6 +76,20 @@ class GalleryCache:
     def is_snapshot_current(self, snap: GallerySnapshot | None) -> bool:
         with self._state_lock:
             return snap is not None and self._snapshot is snap and self._loaded_invalidation == self._invalidation_seq
+
+    def get_cached_if_fresh(self, engine_meta: dict[str, Any]) -> GallerySnapshot | None:
+        """Non-blocking lock check returning valid in-memory GallerySnapshot without executor dispatch."""
+        now = self._clock()
+        with self._state_lock:
+            snap = self._snapshot
+            if (
+                snap is not None
+                and self._loaded_invalidation == self._invalidation_seq
+                and self._meta_matches_engine(snap.model_meta, engine_meta)
+                and (now - self._last_reconcile_mono) < self._reconcile_interval
+            ):
+                return snap
+        return None
 
     def current_metrics(self) -> dict[str, Any]:
         with self._state_lock:
@@ -194,6 +210,8 @@ class GalleryCache:
         case_refs: list[str] = []
         display_names: list[str] = []
         case_types: list[str] = []
+        quality_tiers: list[str] = []
+        pose_categories: list[str] = []
         name_hash_pairs: list[tuple[int, str]] = []
         included_persons: set[int] = set()
         excluded_incompatible = 0
@@ -243,6 +261,10 @@ class GalleryCache:
             display_names.append(d_name)
             c_type = str(getattr(person, "case_type", None) or "other")
             case_types.append(c_type)
+            q_json = emb.quality_json if isinstance(emb.quality_json, dict) else {}
+            quality_tiers.append(str(q_json.get("quality_tier") or "high"))
+            pose_obj = q_json.get("pose") if isinstance(q_json.get("pose"), dict) else {}
+            pose_categories.append(str(pose_obj.get("pose_category") or "frontal"))
             name_hash_pairs.append((person.id, d_name))
             included_persons.add(person.id)
             fingerprint_items.append(
@@ -280,6 +302,8 @@ class GalleryCache:
                     fingerprint=current_snap.fingerprint,
                     display_names=current_snap.display_names,
                     case_types=current_snap.case_types,
+                    quality_tiers=current_snap.quality_tiers,
+                    pose_categories=current_snap.pose_categories,
                     names_digest=current_snap.names_digest,
                     invalidation_seq=invalidation_seq,
                 )
@@ -304,6 +328,8 @@ class GalleryCache:
             fingerprint=fp,
             display_names=tuple(display_names),
             case_types=tuple(case_types),
+            quality_tiers=tuple(quality_tiers),
+            pose_categories=tuple(pose_categories),
             names_digest=names_digest,
             invalidation_seq=invalidation_seq,
         )

@@ -1,6 +1,6 @@
 import { sendViewerOffer, stopViewerStream } from './api'
 
-async function waitForIceGatheringComplete(pc, timeoutMs = 4000) {
+async function waitForIceGatheringComplete(pc, timeoutMs = 1500) {
   if (!pc || pc.iceGatheringState === 'complete') return
   await new Promise((resolve) => {
     let finished = false
@@ -54,6 +54,7 @@ export class MonitorViewerSession {
     this.stopped = false
     this.lastAdvanceAt = 0
     this.lastStatsDecoded = 0
+    this.lastStatsAt = 0
     this.rvfcHandle = null
     this.statsTimer = null
   }
@@ -150,15 +151,21 @@ export class MonitorViewerSession {
     this.statsTimer = setInterval(async () => {
       if (this.stopped || !this.pc) return
       let advancedByStats = false
+      let viewerFps = null
+      const nowMs = Date.now()
       if (typeof this.pc.getStats === 'function') {
         try {
           const stats = await this.pc.getStats()
           stats.forEach((report) => {
             if (report.type === 'inbound-rtp' && report.kind === 'video') {
               const decoded = Number(report.framesDecoded || 0)
+              if (this.lastStatsAt > 0 && nowMs > this.lastStatsAt && decoded >= this.lastStatsDecoded) {
+                viewerFps = Math.round(((decoded - this.lastStatsDecoded) / ((nowMs - this.lastStatsAt) / 1000)) * 10) / 10
+              }
+              this.lastStatsAt = nowMs
               if (decoded > this.lastStatsDecoded) {
                 this.lastStatsDecoded = decoded
-                this.lastAdvanceAt = Date.now()
+                this.lastAdvanceAt = nowMs
                 advancedByStats = true
               }
             }
@@ -167,11 +174,12 @@ export class MonitorViewerSession {
           // Ignore getStats errors during teardown
         }
       }
-      const isFresh = this.lastAdvanceAt > 0 && Date.now() - this.lastAdvanceAt < 3500
+      const isFresh = this.lastAdvanceAt > 0 && nowMs - this.lastAdvanceAt < 3500
       this._notify({
         live: advancedByStats || isFresh,
         framesAdvancing: advancedByStats || isFresh,
         framesDecoded: this.lastStatsDecoded,
+        viewerFps,
       })
     }, 1000)
   }

@@ -34,6 +34,7 @@ class FaceAnalysisResponse(BaseModel):
     warnings: list[dict[str, Any]] = Field(default_factory=list)
     hard_failures: list[dict[str, Any]] = Field(default_factory=list)
     can_enroll: bool
+    quality_summary: dict[str, Any] | None = None
     aligned_preview: str | None = None
     embedding: dict[str, Any]
     timings_ms: dict[str, float]
@@ -129,6 +130,13 @@ class PersonEmbeddingOut(BaseModel):
     bbox: dict[str, float] | None = None
     checks: list[dict[str, Any]] = Field(default_factory=list)
     warnings: list[dict[str, Any]] = Field(default_factory=list)
+    quality_tier: str | None = None
+    recommended_role: str | None = None
+    is_primary_reference: bool = False
+    pose_category: str | None = None
+    pose_label: str | None = None
+    yaw_ratio: float | None = None
+    sharpness_laplacian: float | None = None
     has_image: bool = False
     is_active: bool = True
     created_at: str
@@ -180,6 +188,7 @@ class PersonDetailOut(BaseModel):
     bbox: dict[str, float] | None = None
     checks: list[dict[str, Any]] = Field(default_factory=list)
     warnings: list[dict[str, Any]] = Field(default_factory=list)
+    primary_quality_tier: str | None = None
     authorization_confirmed: bool = False
     warnings_acknowledged: bool = False
     enrolled_by: str | None = None

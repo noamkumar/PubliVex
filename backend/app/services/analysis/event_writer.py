@@ -918,7 +918,12 @@ class EventWriter:
                 from app.services import alert_service
                 from app.services.analysis.settings_store import get_effective_review_policy  # noqa: PLC0415
 
-                if get_effective_review_policy(db, self._settings) != "off":
+                eff_review_policy = get_effective_review_policy(db, self._settings)
+                should_create_alert = eff_review_policy in {"required", "optional"} or (
+                    eff_review_policy == "uncertain_only"
+                    and bool(det.uncertain or det.ambiguous or det.track_conflict)
+                )
+                if should_create_alert:
                     with db.begin_nested():
                         if self._before_alert_hook is not None:
                             self._before_alert_hook(db, det)

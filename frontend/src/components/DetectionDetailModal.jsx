@@ -257,6 +257,9 @@ export function DetectionDetailModal({
   const canReview = useCanPermission('review')
   const reviewPolicy = auth?.reviewPolicy || 'required'
   const reviewOff = reviewPolicy === 'off'
+  const reviewUncertainOnly = reviewPolicy === 'uncertain_only'
+  const needsUncertainReview = Boolean(detail?.uncertain || detail?.ambiguous || detail?.track_conflict)
+  const showReviewControls = !reviewOff && (!reviewUncertainOnly || needsUncertainReview)
   const [lightboxOpen, setLightboxOpen] = useState(false)
 
   useEffect(() => {
@@ -307,10 +310,12 @@ export function DetectionDetailModal({
                 <p className="text-xs text-slate-500">
                   {detail.person_display_name || 'Archived profile'} •{' '}
                   {reviewOff
-                    ? 'Machine match'
-                    : detail.review_status === 'pending'
-                      ? 'Candidate - needs review'
-                      : `Reviewed (${detail.review_status})`}
+                    ? (detail.uncertain || detail.ambiguous ? 'Uncertain match' : 'Detected')
+                    : reviewUncertainOnly && !needsUncertainReview
+                      ? 'Auto-detected match'
+                      : detail.review_status === 'pending'
+                        ? 'Candidate - needs review'
+                        : `Reviewed (${detail.review_status})`}
                 </p>
               </div>
               <div className="flex items-center gap-1.5">
@@ -704,7 +709,7 @@ export function DetectionDetailModal({
               </div>
             )}
 
-            {!reviewOff && (
+            {showReviewControls && (
               <div className="space-y-2">
                 <label htmlFor="detection-review-reason" className="block text-xs font-medium text-slate-700">
                   Human Review Reason (required, min 3 characters)
@@ -734,13 +739,13 @@ export function DetectionDetailModal({
               organisation&apos;s verification procedure.
             </div>
 
-            {!reviewOff && !canReview && (
+            {showReviewControls && !canReview && (
               <p className="text-xs font-medium text-amber-800">
                 Missing <code className="font-mono">review</code> permission: verification actions are disabled.
               </p>
             )}
 
-            {!reviewOff && (
+            {showReviewControls && (
               <div className="flex flex-wrap justify-end gap-2 border-t border-slate-100 pt-3">
                 <button
                   type="button"

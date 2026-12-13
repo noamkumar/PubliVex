@@ -417,7 +417,7 @@ def validate_operational_startup_gates(db: Session, settings: Settings) -> list[
 
     from app.services.analysis.settings_store import get_raw_stored_review_policy  # noqa: PLC0415
 
-    if get_raw_stored_review_policy(db) in {"optional", "off"}:
+    if get_raw_stored_review_policy(db) in {"optional", "off", "uncertain_only"}:
         errors.append(
             "DEPLOYMENT_MODE=operational refuses startup while stored system_settings 'review_policy' is not 'required'; change review_policy to 'required'."
         )
